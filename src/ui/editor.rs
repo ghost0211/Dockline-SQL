@@ -59,6 +59,24 @@ pub(super) struct FindBar {
     pub focus_find: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AiApplyMode {
+    InsertAtCursor,
+    ReplaceSelection,
+    ReplaceAll,
+}
+
+#[derive(Default)]
+pub(super) struct InlineAiBar {
+    pub open: bool,
+    pub prompt: String,
+    pub focus_prompt: bool,
+    pub running: bool,
+    pub streaming: String,
+    pub preview_sql: Option<String>,
+    pub error: Option<String>,
+}
+
 pub(super) struct Assist {
     revision: u64,
     due: Instant,
@@ -71,6 +89,7 @@ pub(super) struct Assist {
     composing: bool,
     request_menu: bool,
     pub find: FindBar,
+    pub ai: InlineAiBar,
 }
 
 impl Default for Assist {
@@ -87,6 +106,7 @@ impl Default for Assist {
             composing: false,
             request_menu: false,
             find: FindBar::default(),
+            ai: InlineAiBar::default(),
         }
     }
 }
@@ -181,6 +201,97 @@ pub fn active_sql(ctx: &Context, tab: u64, sql: &str, run_all: bool) -> String {
     }
     let caret_byte = sql::byte_at_char(sql, range.primary.index);
     sql::statement_at(sql, caret_byte).map_or_else(|| sql.to_owned(), |r| sql[r].to_owned())
+}
+
+pub(super) fn selected_text(ctx: &Context, tab: u64, sql: &str) -> String {
+    let chars = cursor_range(ctx, tab).as_sorted_char_range();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let start = sql::byte_at_char(sql, chars.start);
+    let end = sql::byte_at_char(sql, chars.end);
+    sql[start..end].to_owned()
+}
+
+pub(super) fn open_inline_ai(query: &mut Query) {
+    query.assist.ai.open = true;
+    query.assist.ai.focus_prompt = true;
+    query.assist.ai.error = None;
+    query.assist.menu = None;
+}
+
+pub(super) fn apply_ai_sql(
+    ctx: &Context,
+    tab: u64,
+    query: &mut Query,
+    sql: &str,
+    mode: AiApplyMode,
+) {
+    let clean = sql.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let range = cursor_range(ctx, tab);
+    let chars = range.as_sorted_char_range();
+    match mode {
+        AiApplyMode::ReplaceAll => {
+            let mut next = clean.to_owned();
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            let full = 0..query.sql.len();
+            replace(
+                ctx,
+                tab,
+                query,
+                full,
+                &next,
+                CCursorRange::one(CCursor::new(0)),
+            );
+        }
+        AiApplyMode::ReplaceSelection if !chars.is_empty() => {
+            let start_b = sql::byte_at_char(&query.sql, chars.start);
+            let end_b = sql::byte_at_char(&query.sql, chars.end);
+            let start_c = chars.start;
+            let end_c = start_c + clean.chars().count();
+            replace(
+                ctx,
+                tab,
+                query,
+                start_b..end_b,
+                clean,
+                CCursorRange::two(CCursor::new(start_c), CCursor::new(end_c)),
+            );
+        }
+        AiApplyMode::InsertAtCursor | AiApplyMode::ReplaceSelection => {
+            let caret_c = range.primary.index.min(query.sql.chars().count());
+            let byte = sql::byte_at_char(&query.sql, caret_c);
+            let need_leading_nl = byte > 0
+                && !query.sql[..byte].ends_with('\n')
+                && (clean.contains('\n') || !query.sql[..byte].trim_end().is_empty());
+            let need_trailing_nl = byte < query.sql.len() && !query.sql[byte..].starts_with('\n');
+            let mut insertion = String::new();
+            if need_leading_nl {
+                insertion.push('\n');
+            }
+            let sql_start_offset = insertion.chars().count();
+            insertion.push_str(clean);
+            let sql_end_offset = insertion.chars().count();
+            if need_trailing_nl {
+                insertion.push('\n');
+            }
+            let sel_start = caret_c + sql_start_offset;
+            let sel_end = caret_c + sql_end_offset;
+            replace(
+                ctx,
+                tab,
+                query,
+                byte..byte,
+                &insertion,
+                CCursorRange::two(CCursor::new(sel_start), CCursor::new(sel_end)),
+            );
+        }
+    }
 }
 
 pub(super) fn open_find(ctx: &Context, tab: u64, query: &mut Query, replace: bool) {
@@ -607,11 +718,7 @@ pub(super) fn transform_case(ctx: &Context, tab: u64, query: &mut Query, upperca
         }
     };
     let original = &query.sql[byte_range.clone()];
-    let converted = if uppercase {
-        original.to_uppercase()
-    } else {
-        original.to_lowercase()
-    };
+    let converted = sql::transform_case_range(&query.sql, byte_range.clone(), uppercase);
     if converted == original {
         ctx.memory_mut(|m| m.request_focus(id(tab)));
         return;
@@ -631,11 +738,11 @@ pub(super) fn transform_case(ctx: &Context, tab: u64, query: &mut Query, upperca
 pub(super) fn format(ctx: &Context, tab: u64, query: &mut Query, settings: &EditorSettings) {
     let selection = cursor_range(ctx, tab);
     let range = selected_bytes(ctx, tab, &query.sql);
-    let formatted = match sql::format_range_with_options(
+    let formatted = match sql::format_range_with_config(
         &query.sql,
         range.clone(),
         usize::from(settings.tab_size),
-        settings.format_uppercase,
+        &settings.format,
     ) {
         Ok(text) => text,
         Err(message) => {
@@ -917,6 +1024,184 @@ pub fn show(
         }
     }
 
+    if query.assist.ai.open {
+        let mut close_ai = false;
+        let mut submit_prompt: Option<String> = None;
+        let has_selection = !cursor_range(&ctx, tab).as_sorted_char_range().is_empty();
+        let bar = frame(palette().canvas, 10, 6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                icon(ui, Icon::Sparkles, 15.0, palette().accent);
+                let input_id = id(tab).with("inline-ai-prompt");
+                let input_w = (ui.available_width() - 205.0).max(150.0);
+                let input = ui.add_enabled(
+                    !query.assist.ai.running,
+                    TextEdit::singleline(&mut query.assist.ai.prompt)
+                        .id(input_id)
+                        .hint_text(tr(
+                            "Describe the SQL you want to generate (Enter to run, Esc to close)…",
+                        ))
+                        .desired_width(input_w),
+                );
+                if std::mem::take(&mut query.assist.ai.focus_prompt) {
+                    input.request_focus();
+                }
+                if (input.has_focus() || input.lost_focus())
+                    && ui.input(|i| i.key_pressed(Key::Escape))
+                {
+                    close_ai = true;
+                }
+                if (input.has_focus() || input.lost_focus())
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !query.assist.ai.running
+                    && !query.assist.ai.prompt.trim().is_empty()
+                {
+                    submit_prompt = Some(query.assist.ai.prompt.trim().to_owned());
+                }
+                if query.assist.ai.running {
+                    ui.spinner();
+                    if button(ui, Some(Icon::Stop), tr("Stop"), ButtonKind::Outline).clicked() {
+                        actions.push(Action::AiCancel);
+                    }
+                } else {
+                    let can_send = !query.assist.ai.prompt.trim().is_empty();
+                    if ui
+                        .add_enabled_ui(can_send, |ui| {
+                            button(
+                                ui,
+                                Some(Icon::Sparkles),
+                                tr("Generate"),
+                                ButtonKind::Primary,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        submit_prompt = Some(query.assist.ai.prompt.trim().to_owned());
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("Close"))
+                        .clicked()
+                    {
+                        close_ai = true;
+                    }
+                    if button(ui, Some(Icon::Sliders), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("AI settings"))
+                        .clicked()
+                    {
+                        actions.push(Action::OpenAiSettings);
+                    }
+                });
+            });
+
+            if let Some(err) = &query.assist.ai.error {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text(err, 12.0, palette().error));
+                    if button(ui, None, tr("AI settings"), ButtonKind::Ghost).clicked() {
+                        actions.push(Action::OpenAiSettings);
+                    }
+                });
+            }
+
+            let preview_text = if query.assist.ai.running && !query.assist.ai.streaming.is_empty() {
+                Some((query.assist.ai.streaming.clone(), false))
+            } else {
+                query
+                    .assist
+                    .ai
+                    .preview_sql
+                    .as_ref()
+                    .map(|sql| (sql.clone(), true))
+            };
+            if let Some((sql, ready)) = preview_text {
+                ui.add_space(5.0);
+                frame(palette().surface, 8, 6)
+                    .corner_radius(6)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt(("inline-ai-preview", tab))
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&sql)
+                                            .font(results_font_id(ui.ctx(), 12.0))
+                                            .color(palette().ink),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            });
+                        if ready {
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if button(ui, None, tr("Insert at cursor"), ButtonKind::Primary)
+                                    .clicked()
+                                {
+                                    actions.push(Action::AiApplySql {
+                                        tab,
+                                        sql: sql.clone(),
+                                        mode: AiApplyMode::InsertAtCursor,
+                                        close_inline: true,
+                                    });
+                                }
+                                if has_selection
+                                    && button(
+                                        ui,
+                                        None,
+                                        tr("Replace selection"),
+                                        ButtonKind::Outline,
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::AiApplySql {
+                                        tab,
+                                        sql: sql.clone(),
+                                        mode: AiApplyMode::ReplaceSelection,
+                                        close_inline: true,
+                                    });
+                                }
+                                if button(ui, None, tr("Overwrite tab"), ButtonKind::Outline)
+                                    .clicked()
+                                {
+                                    actions.push(Action::AiApplySql {
+                                        tab,
+                                        sql: sql.clone(),
+                                        mode: AiApplyMode::ReplaceAll,
+                                        close_inline: true,
+                                    });
+                                }
+                                if button(ui, Some(Icon::Copy), tr("Copy"), ButtonKind::Ghost)
+                                    .clicked()
+                                {
+                                    ctx.copy_text(sql.clone());
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+        ui.painter().hline(
+            bar.response.rect.x_range(),
+            bar.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, palette().border),
+        );
+        if let Some(prompt) = submit_prompt {
+            actions.push(Action::AiInlineGenerate { tab, prompt });
+        }
+        if close_ai {
+            if query.assist.ai.running {
+                actions.push(Action::AiCancel);
+            }
+            query.assist.ai.open = false;
+            ctx.memory_mut(|m| m.request_focus(id(tab)));
+        }
+    }
+
     let manual = std::mem::take(&mut query.assist.request_menu)
         || (focused && !query.assist.composing && key(Modifiers::CTRL, Key::Space));
     if focused && !query.assist.composing {
@@ -928,6 +1213,8 @@ pub fn show(
             transform_case(&ctx, tab, query, false);
         } else if key(Modifiers::CTRL, Key::Slash) {
             toggle_comment(&ctx, tab, query);
+        } else if key(Modifiers::CTRL, Key::K) {
+            open_inline_ai(query);
         }
     }
     let mut moved = false;
@@ -1358,7 +1645,8 @@ fn code_view(
     scroll_to_caret: bool,
     settings: &EditorSettings,
 ) -> egui::text_edit::TextEditOutput {
-    let font = FontId::monospace(f32::from(settings.font_size));
+    let font = editor_font_id(ui.ctx(), f32::from(settings.font_size));
+    let use_named = matches!(font.family, FontFamily::Name(_));
     let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let scroll_rect = ui.available_rect_before_wrap();
     let viewport = scroll_rect.size();
@@ -1393,6 +1681,7 @@ fn code_view(
                                 settings.font_size,
                                 settings.syntax_colors,
                                 palette().dark,
+                                use_named,
                             ))
                     });
                     if settings.wrap {
@@ -1640,14 +1929,14 @@ pub fn cursor(ctx: &Context, tab: u64, sql: &str) -> (usize, usize) {
 #[derive(Default)]
 struct Highlighter;
 
-impl egui::cache::ComputerMut<(&str, &[usize], u8, bool, bool), egui::text::LayoutJob>
+impl egui::cache::ComputerMut<(&str, &[usize], u8, bool, bool, bool), egui::text::LayoutJob>
     for Highlighter
 {
     fn compute(
         &mut self,
-        (sql, issues, size, colored, dark): (&str, &[usize], u8, bool, bool),
+        (sql, issues, size, colored, dark, use_named): (&str, &[usize], u8, bool, bool, bool),
     ) -> egui::text::LayoutJob {
-        highlight(sql, issues, size, colored, dark)
+        highlight(sql, issues, size, colored, dark, use_named)
     }
 }
 
@@ -1657,10 +1946,19 @@ fn highlight(
     size: u8,
     colored: bool,
     dark: bool,
+    use_named: bool,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
+    let font_id = if use_named {
+        FontId::new(
+            f32::from(size),
+            FontFamily::Name(std::sync::Arc::from("editor")),
+        )
+    } else {
+        FontId::monospace(f32::from(size))
+    };
     let fmt = |color| egui::TextFormat {
-        font_id: FontId::monospace(f32::from(size)),
+        font_id: font_id.clone(),
         color,
         valign: Align::Center,
         ..Default::default()
@@ -1812,7 +2110,8 @@ mod tests {
             false,
         );
         assert!(
-            q.sql.starts_with("SELECT '前'; SELECT a,") && q.sql.ends_with("; SELECT '后';"),
+            q.sql.starts_with("SELECT '前'; SELECT\n    a,\n    b")
+                && q.sql.ends_with("; SELECT '后';"),
             "{}",
             q.sql
         );
@@ -1830,7 +2129,7 @@ mod tests {
     fn highlight_preserves_unicode_and_styles_functions_and_errors() {
         let sql = "SELECT SUM(`金额`), @v, '中文', 12 # foo";
         let offset = sql.find("SUM").unwrap();
-        let job = highlight(sql, &[offset], 15, true, false);
+        let job = highlight(sql, &[offset], 15, true, false, false);
         assert_eq!(job.text, sql);
         let style = |value: &str| {
             &job.sections
@@ -1873,7 +2172,7 @@ mod tests {
                         let mut buffer = sql.as_str();
                         let out =
                             code_view(ui, editor, &mut buffer, None, &[], false, false, &settings);
-                        let font = FontId::monospace(f32::from(font_size));
+                        let font = editor_font_id(ui.ctx(), f32::from(font_size));
                         let expected = ui.fonts_mut(|fonts| fonts.row_height(&font));
                         assert!(out.galley.rows.len() > 2);
                         for row in &out.galley.rows {
@@ -2167,5 +2466,68 @@ mod tests {
         state.store(&ctx, id(3));
         transform_case(&ctx, 3, &mut q, true);
         assert_eq!(q.sql, "select user_name from USERS;");
+
+        // Preserves SQL string literals, comments, and numbers during case conversion.
+        let mut q2 = query(
+            "select name from users where status = 'ActiveUser' and code = \"Abc\" and val > 1.3e-4 -- KeepNote\n;",
+        );
+        let mut state2 = TextEdit::load_state(&ctx, id(4)).unwrap_or_default();
+        state2.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(q2.sql.chars().count()),
+        )));
+        state2.store(&ctx, id(4));
+        transform_case(&ctx, 4, &mut q2, true);
+        assert_eq!(
+            q2.sql,
+            "SELECT NAME FROM USERS WHERE STATUS = 'ActiveUser' AND CODE = \"Abc\" AND VAL > 1.3e-4 -- KeepNote\n;"
+        );
+        transform_case(&ctx, 4, &mut q2, false);
+        assert_eq!(
+            q2.sql,
+            "select name from users where status = 'ActiveUser' and code = \"Abc\" and val > 1.3e-4 -- KeepNote\n;"
+        );
+    }
+
+    #[test]
+    fn apply_ai_sql_supports_insert_replace_and_overwrite_with_undo() {
+        let ctx = Context::default();
+        let mut q = query("SELECT 1;\n");
+        let mut state = TextEdit::load_state(&ctx, id(9)).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(q.sql.chars().count()))));
+        state.store(&ctx, id(9));
+
+        apply_ai_sql(
+            &ctx,
+            9,
+            &mut q,
+            "SELECT * FROM users;",
+            AiApplyMode::InsertAtCursor,
+        );
+        assert_eq!(q.sql, "SELECT 1;\nSELECT * FROM users;");
+        assert!(q.dirty);
+
+        // Replace currently selected newly inserted SQL
+        apply_ai_sql(
+            &ctx,
+            9,
+            &mut q,
+            "SELECT id, name FROM users LIMIT 10;",
+            AiApplyMode::ReplaceSelection,
+        );
+        assert_eq!(q.sql, "SELECT 1;\nSELECT id, name FROM users LIMIT 10;");
+
+        // Overwrite entire tab
+        apply_ai_sql(&ctx, 9, &mut q, "SELECT NOW();", AiApplyMode::ReplaceAll);
+        assert_eq!(q.sql, "SELECT NOW();\n");
+
+        // Verify undo history was recorded in TextEditState
+        let stored = TextEdit::load_state(&ctx, id(9)).unwrap();
+        assert!(stored.undoer().has_undo(&(
+            stored.cursor.char_range().unwrap_or_default(),
+            q.sql.clone()
+        )));
     }
 }

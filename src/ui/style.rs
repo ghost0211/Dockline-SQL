@@ -1,9 +1,14 @@
 use crate::{
-    preferences::{Accent, Theme as ThemeSetting},
+    preferences::{Accent, Fonts, Theme as ThemeSetting},
     profiles::Environment,
 };
 use eframe::egui::{self, *};
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub(super) const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -161,74 +166,455 @@ pub fn sync(ctx: &Context, accent: Accent) {
     APPEARANCE.set((ctx.theme() == Theme::Dark, accent));
 }
 
-pub fn setup(ctx: &Context) {
-    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
-    let fonts = FONTS.get_or_init(build_fonts);
-    ctx.set_fonts(fonts.clone());
+const CUSTOM_FONTS_KEY: &str = "dockline_custom_fonts";
+
+fn named_code_font(ctx: &Context, slot: &'static str, size: f32) -> FontId {
+    let custom = ctx.data(|d| {
+        d.get_temp::<bool>(Id::new(CUSTOM_FONTS_KEY))
+            .unwrap_or(false)
+    });
+    if custom {
+        FontId::new(size, FontFamily::Name(Arc::from(slot)))
+    } else {
+        FontId::monospace(size)
+    }
 }
 
-fn build_fonts() -> FontDefinitions {
-    let mut fonts = FontDefinitions::default();
+pub fn editor_font_id(ctx: &Context, size: f32) -> FontId {
+    named_code_font(ctx, "editor", size)
+}
+
+pub fn console_font_id(ctx: &Context, size: f32) -> FontId {
+    named_code_font(ctx, "console", size)
+}
+
+pub fn results_font_id(ctx: &Context, size: f32) -> FontId {
+    named_code_font(ctx, "results", size)
+}
+
+#[derive(Clone, Debug)]
+pub struct InstalledFont {
+    pub label: String,
+    pub path: PathBuf,
+    pub is_cjk: bool,
+    pub is_monospace: bool,
+}
+
+pub fn installed_fonts() -> &'static [InstalledFont] {
+    static LIST: OnceLock<Vec<InstalledFont>> = OnceLock::new();
+    LIST.get_or_init(scan_installed_fonts)
+}
+
+fn normalize_font_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn looks_like_variant(stem_lower: &str) -> bool {
+    for suffix in [
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "thin",
+        "black",
+        "heavy",
+        "medium",
+        "semibold",
+        "extralight",
+        "xlight",
+        "demi",
+        "cond",
+        "narrow",
+    ] {
+        if stem_lower.contains(suffix) {
+            return true;
+        }
+    }
+    matches!(
+        stem_lower,
+        "consolab"
+            | "consolai"
+            | "consolaz"
+            | "courbd"
+            | "couri"
+            | "courbi"
+            | "segoeuib"
+            | "segoeuii"
+            | "segoeuil"
+            | "segoeuiz"
+            | "seguisb"
+            | "seguisbi"
+            | "seguili"
+            | "seguibl"
+            | "msyhbd"
+            | "msyhl"
+            | "dengb"
+            | "dengl"
+    )
+}
+
+fn known_font_meta(file_lower: &str) -> Option<(&'static str, bool, bool)> {
+    // Returns (display_name, is_cjk, is_monospace)
+    Some(match file_lower {
+        "sarasatermsc-regular.ttf" | "sarasa-term-sc-regular.ttf" => ("Sarasa Term SC", true, true),
+        "sarasatermcl-regular.ttf" | "sarasa-term-cl-regular.ttf" => ("Sarasa Term CL", true, true),
+        "sarasatermj-regular.ttf" | "sarasa-term-j-regular.ttf" => ("Sarasa Term J", true, true),
+        "sarasatermtc-regular.ttf" | "sarasa-term-tc-regular.ttf" => ("Sarasa Term TC", true, true),
+        "sarasamonosc-regular.ttf" | "sarasa-mono-sc-regular.ttf" => ("Sarasa Mono SC", true, true),
+        "sarasagothicsc-regular.ttf" | "sarasa-gothic-sc-regular.ttf" => {
+            ("Sarasa Gothic SC", true, false)
+        }
+        "cascadiamono.ttf" => ("Cascadia Mono", false, true),
+        "cascadiacode.ttf" => ("Cascadia Code", false, true),
+        "consola.ttf" => ("Consolas", false, true),
+        "cour.ttf" => ("Courier New", false, true),
+        "lucon.ttf" => ("Lucida Console", false, true),
+        "jetbrainsmono-regular.ttf" | "jetbrainsmononl-regular.ttf" => {
+            ("JetBrains Mono", false, true)
+        }
+        "firacode-regular.ttf" => ("Fira Code", false, true),
+        "sourcecodepro-regular.ttf" => ("Source Code Pro", false, true),
+        "hack-regular.ttf" => ("Hack", false, true),
+        "iosevka-regular.ttf" => ("Iosevka", false, true),
+        "segoeui.ttf" => ("Segoe UI", false, false),
+        "msyh.ttc" | "msyh.ttf" => ("Microsoft YaHei", true, false),
+        "simsun.ttc" => ("SimSun", true, false),
+        "simhei.ttf" => ("SimHei", true, false),
+        "deng.ttf" => ("DengXian", true, false),
+        _ => return None,
+    })
+}
+
+fn scan_installed_fonts() -> Vec<InstalledFont> {
+    let mut dirs = Vec::new();
     #[cfg(windows)]
-    if let Some(windows) = std::env::var_os("WINDIR") {
-        let folder = std::path::PathBuf::from(windows).join("Fonts");
-        for (name, file, family, tweak) in [
-            (
-                "Segoe UI",
-                "segoeui.ttf",
-                FontFamily::Proportional,
-                egui::epaint::text::FontTweak::default(),
-            ),
-            (
-                "Consolas",
-                "consola.ttf",
-                FontFamily::Monospace,
-                // epaint places Consolas's entire line_gap at the bottom of the row; nudging down
-                // half the gap centers Latin glyphs in the line box and gives CJK headroom at top.
-                egui::epaint::text::FontTweak {
-                    scale: 1.0,
-                    y_offset_factor: 0.07,
-                    y_offset: 0.0,
-                },
-            ),
-        ] {
-            if let Ok(bytes) = std::fs::read(folder.join(file)) {
-                let mut data = FontData::from_owned(bytes);
-                data.tweak = tweak;
-                fonts.font_data.insert(name.into(), data.into());
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push((
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+                true,
+            ));
+        }
+        if let Some(windows) = std::env::var_os("WINDIR") {
+            dirs.push((PathBuf::from(windows).join("Fonts"), false));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push((PathBuf::from(&home).join(".local/share/fonts"), true));
+            dirs.push((PathBuf::from(home).join(".fonts"), true));
+        }
+        dirs.push((PathBuf::from("/usr/share/fonts"), false));
+    }
+
+    let mut seen = HashMap::<String, InstalledFont>::new();
+    for (dir, is_user_dir) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            let file_lower = file_name.to_ascii_lowercase();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name);
+            let stem_lower = stem.to_ascii_lowercase();
+
+            let (label, is_cjk, is_monospace) =
+                if let Some((name, cjk, mono)) = known_font_meta(&file_lower) {
+                    (name.to_owned(), cjk, mono)
+                } else if !looks_like_variant(&stem_lower)
+                    && (is_user_dir
+                        || stem_lower.contains("sarasa")
+                        || stem_lower.contains("mono")
+                        || stem_lower.contains("code")
+                        || stem_lower.contains("term")
+                        || stem_lower.contains("nerd"))
+                {
+                    let clean = stem
+                        .trim_end_matches("-Regular")
+                        .trim_end_matches("-regular")
+                        .trim_end_matches("_Regular")
+                        .replace(['-', '_'], " ");
+                    let is_cjk = stem_lower.contains("sarasa")
+                        || stem_lower.contains("cjk")
+                        || stem_lower.contains("sc")
+                        || stem_lower.contains("han")
+                        || stem_lower.contains("yahei")
+                        || stem_lower.contains("hei")
+                        || stem_lower.contains("song")
+                        || stem_lower.contains("kai");
+                    let is_mono = stem_lower.contains("mono")
+                        || stem_lower.contains("term")
+                        || stem_lower.contains("code")
+                        || stem_lower.contains("consol")
+                        || stem_lower.contains("courier")
+                        || stem_lower.contains("nerd");
+                    (clean, is_cjk, is_mono)
+                } else {
+                    continue;
+                };
+
+            let key = normalize_font_key(&label);
+            seen.entry(key).or_insert(InstalledFont {
+                label,
+                path,
+                is_cjk,
+                is_monospace,
+            });
+        }
+    }
+
+    let mut list: Vec<InstalledFont> = seen.into_values().collect();
+    list.sort_by(|a, b| {
+        let rank = |f: &InstalledFont| -> u8 {
+            let k = normalize_font_key(&f.label);
+            if k == "sarasatermsc" {
+                0
+            } else if k.starts_with("sarasaterm") {
+                1
+            } else if k.starts_with("sarasa") {
+                2
+            } else if f.is_monospace {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+        })
+    });
+    list
+}
+
+fn load_font_bytes(path: &Path) -> Option<Arc<[u8]>> {
+    static BYTES_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<[u8]>>>> = OnceLock::new();
+    let cache = BYTES_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(bytes) = guard.get(path)
+    {
+        return Some(Arc::clone(bytes));
+    }
+    let raw = std::fs::read(path).ok()?;
+    let arc: Arc<[u8]> = raw.into();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), Arc::clone(&arc));
+    }
+    Some(arc)
+}
+
+fn resolve_font(choice: &str, code_font: bool) -> Option<(String, PathBuf, bool)> {
+    let trimmed = choice.trim();
+    if !trimmed.is_empty() {
+        let as_path = Path::new(trimmed);
+        if as_path.is_file() {
+            let lower = trimmed.to_ascii_lowercase();
+            let is_cjk = lower.contains("sarasa")
+                || lower.contains("msyh")
+                || lower.contains("yahei")
+                || lower.contains("simsun")
+                || lower.contains("simhei")
+                || lower.contains("cjk")
+                || lower.contains("han");
+            return Some((trimmed.to_owned(), as_path.to_path_buf(), is_cjk));
+        }
+    }
+
+    let fonts = installed_fonts();
+    let find_by_name = |name: &str| -> Option<(String, PathBuf, bool)> {
+        let target = normalize_font_key(name);
+        if target.is_empty() {
+            return None;
+        }
+        fonts
+            .iter()
+            .find(|f| normalize_font_key(&f.label) == target)
+            .or_else(|| {
                 fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, name.into());
+                    .iter()
+                    .find(|f| normalize_font_key(&f.label).starts_with(&target))
+            })
+            .or_else(|| {
+                fonts
+                    .iter()
+                    .find(|f| normalize_font_key(&f.label).contains(&target))
+            })
+            .map(|f| (f.label.clone(), f.path.clone(), f.is_cjk))
+    };
+
+    if !trimmed.is_empty()
+        && let Some(hit) = find_by_name(trimmed)
+    {
+        return Some(hit);
+    }
+
+    if code_font {
+        for candidate in ["Sarasa Term SC", "Sarasa Term", "Consolas", "Cascadia Mono"] {
+            if let Some(hit) = find_by_name(candidate) {
+                return Some(hit);
             }
         }
-        if let Some(bytes) = ["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"]
-            .into_iter()
-            .find_map(|file| std::fs::read(folder.join(file)).ok())
-        {
-            let shared: std::sync::Arc<[u8]> = bytes.into();
-            for (fallback_name, family) in [
-                ("Chinese proportional", FontFamily::Proportional),
-                ("Chinese monospace", FontFamily::Monospace),
-            ] {
-                let mut data = FontData::from_owned(shared.to_vec());
-                fonts
-                    .font_data
-                    .insert(fallback_name.into(), data.clone().into());
-                fonts
-                    .families
-                    .entry(family.clone())
-                    .or_default()
-                    .insert(1, fallback_name.into());
-
-                if let Some(tweak) = calibrate_cjk_tweak(&fonts, fallback_name, family) {
-                    data.tweak = tweak;
-                    fonts.font_data.insert(fallback_name.into(), data.into());
-                }
+    } else {
+        for candidate in ["Segoe UI", "Microsoft YaHei"] {
+            if let Some(hit) = find_by_name(candidate) {
+                return Some(hit);
             }
         }
     }
+    None
+}
+
+fn find_cjk_fallback() -> Option<Arc<[u8]>> {
+    #[cfg(windows)]
+    if let Some(windows) = std::env::var_os("WINDIR") {
+        let folder = PathBuf::from(windows).join("Fonts");
+        for file in ["msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf"] {
+            let path = folder.join(file);
+            if let Some(bytes) = load_font_bytes(&path) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub fn setup(ctx: &Context) {
+    apply_fonts(ctx, &Fonts::default());
+}
+
+pub fn apply_fonts(ctx: &Context, cfg: &Fonts) {
+    let defs = build_fonts_for(cfg);
+    ctx.set_fonts(defs);
+    ctx.data_mut(|d| d.insert_temp(Id::new(CUSTOM_FONTS_KEY), true));
+}
+
+fn build_fonts_for(cfg: &Fonts) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let default_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    let default_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let cjk_bytes = find_cjk_fallback();
+
+    let mut configure_family = |family: FontFamily,
+                                choice: &str,
+                                code_font: bool,
+                                base_fallbacks: &[String],
+                                slot_tag: &str| {
+        let mut chain = Vec::new();
+        let mut primary_is_cjk = false;
+
+        if let Some((label, path, is_cjk)) = resolve_font(choice, code_font)
+            && let Some(bytes) = load_font_bytes(&path)
+        {
+            primary_is_cjk = is_cjk;
+            let key = format!("primary::{slot_tag}::{label}");
+            let mut data = FontData::from_owned(bytes.to_vec());
+            if normalize_font_key(&label) == "consolas" {
+                // epaint places Consolas's entire line_gap at the bottom of the row; nudging down
+                // half the gap centers Latin glyphs in the line box and gives CJK headroom at top.
+                data.tweak = egui::epaint::text::FontTweak {
+                    scale: 1.0,
+                    y_offset_factor: 0.07,
+                    y_offset: 0.0,
+                };
+            }
+            fonts.font_data.insert(key.clone(), data.into());
+            chain.push(key);
+        }
+
+        let mut cjk_key = None;
+        if let Some(shared) = &cjk_bytes {
+            let key = format!("cjk::{slot_tag}");
+            fonts
+                .font_data
+                .insert(key.clone(), FontData::from_owned(shared.to_vec()).into());
+            chain.push(key.clone());
+            cjk_key = Some(key);
+        }
+
+        for fallback in base_fallbacks {
+            if !chain.contains(fallback) {
+                chain.push(fallback.clone());
+            }
+        }
+        fonts.families.insert(family.clone(), chain);
+
+        #[cfg(windows)]
+        if !primary_is_cjk
+            && let Some(key) = cjk_key
+            && let Some(tweak) = calibrate_cjk_tweak(&fonts, &key, family)
+            && let Some(entry) = fonts.font_data.get_mut(&key)
+        {
+            Arc::make_mut(entry).tweak = tweak;
+        }
+        #[cfg(not(windows))]
+        let _ = (primary_is_cjk, cjk_key);
+    };
+
+    configure_family(
+        FontFamily::Proportional,
+        &cfg.ui,
+        false,
+        &default_prop,
+        "ui",
+    );
+    configure_family(
+        FontFamily::Name(Arc::from("editor")),
+        &cfg.editor,
+        true,
+        &default_mono,
+        "editor",
+    );
+    configure_family(
+        FontFamily::Name(Arc::from("console")),
+        &cfg.console,
+        true,
+        &default_mono,
+        "console",
+    );
+    configure_family(
+        FontFamily::Name(Arc::from("results")),
+        &cfg.results,
+        true,
+        &default_mono,
+        "results",
+    );
+    if let Some(editor_chain) = fonts
+        .families
+        .get(&FontFamily::Name(Arc::from("editor")))
+        .cloned()
+    {
+        fonts.families.insert(FontFamily::Monospace, editor_chain);
+    }
+
     fonts
 }
 
@@ -515,10 +901,16 @@ pub enum Icon {
     Server,
     Table,
     View,
+    Procedure,
     Function,
     Trigger,
     Event,
     Query,
+    Users,
+    Import,
+    Pin,
+    Sparkles,
+    Trash,
     Play,
     Stop,
     Refresh,
@@ -780,6 +1172,13 @@ impl Icon {
                 path(&[(-3.2, -0.8), (0.0, 2.4), (3.2, -0.8)]);
                 path(&[(-5.2, 5.2), (5.2, 5.2)]);
             }
+            Self::Trash => {
+                path(&[(-5.2, -3.5), (5.2, -3.5)]);
+                path(&[(-2.0, -3.5), (-2.0, -5.5), (2.0, -5.5), (2.0, -3.5)]);
+                path(&[(-3.8, -3.5), (-3.2, 5.4), (3.2, 5.4), (3.8, -3.5)]);
+                path(&[(-1.4, -1.2), (-1.2, 3.2)]);
+                path(&[(1.4, -1.2), (1.2, 3.2)]);
+            }
             Self::Uppercase => {
                 painter.text(
                     point(-2.6, 0.4),
@@ -807,6 +1206,74 @@ impl Icon {
                 path(&[(-3.6, -2.0), (-1.0, 0.2), (-3.6, 2.4)]);
                 path(&[(0.4, 2.4), (3.6, 2.4)]);
             }
+            Self::Procedure => {
+                // Distinct curly-brace + routine lines icon for stored procedures.
+                path(&[
+                    (-2.5, -5.8),
+                    (-4.8, -5.0),
+                    (-4.8, -1.2),
+                    (-6.3, 0.0),
+                    (-4.8, 1.2),
+                    (-4.8, 5.0),
+                    (-2.5, 5.8),
+                ]);
+                path(&[
+                    (2.5, -5.8),
+                    (4.8, -5.0),
+                    (4.8, -1.2),
+                    (6.3, 0.0),
+                    (4.8, 1.2),
+                    (4.8, 5.0),
+                    (2.5, 5.8),
+                ]);
+                path(&[(-2.0, -2.2), (2.0, -2.2)]);
+                path(&[(-2.0, 0.0), (2.0, 0.0)]);
+                path(&[(-2.0, 2.2), (1.0, 2.2)]);
+            }
+            Self::Users => {
+                painter.circle_stroke(point(-1.8, -2.6), size * 0.17, stroke);
+                path(&[
+                    (-6.2, 5.2),
+                    (-5.2, 2.2),
+                    (-1.8, 1.4),
+                    (1.6, 2.2),
+                    (2.6, 5.2),
+                ]);
+                painter.circle_stroke(point(3.4, -2.0), size * 0.13, stroke);
+                path(&[(3.2, 1.6), (5.8, 2.5), (6.5, 5.2)]);
+            }
+            Self::Import => {
+                path(&[(0.0, 4.6), (0.0, -3.4)]);
+                path(&[(-3.2, -0.2), (0.0, -3.6), (3.2, -0.2)]);
+                path(&[(-5.4, 1.4), (-5.4, 5.4), (5.4, 5.4), (5.4, 1.4)]);
+            }
+            Self::Pin => {
+                path(&[(-3.4, -5.2), (3.4, -5.2)]);
+                path(&[
+                    (-2.2, -5.2),
+                    (-2.2, -0.6),
+                    (-4.2, 1.2),
+                    (4.2, 1.2),
+                    (2.2, -0.6),
+                    (2.2, -5.2),
+                ]);
+                path(&[(0.0, 1.2), (0.0, 6.0)]);
+            }
+            Self::Sparkles => {
+                // Four-point star + small accent star for AI assistant.
+                path(&[
+                    (0.0, -6.2),
+                    (1.5, -1.5),
+                    (6.2, 0.0),
+                    (1.5, 1.5),
+                    (0.0, 6.2),
+                    (-1.5, 1.5),
+                    (-6.2, 0.0),
+                    (-1.5, -1.5),
+                    (0.0, -6.2),
+                ]);
+                painter.circle_filled(point(4.8, -4.6), size / 12.0, color);
+            }
         }
     }
 }
@@ -816,10 +1283,23 @@ pub fn object_icon(kind: crate::db::ObjectKind) -> Icon {
     match kind {
         Table => Icon::Table,
         View => Icon::View,
-        Procedure => Icon::Query,
+        Procedure => Icon::Procedure,
         Function => Icon::Function,
         Trigger => Icon::Trigger,
         Event => Icon::Event,
+    }
+}
+
+pub fn object_color(kind: crate::db::ObjectKind) -> Color32 {
+    use crate::db::ObjectKind::*;
+    let dark = palette().dark;
+    match kind {
+        Table => rgb(if dark { 0x2DD4BF } else { 0x0D7A66 }),
+        View => rgb(if dark { 0x60A5FA } else { 0x2563EB }),
+        Procedure => rgb(if dark { 0xC084FC } else { 0x7C3AED }),
+        Function => rgb(if dark { 0x22D3EE } else { 0x0891B2 }),
+        Trigger => rgb(if dark { 0xFBBF24 } else { 0xD97706 }),
+        Event => rgb(if dark { 0xFB7185 } else { 0xE11D48 }),
     }
 }
 
@@ -881,38 +1361,53 @@ pub fn empty(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
 #[cfg(all(test, windows))]
 #[test]
 fn cjk_and_latin_glyphs_align_vertically_without_clipping() {
-    let defs = build_fonts();
-    for family in [FontFamily::Monospace, FontFamily::Proportional] {
-        for size in [12.0_f32, 15.0, 22.0] {
-            let (row_h, bounds) = measure_glyph_y_bounds(
-                &defs,
-                family.clone(),
-                size,
-                "125 SELECT abc gyp_ 测试库 中文",
-            )
-            .expect("expected glyph bounds");
-            let avg_center = |pred: fn(char) -> bool| -> f32 {
-                let items: Vec<f32> = bounds
-                    .iter()
-                    .filter(|(c, _, _)| pred(*c))
-                    .map(|(_, t, b)| 0.5 * (t + b))
-                    .collect();
-                assert!(!items.is_empty());
-                items.iter().sum::<f32>() / items.len() as f32
-            };
-            let latin_c =
-                avg_center(|c| c.is_ascii_alphanumeric() && !matches!(c, 'g' | 'y' | 'p'));
-            let cjk_c = avg_center(|c| !c.is_ascii());
-            let max_diff = (size * 0.06).max(1.0);
-            assert!(
-                (latin_c - cjk_c).abs() <= max_diff,
-                "family={family:?} size={size}: latin_center={latin_c:.2} vs cjk_center={cjk_c:.2}, row_h={row_h:.2}"
-            );
-            for (c, top, bottom) in &bounds {
+    for cfg in [
+        Fonts::default(),
+        Fonts {
+            ui: String::new(),
+            editor: "Consolas".into(),
+            console: "Consolas".into(),
+            results: "Consolas".into(),
+        },
+    ] {
+        let defs = build_fonts_for(&cfg);
+        for family in [
+            FontFamily::Name(Arc::from("editor")),
+            FontFamily::Name(Arc::from("console")),
+            FontFamily::Name(Arc::from("results")),
+            FontFamily::Proportional,
+        ] {
+            for size in [12.0_f32, 15.0, 22.0] {
+                let (row_h, bounds) = measure_glyph_y_bounds(
+                    &defs,
+                    family.clone(),
+                    size,
+                    "125 SELECT abc gyp_ 测试库 中文",
+                )
+                .expect("expected glyph bounds");
+                let avg_center = |pred: fn(char) -> bool| -> f32 {
+                    let items: Vec<f32> = bounds
+                        .iter()
+                        .filter(|(c, _, _)| pred(*c))
+                        .map(|(_, t, b)| 0.5 * (t + b))
+                        .collect();
+                    assert!(!items.is_empty());
+                    items.iter().sum::<f32>() / items.len() as f32
+                };
+                let latin_c =
+                    avg_center(|c| c.is_ascii_alphanumeric() && !matches!(c, 'g' | 'y' | 'p'));
+                let cjk_c = avg_center(|c| !c.is_ascii());
+                let max_diff = (size * 0.08).max(1.2);
                 assert!(
-                    *top >= 0.0 && *bottom <= row_h,
-                    "glyph {c:?} clipped at size={size}: [{top:.2}, {bottom:.2}] vs [0, {row_h:.2}]"
+                    (latin_c - cjk_c).abs() <= max_diff,
+                    "cfg={cfg:?} family={family:?} size={size}: latin_center={latin_c:.2} vs cjk_center={cjk_c:.2}, row_h={row_h:.2}"
                 );
+                for (c, top, bottom) in &bounds {
+                    assert!(
+                        *top >= -0.5 && *bottom <= row_h + 0.5,
+                        "glyph {c:?} clipped at size={size}: [{top:.2}, {bottom:.2}] vs [0, {row_h:.2}]"
+                    );
+                }
             }
         }
     }

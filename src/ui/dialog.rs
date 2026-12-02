@@ -2,12 +2,13 @@ use super::locale::{msg, tr};
 use super::table_editor::{ColumnDraft, IndexDraft, SchemaEditState, TableEditState, TableEditTab};
 use super::{App, Dialog, style::*};
 use crate::{
-    db,
+    ai, db,
     preferences::{
-        Accent, IdentifierQuote, Language, NullStyle, Preferences, Theme as ThemeSetting,
+        Accent, AiEngine, AiSettings, ApiProtocol, CommaStyle, IdentifierQuote, KeywordCase,
+        Language, ListLayout, LocalAgentKind, NullStyle, Preferences, Theme as ThemeSetting,
     },
     profiles::{self, Environment, Profile, SshConfig, TlsMode},
-    updater,
+    sql, updater,
 };
 use eframe::egui::*;
 use std::{
@@ -18,6 +19,47 @@ use std::{
     },
     thread,
 };
+
+pub struct AiSettingsDraft {
+    pub api_key: String,
+    pub api_key_dirty: bool,
+    pub show_api_key: bool,
+    pub testing: Option<Receiver<Result<String, String>>>,
+    pub test_feedback: Option<(String, bool)>,
+}
+
+impl AiSettingsDraft {
+    pub fn from_settings(settings: &AiSettings) -> Self {
+        Self {
+            api_key: ai::load_api_key(settings),
+            api_key_dirty: false,
+            show_api_key: false,
+            testing: None,
+            test_feedback: None,
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.testing else {
+            return;
+        };
+        let res = match rx.try_recv() {
+            Ok(res) => res,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(tr("AI connection test stopped unexpectedly.").to_owned())
+            }
+        };
+        self.testing = None;
+        self.test_feedback = Some(match res {
+            Ok(detail) => (
+                msg!("Connection ready · {detail}", "连接正常 · {detail}"),
+                false,
+            ),
+            Err(err) => (err, true),
+        });
+    }
+}
 
 pub enum UpdateDialog {
     Checking(Receiver<Result<updater::CheckStatus, String>>),
@@ -77,6 +119,8 @@ impl Connection {
     fn validated(&self) -> Result<Profile, String> {
         let mut profile = self.profile.clone();
         profile.name = profile.name.trim().into();
+        profile.group = profile.group.trim().into();
+        profile.note = profile.note.trim().into();
         profile.host = profile.host.trim().into();
         profile.user = profile.user.trim().into();
         profile.database = profile.database.trim().into();
@@ -133,10 +177,10 @@ impl Connection {
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(db::Failure {
-                message: tr("The connection test ended unexpectedly.").into(),
-                disconnected: true,
-            }),
+            Err(mpsc::TryRecvError::Disconnected) => Err(db::Failure::local(
+                tr("The connection test ended unexpectedly."),
+                true,
+            )),
         };
         self.testing = None;
         self.feedback = Some(match result {
@@ -166,7 +210,12 @@ pub fn show(ctx: &Context, app: &mut App) {
         return;
     };
     let keep = match &mut dialog {
-        Dialog::Settings { draft, error, page } => settings(ctx, app, draft, error, page),
+        Dialog::Settings {
+            draft,
+            error,
+            page,
+            ai,
+        } => settings(ctx, app, draft, error, page, ai),
         Dialog::Shortcuts => shortcuts(ctx),
         Dialog::About => about(ctx, app),
         Dialog::Update(state) => update_dialog(ctx, app, state),
@@ -512,7 +561,7 @@ pub fn show(ctx: &Context, app: &mut App) {
             can_stream,
         } => {
             let response = modal("export results").show(ctx, |ui| {
-                ui.set_width(410.0);
+                ui.set_width(450.0);
                 ui.label(text(tr("Export results"), 18.0, palette().ink).strong());
                 ui.add_space(6.0);
                 ui.label(text(tr("Format"), 12.5, palette().muted));
@@ -551,6 +600,7 @@ pub fn show(ctx: &Context, app: &mut App) {
                 !(matches!(response.inner, Submit::Dismiss) || response.should_close())
             }
         }
+        Dialog::Import(state) => super::import_dialog::show(ctx, app, state),
         Dialog::ChooseObject {
             profile,
             name,
@@ -602,19 +652,23 @@ pub fn show(ctx: &Context, app: &mut App) {
 pub(super) enum SettingsPage {
     Appearance,
     Editor,
+    Formatting,
     Results,
     Connections,
     Export,
+    Ai,
     Updates,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Editor,
+        Self::Formatting,
         Self::Results,
         Self::Connections,
         Self::Export,
+        Self::Ai,
         Self::Updates,
     ];
 
@@ -622,9 +676,11 @@ impl SettingsPage {
         match self {
             Self::Appearance => tr("Appearance"),
             Self::Editor => tr("SQL editor"),
+            Self::Formatting => tr("SQL formatting"),
             Self::Results => tr("Results"),
             Self::Connections => tr("Connections"),
             Self::Export => tr("Export"),
+            Self::Ai => tr("AI assistant"),
             Self::Updates => tr("Updates"),
         }
     }
@@ -633,9 +689,11 @@ impl SettingsPage {
         match self {
             Self::Appearance => Icon::Sliders,
             Self::Editor => Icon::Query,
+            Self::Formatting => Icon::Format,
             Self::Results => Icon::Table,
             Self::Connections => Icon::Shield,
             Self::Export => Icon::Export,
+            Self::Ai => Icon::Sparkles,
             Self::Updates => Icon::Download,
         }
     }
@@ -746,13 +804,58 @@ fn choice_control<T: Copy + PartialEq>(
         });
 }
 
+fn font_picker(ui: &mut Ui, id: &'static str, value: &mut String, code_font: bool) {
+    if button(ui, Some(Icon::Folder), "", ButtonKind::Outline)
+        .on_hover_text(tr("Choose custom font file (.ttf / .otf / .ttc)"))
+        .clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("Font files"), &["ttf", "otf", "ttc"])
+            .pick_file()
+    {
+        *value = path.to_string_lossy().into_owned();
+    }
+    let display = if value.trim().is_empty() {
+        tr("System default").to_owned()
+    } else if std::path::Path::new(value).is_file() {
+        std::path::Path::new(value)
+            .file_name()
+            .map_or_else(|| value.clone(), |f| f.to_string_lossy().into_owned())
+    } else {
+        value.clone()
+    };
+    ComboBox::from_id_salt(id)
+        .width(196.0)
+        .selected_text(display)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), tr("System default"));
+            if code_font {
+                let default_name = crate::preferences::DEFAULT_CODE_FONT;
+                if !installed_fonts()
+                    .iter()
+                    .any(|f| f.label.eq_ignore_ascii_case(default_name))
+                {
+                    ui.selectable_value(
+                        value,
+                        default_name.to_owned(),
+                        format!("{default_name} ({})", tr("if installed")),
+                    );
+                }
+            }
+            for font in installed_fonts() {
+                ui.selectable_value(value, font.label.clone(), &font.label);
+            }
+        });
+}
+
 fn settings(
     ctx: &Context,
     app: &mut App,
     draft: &mut Preferences,
     error: &mut Option<String>,
     page: &mut SettingsPage,
+    ai_draft: &mut AiSettingsDraft,
 ) -> bool {
+    ai_draft.poll();
     let mut trigger_update_check = false;
     let modal_w = (ctx.content_rect().width() - 64.0).clamp(520.0, 760.0);
     let body_h = (ctx.content_rect().height() - 190.0).clamp(260.0, 460.0);
@@ -924,12 +1027,70 @@ fn settings(
                                         Slider::new(&mut draft.zoom, 75..=175).suffix("%"),
                                     );
                                 });
+                                settings_card(ui, tr("Fonts"), |ui| {
+                                    setting_row_sized(
+                                        ui,
+                                        tr("SQL editor font"),
+                                        tr("Default: Sarasa Term SC (auto-fallback if not installed)"),
+                                        235.0,
+                                        |ui| {
+                                            font_picker(ui, "font_editor", &mut draft.fonts.editor, true);
+                                        },
+                                    );
+                                    setting_row_sized(
+                                        ui,
+                                        tr("CLI console font"),
+                                        tr("Monospace font for the interactive MySQL console"),
+                                        235.0,
+                                        |ui| {
+                                            font_picker(ui, "font_console", &mut draft.fonts.console, true);
+                                        },
+                                    );
+                                    setting_row_sized(
+                                        ui,
+                                        tr("Query results font"),
+                                        tr("Font used for query result grid cells and SQL errors"),
+                                        235.0,
+                                        |ui| {
+                                            font_picker(ui, "font_results", &mut draft.fonts.results, true);
+                                        },
+                                    );
+                                    setting_row_sized(
+                                        ui,
+                                        tr("Interface font"),
+                                        tr("UI font for menus, sidebar, dialogs, and labels"),
+                                        235.0,
+                                        |ui| {
+                                            font_picker(ui, "font_ui", &mut draft.fonts.ui, false);
+                                        },
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if button(
+                                            ui,
+                                            None,
+                                            tr("Sync editor font to console & results"),
+                                            ButtonKind::Outline,
+                                        )
+                                        .clicked()
+                                        {
+                                            draft.fonts.console = draft.fonts.editor.clone();
+                                            draft.fonts.results = draft.fonts.editor.clone();
+                                        }
+                                    });
+                                });
                                 settings_card(ui, tr("Workspace & layout"), |ui| {
                                     setting_toggle(
                                         ui,
                                         tr("Show connections sidebar"),
                                         tr("Display the left database navigation tree"),
                                         &mut draft.sidebar,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show AI assistant panel"),
+                                        tr("Display the collapsible AI SQL assistant on the right"),
+                                        &mut draft.ai_panel,
                                     );
                                     setting_toggle(
                                         ui,
@@ -1054,12 +1215,6 @@ fn settings(
                                     );
                                     setting_toggle(
                                         ui,
-                                        tr("Uppercase SQL keywords on format"),
-                                        tr("Convert clause keywords to UPPERCASE with Ctrl+Shift+F"),
-                                        &mut draft.editor.format_uppercase,
-                                    );
-                                    setting_toggle(
-                                        ui,
                                         tr("Auto-close brackets and quotes"),
                                         tr("Automatically insert matching ), ', \", and ` while typing"),
                                         &mut draft.editor.auto_close_pairs,
@@ -1082,6 +1237,149 @@ fn settings(
                                         tr("Strip trailing spaces and tabs from each line when saving SQL files"),
                                         &mut draft.editor.trim_trailing_whitespace_on_save,
                                     );
+                                });
+                            }
+                            SettingsPage::Formatting => {
+                                settings_card(ui, tr("Keywords & list layout"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Keyword casing"),
+                                        tr("How SQL keywords and data types are cased on Ctrl+Shift+F"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "fmt_keyword_case",
+                                                &mut draft.editor.format.keyword_case,
+                                                &KeywordCase::ALL,
+                                                KeywordCase::label,
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Indent width"),
+                                        tr("Spaces per indentation level used by SQL Formatter"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for spaces in [8u8, 4, 2] {
+                                                    ui.selectable_value(
+                                                        &mut draft.editor.tab_size,
+                                                        spaces,
+                                                        format!("{spaces}"),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("SELECT / SET column layout"),
+                                        tr("Choose whether column lists wrap onto indented lines or stay inline"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "fmt_select_columns",
+                                                &mut draft.editor.format.select_columns,
+                                                &ListLayout::ALL,
+                                                ListLayout::label,
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Comma placement"),
+                                        tr("Place commas at the end or start of wrapped list lines"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "fmt_comma_style",
+                                                &mut draft.editor.format.comma_style,
+                                                &CommaStyle::ALL,
+                                                CommaStyle::label,
+                                            );
+                                        },
+                                    );
+                                });
+                                settings_card(ui, tr("Clauses & expressions"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Line break before AND / OR"),
+                                        tr("Put AND / OR conditions on indented lines (preserves BETWEEN ... AND)"),
+                                        &mut draft.editor.format.break_and_or,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Indent JOIN ON on a new line"),
+                                        tr("Place JOIN ON conditions on an indented line beneath JOIN"),
+                                        &mut draft.editor.format.indent_join_on,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Wrap GROUP BY and ORDER BY columns"),
+                                        tr("Place each GROUP BY / ORDER BY item on its own indented line"),
+                                        &mut draft.editor.format.break_group_order,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Format CASE WHEN expressions"),
+                                        tr("Indent WHEN, ELSE, and END branches across multiple lines"),
+                                        &mut draft.editor.format.format_case_expr,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Indent CTEs and subqueries"),
+                                        tr("Wrap and indent parenthesized SELECT subqueries and WITH clauses"),
+                                        &mut draft.editor.format.indent_subqueries,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Spaces around operators"),
+                                        tr("Insert spaces around =, >=, !=, +, -, *, and /"),
+                                        &mut draft.editor.format.space_around_operators,
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Blank lines between statements"),
+                                        tr("Empty lines inserted after semicolons between queries"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for lines in [2u8, 1, 0] {
+                                                    ui.selectable_value(
+                                                        &mut draft.editor.format.blank_lines_between_statements,
+                                                        lines,
+                                                        format!("{lines}"),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                });
+                                settings_card(ui, tr("Live preview"), |ui| {
+                                    const SAMPLE: &str = "select u.id, u.name, case when u.score>=90 then 'A' else 'B' end as grade from users u left join orders o on o.user_id=u.id and o.status='paid' where u.active=1 and u.created_at between '2026-01-01' and '2026-12-31' group by u.id, u.name order by u.id desc limit 20;";
+                                    let preview = sql::format_range_with_config(
+                                        SAMPLE,
+                                        0..SAMPLE.len(),
+                                        usize::from(draft.editor.tab_size),
+                                        &draft.editor.format,
+                                    )
+                                    .unwrap_or_else(|_| SAMPLE.to_owned());
+                                    let mut preview_ro = preview.as_str();
+                                    frame(palette().canvas, 10, 8)
+                                        .corner_radius(6)
+                                        .stroke(Stroke::new(1.0_f32, palette().border))
+                                        .show(ui, |ui| {
+                                            ScrollArea::vertical()
+                                                .id_salt("fmt_live_preview")
+                                                .max_height(190.0)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        TextEdit::multiline(&mut preview_ro)
+                                                            .font(FontId::monospace(12.5))
+                                                            .frame(false)
+                                                            .desired_width(ui.available_width()),
+                                                    );
+                                                });
+                                        });
                                 });
                             }
                             SettingsPage::Results => {
@@ -1307,9 +1605,394 @@ fn settings(
                                     setting_toggle(
                                         ui,
                                         tr("Write SQL NULL as NULL text"),
-                                        tr("Output literal NULL instead of empty cells in CSV"),
+                                        tr("Output literal NULL instead of empty cells in CSV / Excel"),
                                         &mut draft.results.csv_null_literal,
                                     );
+                                });
+                            }
+                            SettingsPage::Ai => {
+                                settings_card(ui, tr("AI engine & connection"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Backend engine"),
+                                        tr("Use direct LLM API or reuse a local CLI agent installed on this machine"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "ai_engine_choice",
+                                                &mut draft.ai.engine,
+                                                &AiEngine::ALL,
+                                                AiEngine::label,
+                                            );
+                                        },
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(text(
+                                            tr("Detected local agents:"),
+                                            11.5,
+                                            palette().muted,
+                                        ));
+                                        for agent in ai::detected_agents() {
+                                            let found = agent.path.is_some();
+                                            let badge = if found {
+                                                msg!("{} ✓", "{} ✓", agent.kind.label())
+                                            } else {
+                                                msg!("{} (not found)", "{}（未检测到）", agent.kind.label())
+                                            };
+                                            let resp = pill(
+                                                ui,
+                                                &badge,
+                                                if found {
+                                                    palette().soft
+                                                } else {
+                                                    palette().surface
+                                                },
+                                                if found {
+                                                    palette().accent
+                                                } else {
+                                                    palette().muted
+                                                },
+                                            );
+                                            if let Some(p) = &agent.path {
+                                                resp.on_hover_text(p.display().to_string());
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let testing = ai_draft.testing.is_some();
+                                        if ui
+                                            .add_enabled_ui(!testing, |ui| {
+                                                button(
+                                                    ui,
+                                                    Some(Icon::Link),
+                                                    tr("Test AI connection"),
+                                                    ButtonKind::Outline,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            ai_draft.test_feedback = None;
+                                            ai_draft.testing = Some(ai::test_connection_async(
+                                                ctx.clone(),
+                                                draft.ai.clone(),
+                                                ai_draft.api_key.clone(),
+                                            ));
+                                        }
+                                        if testing {
+                                            ui.spinner();
+                                            ui.label(text(tr("Testing…"), 12.0, palette().muted));
+                                        } else if let Some((msg_text, is_err)) =
+                                            &ai_draft.test_feedback
+                                        {
+                                            ui.add(
+                                                Label::new(text(
+                                                    msg_text,
+                                                    12.0,
+                                                    if *is_err {
+                                                        palette().error
+                                                    } else {
+                                                        palette().accent
+                                                    },
+                                                ))
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                });
+
+                                match draft.ai.engine {
+                                    AiEngine::DirectApi => {
+                                        settings_card(ui, tr("Direct LLM API"), |ui| {
+                                            ui.label(text(
+                                                tr("Quick provider presets"),
+                                                12.0,
+                                                palette().muted,
+                                            ));
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                                for preset in ai::API_PRESETS {
+                                                    let active = draft
+                                                        .ai
+                                                        .base_url
+                                                        .trim_end_matches('/')
+                                                        .eq_ignore_ascii_case(preset.base_url);
+                                                    if pill(
+                                                        ui,
+                                                        preset.name,
+                                                        if active {
+                                                            palette().selection
+                                                        } else {
+                                                            palette().surface
+                                                        },
+                                                        if active {
+                                                            palette().accent
+                                                        } else {
+                                                            palette().ink
+                                                        },
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        draft.ai.protocol = preset.protocol;
+                                                        draft.ai.base_url =
+                                                            preset.base_url.to_owned();
+                                                        draft.ai.model =
+                                                            preset.default_model.to_owned();
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(8.0);
+                                            setting_row(
+                                                ui,
+                                                tr("API protocol"),
+                                                tr("OpenAI Chat Completions or Anthropic Messages"),
+                                                |ui| {
+                                                    choice_control(
+                                                        ui,
+                                                        "ai_api_protocol",
+                                                        &mut draft.ai.protocol,
+                                                        &ApiProtocol::ALL,
+                                                        ApiProtocol::label,
+                                                    );
+                                                },
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("Base URL"),
+                                                tr("API endpoint root (e.g. https://api.deepseek.com/v1)"),
+                                                240.0,
+                                                |ui| {
+                                                    ui.add(
+                                                        TextEdit::singleline(&mut draft.ai.base_url)
+                                                            .desired_width(236.0)
+                                                            .hint_text("https://api.openai.com/v1"),
+                                                    );
+                                                },
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("Model"),
+                                                tr("Model identifier sent to the API"),
+                                                240.0,
+                                                |ui| {
+                                                    ui.add(
+                                                        TextEdit::singleline(&mut draft.ai.model)
+                                                            .desired_width(236.0)
+                                                            .hint_text("gpt-4o-mini"),
+                                                    );
+                                                },
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("API Key"),
+                                                tr("Stored encrypted in Windows Credential Manager (never plaintext)"),
+                                                240.0,
+                                                |ui| {
+                                                    if button(
+                                                        ui,
+                                                        None,
+                                                        if ai_draft.show_api_key {
+                                                            tr("Hide")
+                                                        } else {
+                                                            tr("Show")
+                                                        },
+                                                        ButtonKind::Ghost,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        ai_draft.show_api_key =
+                                                            !ai_draft.show_api_key;
+                                                    }
+                                                    let edited = ui
+                                                        .add(
+                                                            TextEdit::singleline(
+                                                                &mut ai_draft.api_key,
+                                                            )
+                                                            .password(!ai_draft.show_api_key)
+                                                            .desired_width(184.0)
+                                                            .hint_text(tr("Optional for local Ollama")),
+                                                        )
+                                                        .changed();
+                                                    if edited {
+                                                        ai_draft.api_key_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                            setting_slider(
+                                                ui,
+                                                tr("Temperature"),
+                                                tr("Lower values produce more deterministic SQL (0.0 – 2.0)"),
+                                                Slider::new(&mut draft.ai.temperature, 0.0..=2.0)
+                                                    .step_by(0.05)
+                                                    .fixed_decimals(2),
+                                            );
+                                        });
+                                    }
+                                    AiEngine::LocalAgent => {
+                                        settings_card(ui, tr("Local CLI Agent"), |ui| {
+                                            setting_row(
+                                                ui,
+                                                tr("CLI agent"),
+                                                tr("Reuse your existing local agent login, quota, and tools"),
+                                                |ui| {
+                                                    choice_control(
+                                                        ui,
+                                                        "ai_local_agent_kind",
+                                                        &mut draft.ai.agent_kind,
+                                                        &LocalAgentKind::ALL,
+                                                        LocalAgentKind::label,
+                                                    );
+                                                },
+                                            );
+                                            let resolved = ai::resolve_agent_binary(
+                                                draft.ai.agent_kind,
+                                                &draft.ai.agent_custom_path,
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("Custom executable path"),
+                                                &resolved.as_ref().map_or_else(
+                                                    || tr("Leave blank for auto-detection").to_owned(),
+                                                    |p| {
+                                                        msg!(
+                                                            "Resolved: {}",
+                                                            "已解析：{}",
+                                                            p.display()
+                                                        )
+                                                    },
+                                                ),
+                                                240.0,
+                                                |ui| {
+                                                    if button(
+                                                        ui,
+                                                        Some(Icon::Folder),
+                                                        "",
+                                                        ButtonKind::Outline,
+                                                    )
+                                                    .on_hover_text(tr("Browse executable"))
+                                                    .clicked()
+                                                        && let Some(path) = rfd::FileDialog::new()
+                                                            .add_filter(
+                                                                tr("Executables"),
+                                                                &["exe", "cmd", "bat", "ps1"],
+                                                            )
+                                                            .pick_file()
+                                                    {
+                                                        draft.ai.agent_custom_path =
+                                                            path.to_string_lossy().into_owned();
+                                                    }
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut draft.ai.agent_custom_path,
+                                                        )
+                                                        .desired_width(198.0)
+                                                        .hint_text(tr("Auto-detect")),
+                                                    );
+                                                },
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("Model override"),
+                                                tr("Optional --model flag passed to the local CLI agent"),
+                                                240.0,
+                                                |ui| {
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut draft.ai.agent_model,
+                                                        )
+                                                        .desired_width(236.0)
+                                                        .hint_text(tr("Use agent default")),
+                                                    );
+                                                },
+                                            );
+                                            setting_row_sized(
+                                                ui,
+                                                tr("Extra CLI arguments"),
+                                                tr("Optional whitespace-separated flags appended to the command"),
+                                                240.0,
+                                                |ui| {
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut draft.ai.agent_extra_args,
+                                                        )
+                                                        .desired_width(236.0)
+                                                        .hint_text(tr("Optional")),
+                                                    );
+                                                },
+                                            );
+                                            setting_toggle(
+                                                ui,
+                                                tr("Allow agent to edit active .sql file"),
+                                                tr("When enabled, edits written to the tab's backing .sql file hot-reload into the editor (Ctrl+Z supported)"),
+                                                &mut draft.ai.agent_allow_file_edit,
+                                            );
+                                        });
+                                    }
+                                }
+
+                                settings_card(ui, tr("Context & active file bridge"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Include current tab SQL & selection"),
+                                        tr("Attach active editor SQL and selection automatically with each AI request"),
+                                        &mut draft.ai.include_editor_sql,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Include column comments in schema"),
+                                        tr("Send MySQL column comments to improve business-term SQL generation"),
+                                        &mut draft.ai.include_column_comments,
+                                    );
+                                    setting_slider(
+                                        ui,
+                                        tr("Max schema tables attached"),
+                                        tr("Upper limit of tables included in prompt metadata (1 – 50)"),
+                                        Slider::new(&mut draft.ai.max_schema_tables, 1..=50),
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Auto-save .sql file after applying AI SQL"),
+                                        tr("Automatically save changes to disk when applying AI SQL on a saved file tab"),
+                                        &mut draft.ai.auto_save_backing_file,
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(text(tr("Custom system prompt"), 13.0, palette().ink));
+                                    ui.label(text(
+                                        tr("Optional extra rules (e.g. naming conventions, MySQL 8 idioms, business prefixes)"),
+                                        11.5,
+                                        palette().muted,
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        TextEdit::multiline(&mut draft.ai.system_prompt)
+                                            .desired_rows(3)
+                                            .desired_width(ui.available_width())
+                                            .hint_text(tr("Optional")),
+                                    );
+                                    ui.add_space(6.0);
+                                    let manifest = ai::active_context_path().display().to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.label(text(
+                                            tr("Active context manifest:"),
+                                            11.5,
+                                            palette().muted,
+                                        ));
+                                        ui.add(
+                                            Label::new(
+                                                text(&manifest, 11.5, palette().muted).monospace(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&manifest);
+                                        if button(ui, Some(Icon::Copy), "", ButtonKind::Ghost)
+                                            .on_hover_text(tr("Copy path"))
+                                            .clicked()
+                                        {
+                                            ctx.copy_text(manifest);
+                                        }
+                                    });
                                 });
                             }
                             SettingsPage::Updates => {
@@ -1386,6 +2069,15 @@ fn settings(
         return false;
     }
     if matches!(response.inner, Submit::Save) {
+        if ai_draft.api_key_dirty
+            && let Err(message) = ai::save_api_key(&mut draft.ai, &ai_draft.api_key)
+        {
+            *error = Some(msg!(
+                "Could not save AI API key: {message}",
+                "无法保存 AI API Key：{message}"
+            ));
+            return true;
+        }
         match app.save_settings(ctx, draft.clone()) {
             Ok(()) => {
                 app.notice(tr("Settings saved"), false);
@@ -2317,6 +3009,8 @@ fn shortcuts(ctx: &Context) -> bool {
                     (tr("Toggle line comment"), "Ctrl+/"),
                     (tr("Indent / outdent"), "Tab / Shift+Tab"),
                     (tr("Complete SQL"), "Ctrl+Space"),
+                    (tr("AI generate SQL"), "Ctrl+K"),
+                    (tr("Toggle AI assistant"), "Ctrl+Shift+A"),
                     (tr("Find / Replace"), "Ctrl+F / Ctrl+H"),
                     (tr("View object source"), tr("Ctrl+Click")),
                     (tr("Copy selection"), "Ctrl+C"),
@@ -2384,6 +3078,52 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                 false,
                             );
                             ui.end_row();
+                            ui.label(text(tr("Group"), 13.0, palette().ink));
+                            ui.horizontal(|ui| {
+                                let existing_groups: Vec<String> = {
+                                    let mut set = std::collections::BTreeSet::new();
+                                    for p in &app.profiles {
+                                        let g = p.group.trim();
+                                        if !g.is_empty() {
+                                            set.insert(g.to_owned());
+                                        }
+                                    }
+                                    set.into_iter().collect()
+                                };
+                                let input_w = if existing_groups.is_empty() {
+                                    316.0
+                                } else {
+                                    216.0
+                                };
+                                changed |= ui
+                                    .add_sized(
+                                        [input_w, 28.0],
+                                        TextEdit::singleline(&mut form.profile.group)
+                                            .hint_text(tr("Optional (e.g. Development, Production)")),
+                                    )
+                                    .changed();
+                                if !existing_groups.is_empty() {
+                                    ComboBox::from_id_salt("Connection group picker")
+                                        .width(92.0)
+                                        .selected_text(tr("Select…"))
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(form.profile.group.trim().is_empty(), tr("Ungrouped")).clicked() {
+                                                form.profile.group.clear();
+                                                changed = true;
+                                            }
+                                            for g in &existing_groups {
+                                                if ui
+                                                    .selectable_label(form.profile.group == *g, g)
+                                                    .clicked()
+                                                {
+                                                    form.profile.group = g.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                            ui.end_row();
                             changed |=
                                 field(ui, tr("Host"), &mut form.profile.host, tr("Hostname or IP"), false);
                             ui.end_row();
@@ -2411,6 +3151,16 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                 tr("Optional"),
                                 false,
                             );
+                            ui.end_row();
+                            ui.label(text(tr("Note"), 13.0, palette().ink));
+                            changed |= ui
+                                .add_sized(
+                                    [316.0, 48.0],
+                                    TextEdit::multiline(&mut form.profile.note)
+                                        .desired_rows(2)
+                                        .hint_text(tr("Optional notes for this server (usage, owner, etc.)")),
+                                )
+                                .changed();
                             ui.end_row();
                             ui.label(text(tr("Environment"), 13.0, palette().ink));
                             ui.horizontal(|ui| {

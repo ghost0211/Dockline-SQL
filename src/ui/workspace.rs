@@ -195,6 +195,28 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     palette().muted,
                                 ));
                             }
+                            Content::Monitor(monitor) => {
+                                let count = monitor
+                                    .active_grid()
+                                    .map_or(0, |grid| grid.rows.len());
+                                let label = msg!(
+                                    "{} · {count} rows",
+                                    "{} · {count} 项",
+                                    tr(monitor.kind.label())
+                                );
+                                ui.label(text(label, 11.5, palette().muted));
+                            }
+                            Content::Users(users) => {
+                                let count = match &users.data {
+                                    Load::Ready(s) => s.accounts.len(),
+                                    _ => 0,
+                                };
+                                ui.label(text(
+                                    msg!("Users & roles · {count}", "用户与角色 · {count} 项"),
+                                    11.5,
+                                    palette().muted,
+                                ));
+                            }
                         }
                     }
                 });
@@ -271,6 +293,20 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         &app.settings,
                     );
                 }
+                Content::Monitor(monitor) => {
+                    let profile = tab
+                        .profile
+                        .as_deref()
+                        .and_then(|id| app.profiles.iter().find(|p| p.id == id));
+                    super::monitor::show(ui, tab.id, monitor, profile, session, actions);
+                }
+                Content::Users(users) => {
+                    let profile = tab
+                        .profile
+                        .as_deref()
+                        .and_then(|id| app.profiles.iter().find(|p| p.id == id));
+                    super::users::show(ui, tab.id, users, profile, session, actions);
+                }
             }
         });
 }
@@ -297,7 +333,8 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
     bar_ui.spacing_mut().item_spacing.x = 0.0;
 
     let plus_w = 30.0;
-    let scroll_w = (bar_rect.width() - plus_w).max(80.0);
+    let ai_w = 52.0;
+    let scroll_w = (bar_rect.width() - plus_w - ai_w).max(80.0);
     bar_ui.allocate_ui(vec2(scroll_w, tab_bar_height), |ui| {
         ScrollArea::horizontal()
             .id_salt("work tabs")
@@ -315,6 +352,12 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 Content::Query(_) => Icon::Query,
                                 Content::Object(inspector) => object_icon(inspector.object.kind),
                                 Content::Console(_) => Icon::Terminal,
+                                Content::Monitor(m) => match m.kind {
+                                    db::MonitorKind::Processes => Icon::Server,
+                                    db::MonitorKind::Variables => Icon::Sliders,
+                                    db::MonitorKind::Status => Icon::Event,
+                                },
+                                Content::Users(_) => Icon::Users,
                             };
                             let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
                             let online = tab
@@ -522,6 +565,46 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
     {
         actions.push(Action::NewQuery);
     }
+
+    let (ai_rect, ai_resp) = bar_ui.allocate_exact_size(vec2(ai_w, tab_bar_height), Sense::click());
+    if bar_ui.is_rect_visible(ai_rect) {
+        let p = bar_ui.painter_at(ai_rect);
+        let active = app.settings.ai_panel;
+        if active {
+            p.rect_filled(ai_rect.shrink(3.0), 4, palette().soft);
+        } else if ai_resp.hovered() {
+            p.rect_filled(ai_rect.shrink(3.0), 4, palette().nav_panel);
+        }
+        let fg = if active || ai_resp.hovered() {
+            palette().accent
+        } else {
+            palette().muted
+        };
+        Icon::Sparkles.paint(
+            &p,
+            pos2(ai_rect.left() + 15.0, ai_rect.center().y),
+            12.5,
+            fg,
+        );
+        p.text(
+            pos2(ai_rect.left() + 26.0, ai_rect.center().y),
+            Align2::LEFT_CENTER,
+            "AI",
+            FontId::proportional(11.5),
+            fg,
+        );
+    }
+    if ai_resp
+        .on_hover_text(if app.settings.ai_panel {
+            tr("Hide AI assistant (Ctrl+Shift+A)")
+        } else {
+            tr("Show AI assistant (Ctrl+Shift+A)")
+        })
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        actions.push(Action::View(super::menu::View::AiPanel));
+    }
 }
 
 struct Connections<'a> {
@@ -674,6 +757,21 @@ fn query_view(
                 .clicked()
             {
                 actions.push(Action::Find);
+            }
+            if button(
+                ui,
+                Some(Icon::Sparkles),
+                "AI",
+                if query.assist.ai.open {
+                    ButtonKind::Outline
+                } else {
+                    ButtonKind::Ghost
+                },
+            )
+            .on_hover_text(tr("Ctrl+K · Generate SQL with AI in editor"))
+            .clicked()
+            {
+                editor::open_inline_ai(query);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1214,18 +1312,60 @@ fn output_view(
     };
     let selected = query.selected_output;
     if let Some(error) = &report.failure {
-        let resp = frame(palette().error_bg, 12, 7).show(ui, |ui| {
+        let diag = error.diagnosis();
+        let copy_text = error.display_text();
+        let resp = frame(palette().error_bg, 14, 10).show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                let text_width = (ui.available_width() - 36.0).max(120.0);
+                let text_width = (ui.available_width() - 40.0).max(140.0);
                 ui.allocate_ui_with_layout(
                     vec2(text_width, 0.0),
                     Layout::top_down(Align::LEFT),
                     |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let code_badge = match error.code {
+                                Some(code) => format!("ERROR {code}"),
+                                None => tr("SQL ERROR").to_owned(),
+                            };
+                            pill(
+                                ui,
+                                &code_badge,
+                                palette().error.linear_multiply(0.18),
+                                palette().error,
+                            );
+                            if let Some(state) = &error.sql_state {
+                                pill(
+                                    ui,
+                                    &format!("SQLSTATE {state}"),
+                                    palette().surface,
+                                    palette().muted,
+                                );
+                            }
+                            if let Some((title, _)) = diag {
+                                ui.label(text(tr(title), 13.5, palette().error).strong());
+                            }
+                        });
                         ui.add(
-                            Label::new(text(&error.message, 12.5, palette().error))
+                            Label::new(
+                                RichText::new(&error.message)
+                                    .font(results_font_id(ui.ctx(), 12.5))
+                                    .color(palette().ink),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                        if let Some((_, hint)) = diag {
+                            ui.add(
+                                Label::new(text(
+                                    msg!("Hint: {}", "建议：{}", tr(hint)),
+                                    12.0,
+                                    palette().muted,
+                                ))
                                 .wrap()
                                 .selectable(true),
-                        );
+                            );
+                        }
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -1233,7 +1373,7 @@ fn output_view(
                         .on_hover_text(tr("Copy error"))
                         .clicked()
                     {
-                        ui.ctx().copy_text(error.message.clone());
+                        ui.ctx().copy_text(copy_text);
                     }
                 });
             });
@@ -1241,7 +1381,7 @@ fn output_view(
         ui.painter().hline(
             resp.response.rect.x_range(),
             resp.response.rect.bottom() - 0.5,
-            Stroke::new(1.0_f32, palette().border),
+            Stroke::new(1.0_f32, palette().error.linear_multiply(0.35)),
         );
     }
     match report.outputs.get(selected) {

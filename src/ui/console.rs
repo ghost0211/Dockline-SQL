@@ -100,6 +100,7 @@ impl Console {
         }
         let formatted = format_report(report, vertical);
         self.append(&formatted);
+        self.focus_input = true;
     }
 
     pub(super) fn record_history(&mut self, raw: &str) {
@@ -302,7 +303,7 @@ pub(super) fn format_report(report: &db::RunReport, vertical: bool) -> String {
         out.push('\n');
     }
     if let Some(failure) = &report.failure {
-        out.push_str(&format!("ERROR: {}\n\n", failure.message));
+        out.push_str(&format!("{}\n\n", failure.display_text()));
     } else if report.outputs.is_empty() {
         out.push_str(&format!(
             "Query OK ({:.2} sec)\n\n",
@@ -496,6 +497,7 @@ pub(super) fn show(
                 }
                 if button(ui, None, tr("Clear"), ButtonKind::Ghost).clicked() {
                     console.transcript.clear();
+                    console.focus_input = true;
                 }
                 if (running || cancelling)
                     && let Some(p) = profile
@@ -532,87 +534,52 @@ pub(super) fn show(
     let term_fg = rgb(0xE2E8F0);
     let term_prompt = rgb(0x5EEAD4);
     let term_muted = rgb(0x7C8DA1);
-    let term_border = rgb(0x243040);
-    let font = FontId::monospace(f32::from(settings.editor.font_size));
+    let font = console_font_id(ui.ctx(), f32::from(settings.editor.font_size));
 
     let mut submit = false;
-    TopBottomPanel::bottom(Id::new(("console input bar", tab)))
-        .frame(frame(rgb(0x161E29), 12, 8))
-        .show_inside(ui, |ui| {
-            let rect = ui.max_rect();
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top() + 0.5,
-                Stroke::new(1.0_f32, term_border),
-            );
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(console.prompt())
-                        .font(font.clone())
-                        .color(term_prompt)
-                        .strong(),
-                );
-                let input_id = Id::new(("console-input", tab));
-                let input_focused = ui.ctx().memory(|m| m.has_focus(input_id));
-                if input_focused {
-                    if ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
-                    {
-                        console.history_prev();
-                    } else if ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
-                    {
-                        console.history_next();
-                    }
-                }
-                let run_w = 64.0;
-                let edit_w = (ui.available_width() - run_w - 8.0).max(120.0);
-                let edit = ui.add_enabled(
-                    !busy,
-                    TextEdit::singleline(&mut console.input)
-                        .id(input_id)
-                        .font(font.clone())
-                        .text_color(term_fg)
-                        .frame(false)
-                        .hint_text(
-                            RichText::new(if connected {
-                                tr("Type SQL or 'help' and press Enter…")
-                            } else {
-                                tr("Connection is offline")
-                            })
-                            .font(font.clone())
-                            .color(term_muted),
-                        )
-                        .desired_width(edit_w),
-                );
-                if console.focus_input {
-                    edit.request_focus();
-                    console.focus_input = false;
-                }
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    submit = true;
-                    edit.request_focus();
-                }
-                if ui
-                    .add_enabled_ui(!busy && !console.input.trim().is_empty(), |ui| {
-                        button(ui, Some(Icon::Play), tr("Run"), ButtonKind::Primary)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    submit = true;
-                }
-            });
-        });
+    let input_id = Id::new(("console-input", tab));
+    let output_id = Id::new(("console-output", tab));
 
     CentralPanel::default()
-        .frame(frame(term_bg, 12, 10))
+        .frame(frame(term_bg, 14, 10))
         .show_inside(ui, |ui| {
             let scroll_rect = ui.available_rect_before_wrap();
-            let output_id = Id::new(("console-output", tab));
             let stick = std::mem::take(&mut console.scroll_to_bottom);
+            let input_focused = ui.ctx().memory(|m| m.has_focus(input_id));
+
+            // Handle shell-style keybindings before the inline TextEdit consumes them.
+            let mut move_cursor_end = false;
+            if input_focused && !busy {
+                let single_line = !console.input.contains('\n');
+                if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                {
+                    submit = true;
+                } else if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(Modifiers::CTRL, Key::L))
+                {
+                    console.transcript.clear();
+                    console.scroll_to_bottom = true;
+                } else if single_line
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                {
+                    console.history_prev();
+                    move_cursor_end = true;
+                } else if single_line
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+                {
+                    console.history_next();
+                    move_cursor_end = true;
+                }
+            }
+
+            let mut request_input_focus = std::mem::take(&mut console.focus_input);
             ScrollArea::both()
                 .id_salt(("console-scroll", tab))
                 .auto_shrink([false, false])
@@ -623,30 +590,106 @@ pub(super) fn show(
                         | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
                 )
                 .show(ui, |ui| {
-                    let mut text_view = console.transcript.as_str();
-                    let out = TextEdit::multiline(&mut text_view)
-                        .id(output_id)
-                        .font(font)
-                        .text_color(term_fg)
-                        .frame(false)
-                        .code_editor()
-                        .desired_width(scroll_rect.width().max(240.0))
-                        .show(ui);
-                    if ui.ctx().is_being_dragged(out.response.id)
-                        && ui.input(|i| i.pointer.primary_down())
-                    {
-                        let wheel = ui.input(|i| i.smooth_scroll_delta);
-                        if wheel != Vec2::ZERO {
-                            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-                            ui.scroll_with_delta_animation(
-                                wheel,
-                                egui::style::ScrollAnimation::none(),
-                            );
-                            ui.ctx().request_repaint();
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let content_w = scroll_rect.width().max(260.0);
+
+                    // 1. Historical transcript (selectable & copyable, zero artificial padding).
+                    if !console.transcript.is_empty() {
+                        let mut text_view = console.transcript.trim_end_matches('\n');
+                        let out = TextEdit::multiline(&mut text_view)
+                            .id(output_id)
+                            .font(font.clone())
+                            .text_color(term_fg)
+                            .frame(false)
+                            .code_editor()
+                            .desired_rows(1)
+                            .desired_width(content_w)
+                            .show(ui);
+                        if ui.ctx().is_being_dragged(out.response.id)
+                            && ui.input(|i| i.pointer.primary_down())
+                        {
+                            let wheel = ui.input(|i| i.smooth_scroll_delta);
+                            if wheel != Vec2::ZERO {
+                                ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                                ui.scroll_with_delta_animation(
+                                    wheel,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
-                    if stick {
-                        ui.scroll_to_cursor(Some(Align::BOTTOM));
+
+                    // 2. Inline active prompt directly below the last output line.
+                    let prompt_row = ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let prompt_text = console.prompt();
+                        let prompt_resp = ui.label(
+                            RichText::new(&prompt_text)
+                                .font(font.clone())
+                                .color(term_prompt)
+                                .strong(),
+                        );
+                        if running {
+                            ui.add(Spinner::new().size(13.0).color(term_prompt));
+                            ui.label(
+                                RichText::new(tr("Executing…"))
+                                    .font(font.clone())
+                                    .color(term_muted),
+                            );
+                            None
+                        } else {
+                            let edit_w = (content_w - prompt_resp.rect.width() - 10.0).max(160.0);
+                            let mut output = TextEdit::multiline(&mut console.input)
+                                .id(input_id)
+                                .font(font.clone())
+                                .text_color(term_fg)
+                                .frame(false)
+                                .code_editor()
+                                .desired_rows(1)
+                                .desired_width(edit_w)
+                                .hint_text(
+                                    RichText::new(if connected {
+                                        tr("Type SQL or 'help' (Enter to run, Shift+Enter newline)")
+                                    } else {
+                                        tr("Connection is offline")
+                                    })
+                                    .font(font.clone())
+                                    .color(term_muted),
+                                )
+                                .show(ui);
+                            if move_cursor_end {
+                                let end = egui::text::CCursor::new(console.input.chars().count());
+                                output
+                                    .state
+                                    .cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                output.state.store(ui.ctx(), input_id);
+                            }
+                            if output.response.changed() {
+                                console.scroll_to_bottom = true;
+                            }
+                            Some(output.response)
+                        }
+                    });
+
+                    // 3. Clicking empty dark canvas below the prompt focuses the inline cursor.
+                    let remaining_h = (scroll_rect.height() - ui.min_rect().height()).max(64.0);
+                    let (_, filler) =
+                        ui.allocate_exact_size(vec2(content_w, remaining_h), Sense::click());
+                    if filler.clicked() {
+                        request_input_focus = true;
+                    }
+
+                    if let Some(edit_resp) = prompt_row.inner {
+                        if request_input_focus && !busy {
+                            edit_resp.request_focus();
+                        }
+                        if stick {
+                            edit_resp.scroll_to_me(Some(Align::BOTTOM));
+                        }
+                    } else if stick {
+                        prompt_row.response.scroll_to_me(Some(Align::BOTTOM));
                     }
                 });
         });

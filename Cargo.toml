@@ -1,6 +1,6 @@
 [package]
 name = "dockline-sql"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A desktop MySQL client"
@@ -8,6 +8,7 @@ description = "A desktop MySQL client"
 [dependencies]
 csv = "1.4"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio", "wayland"] }
 serde = { version = "1", features = ["derive"] }

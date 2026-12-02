@@ -1,6 +1,7 @@
 pub mod completion;
 pub mod navigation;
 
+use crate::preferences::{CommaStyle, KeywordCase, ListLayout, SqlFormat};
 use sqlparser::{dialect::MySqlDialect, parser::Parser};
 use std::ops::Range;
 
@@ -546,18 +547,142 @@ pub fn check(sql: &str) -> Check {
     result
 }
 
-// Retain original token spelling and adjacency for identifiers, operators, literals and comments.
-// Only layout and unambiguous clause keywords change, including inside nested SELECTs.
-#[allow(dead_code)]
-pub fn format_range(sql: &str, range: Range<usize>) -> Result<String, &'static str> {
-    format_range_with_options(sql, range, 4, true)
+/// Converts SQL identifier/keyword case inside `range` while preserving string literals,
+/// comments, numeric literals (e.g. `1.3e-4`, `0x1f`), and charset/hex string introducers.
+pub fn transform_case_range(sql: &str, range: Range<usize>, uppercase: bool) -> String {
+    let start = range.start.min(sql.len());
+    let end = range.end.min(sql.len()).max(start);
+    if start == end {
+        return String::new();
+    }
+    let tokens = lex(sql);
+    let mut out = String::with_capacity(end - start);
+    let mut cursor = start;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let tok_end = tok.end();
+        if tok_end <= start {
+            continue;
+        }
+        if tok.start >= end {
+            break;
+        }
+        let seg_start = tok.start.max(cursor);
+        let seg_end = tok_end.min(end);
+        if seg_start > cursor {
+            out.push_str(&sql[cursor..seg_start]);
+        }
+        let slice = &sql[seg_start..seg_end];
+        let is_string_introducer = tok.kind == Kind::Word
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.kind == Kind::String && next.start == tok_end);
+        let preserve =
+            matches!(tok.kind, Kind::String | Kind::Comment | Kind::Number) || is_string_introducer;
+        if preserve {
+            out.push_str(slice);
+        } else if uppercase {
+            out.push_str(&slice.to_uppercase());
+        } else {
+            out.push_str(&slice.to_lowercase());
+        }
+        cursor = seg_end;
+    }
+    if cursor < end {
+        out.push_str(&sql[cursor..end]);
+    }
+    out
 }
 
-pub fn format_range_with_options(
+// Retain original token spelling and adjacency for identifiers, literals and comments.
+// Layout and keyword casing are controlled by `SqlFormat`.
+#[allow(dead_code)]
+pub fn format_range(sql: &str, range: Range<usize>) -> Result<String, &'static str> {
+    format_range_with_config(sql, range, 4, &SqlFormat::default())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FmtClause {
+    None,
+    Select,
+    From,
+    Join,
+    On,
+    Where,
+    GroupBy,
+    Having,
+    OrderBy,
+    Set,
+    Values,
+    With,
+}
+
+struct FmtFrame {
+    is_subquery: bool,
+    clause: FmtClause,
+    between_pending: bool,
+    case_depth: usize,
+    base_indent: usize,
+}
+
+impl FmtFrame {
+    fn root() -> Self {
+        Self {
+            is_subquery: true,
+            clause: FmtClause::None,
+            between_pending: false,
+            case_depth: 0,
+            base_indent: 0,
+        }
+    }
+}
+
+fn next_code_token<'a>(tokens: &[Token<'a>], from: usize) -> Option<Token<'a>> {
+    tokens[from..]
+        .iter()
+        .copied()
+        .find(|tok| tok.kind != Kind::Comment)
+}
+
+fn is_identifier_introducer(tok: Token<'_>) -> bool {
+    tok.kind == Kind::Word
+        && in_words(
+            tok.text,
+            "FROM JOIN INTO AS TABLE VIEW DATABASE SCHEMA PROCEDURE FUNCTION TRIGGER EVENT USE WITH",
+        )
+}
+
+fn is_keyword_after_introducer(text: &str) -> bool {
+    in_words(
+        text,
+        "RECURSIVE LATERAL ONLY IF EXISTS NOT TEMPORARY OR REPLACE IGNORE SELECT WITH DISTINCT ALL PARTITION",
+    )
+}
+
+fn is_keyword_before_paren(text: &str) -> bool {
+    in_words(
+        text,
+        "SELECT FROM WHERE HAVING ON AND OR NOT IN EXISTS AS VALUES VALUE OVER USING CASE WHEN THEN ELSE UNION EXCEPT INTERSECT WITH JOIN SET RETURN INTERVAL DISTINCT ALL ANY SOME",
+    )
+}
+
+fn is_arithmetic_op(text: &str) -> bool {
+    matches!(text, "+" | "-" | "*" | "/" | "%")
+}
+
+fn token_ends_value(tok: Token<'_>, was_keyword: bool) -> bool {
+    match tok.kind {
+        Kind::Identifier | Kind::Number | Kind::String | Kind::Variable => true,
+        Kind::Symbol => tok.text == ")",
+        Kind::Word => !was_keyword || in_words(tok.text, "NULL TRUE FALSE END"),
+        Kind::Comment => false,
+    }
+}
+
+pub fn format_range_with_config(
     sql: &str,
     range: Range<usize>,
     tab_size: usize,
-    uppercase_keywords: bool,
+    cfg: &SqlFormat,
 ) -> Result<String, &'static str> {
     let indent_unit = " ".repeat(tab_size.clamp(2, 8));
     let all = lex(sql);
@@ -586,77 +711,355 @@ pub fn format_range_with_options(
     if tokens.is_empty() {
         return Ok(input.into());
     }
-    let mut out = String::with_capacity(input.len());
-    let mut depth = 0usize;
-    let mut list = vec![false];
+
+    let mut out = String::with_capacity(input.len() + 64);
+    let mut frames = vec![FmtFrame::root()];
+    let mut prev_code: Option<(Token<'_>, bool)> = None;
+    let mut prev_was_binary_op = false;
+    let mut prev_was_unary_sign = false;
+    let mut after_semi_comment = false;
+    let stmt_sep = "\n".repeat(1 + usize::from(cfg.blank_lines_between_statements.min(2)));
+
     out.push_str(&input[..tokens[0].start]);
+
     for (i, &t) in tokens.iter().enumerate() {
         let prev = i.checked_sub(1).map(|j| tokens[j]);
         let gap = prev.map_or("", |p| &input[p.end()..t.start]);
-        let word = t.kind == Kind::Word && !prev.is_some_and(|p| p.text == "." || p.text == "@");
-        let keyword = word
-            && in_words(
-                t.text,
-                "SELECT FROM WHERE GROUP BY ORDER HAVING LIMIT INNER LEFT RIGHT CROSS OUTER JOIN ON UNION ALL AS AND OR UPDATE INSERT DELETE INTO VALUES SET WITH DISTINCT",
-            );
-        let joining = prev.is_some_and(|p| {
-            in_words(p.text, "LEFT RIGHT INNER OUTER CROSS NATURAL STRAIGHT_JOIN")
-        });
-        let clause = keyword
-            && (in_words(t.text, "FROM WHERE HAVING LIMIT UNION VALUES SET")
-                || (in_words(t.text, "GROUP ORDER")
-                    && tokens.get(i + 1).is_some_and(|n| n.is("BY")))
-                || (in_words(t.text, "LEFT RIGHT CROSS INNER")
-                    && tokens
-                        .get(i + 1)
-                        .is_some_and(|n| n.is("JOIN") || n.is("OUTER")))
-                || (t.is("JOIN") && !joining));
-        if t.text == ")" {
-            depth = depth.saturating_sub(1);
-            if list.len() > 1 {
-                list.pop();
+        let next_raw = tokens.get(i + 1).copied();
+        let next_code = next_code_token(&tokens, i + 1);
+
+        let is_string_introducer = t.kind == Kind::Word
+            && next_raw.is_some_and(|n| n.kind == Kind::String && n.start == t.end());
+
+        let is_keyword = t.kind == Kind::Word
+            && !is_string_introducer
+            && !prev.is_some_and(|p| p.text == "." || p.text == "@")
+            && !next_raw.is_some_and(|n| n.text == ".")
+            && !(prev_code.is_some_and(|(pc, kw)| kw && is_identifier_introducer(pc))
+                && !is_keyword_after_introducer(t.text))
+            && if next_raw.is_some_and(|n| n.text == "(") {
+                is_keyword_before_paren(t.text)
+            } else {
+                in_words(t.text, KEYWORDS) || in_words(t.text, TYPES)
+            };
+
+        let is_binary_op = t.kind == Kind::Symbol
+            && is_arithmetic_op(t.text)
+            && prev_code.is_some_and(|(pc, kw)| token_ends_value(pc, kw))
+            && !next_code.is_some_and(|nc| matches!(nc.text, "," | ";" | ")"));
+
+        let is_unary_sign = t.kind == Kind::Symbol && matches!(t.text, "+" | "-") && !is_binary_op;
+
+        // Pop parenthesis frame when closing `)`.
+        let mut closed_subquery_indent: Option<usize> = None;
+        if t.text == ")" && frames.len() > 1 {
+            let popped = frames.pop().unwrap();
+            if popped.is_subquery {
+                closed_subquery_indent = Some(frames.last().unwrap().base_indent);
             }
         }
+
+        let in_query_frame = frames.last().unwrap().is_subquery;
+        let base_indent = frames.last().unwrap().base_indent;
+        let cur_clause = frames.last().unwrap().clause;
+        let cur_case_depth = frames.last().unwrap().case_depth;
+        let cur_between = frames.last().unwrap().between_pending;
+
+        // Detect clause starters inside query frames.
+        let prev_is_join_prefix = prev_code.is_some_and(|(pc, kw)| {
+            kw && in_words(pc.text, "LEFT RIGHT INNER OUTER CROSS NATURAL")
+        });
+        let starts_join = in_query_frame
+            && is_keyword
+            && ((in_words(t.text, "LEFT RIGHT INNER OUTER CROSS NATURAL")
+                && next_code.is_some_and(|n| in_words(n.text, "JOIN OUTER")))
+                || (t.is("JOIN") && !prev_is_join_prefix)
+                || t.is("STRAIGHT_JOIN"));
+        let starts_group_order = in_query_frame
+            && is_keyword
+            && in_words(t.text, "GROUP ORDER")
+            && next_code.is_some_and(|n| n.is("BY"));
+        let starts_clause = in_query_frame
+            && is_keyword
+            && (in_words(
+                t.text,
+                "FROM WHERE HAVING LIMIT UNION INTERSECT EXCEPT VALUES SET RETURNING",
+            ) || starts_group_order
+                || starts_join
+                || (t.is("SELECT")
+                    && prev_code.is_some_and(|(pc, _)| pc.text != "(" && pc.text != ";"))
+                || (t.is("ON")
+                    && cur_clause == FmtClause::Join
+                    && !next_code.is_some_and(|n| n.is("DUPLICATE"))));
+
+        // Determine if current clause uses a breakable comma list.
+        let breakable_list = in_query_frame
+            && cur_case_depth == 0
+            && match cur_clause {
+                FmtClause::Select | FmtClause::Set => cfg.select_columns != ListLayout::Inline,
+                FmtClause::GroupBy | FmtClause::OrderBy => cfg.break_group_order,
+                _ => false,
+            };
+
+        let is_with_comma = in_query_frame
+            && cur_clause == FmtClause::With
+            && prev_code.is_some_and(|(pc, _)| pc.text == ",")
+            && t.kind != Kind::Comment;
+
+        let is_first_list_item = in_query_frame
+            && cur_case_depth == 0
+            && t.kind != Kind::Comment
+            && !starts_clause
+            && t.text != ";"
+            && t.text != ")"
+            && match cur_clause {
+                FmtClause::Select if cfg.select_columns == ListLayout::NewLineEach => {
+                    prev_code.is_some_and(|(pc, kw)| {
+                        kw && in_words(
+                            pc.text,
+                            "SELECT DISTINCT ALL SQL_CALC_FOUND_ROWS HIGH_PRIORITY",
+                        )
+                    }) && !(is_keyword
+                        && in_words(t.text, "DISTINCT ALL SQL_CALC_FOUND_ROWS HIGH_PRIORITY"))
+                }
+                FmtClause::Set if cfg.select_columns == ListLayout::NewLineEach => {
+                    prev_code.is_some_and(|(pc, kw)| kw && pc.is("SET"))
+                }
+                FmtClause::GroupBy | FmtClause::OrderBy if cfg.break_group_order => {
+                    prev_code.is_some_and(|(pc, kw)| kw && pc.is("BY"))
+                }
+                _ => false,
+            };
+
+        let is_and_or_break = in_query_frame
+            && cfg.break_and_or
+            && is_keyword
+            && matches!(
+                cur_clause,
+                FmtClause::Where | FmtClause::Having | FmtClause::On
+            )
+            && !cur_between
+            && cur_case_depth == 0
+            && in_words(t.text, "AND OR");
+
+        let is_case_when_else = cfg.format_case_expr
+            && is_keyword
+            && cur_case_depth > 0
+            && in_words(t.text, "WHEN ELSE");
+        let is_case_end = cfg.format_case_expr && is_keyword && cur_case_depth > 0 && t.is("END");
+        let list_item_indent = base_indent
+            + usize::from(matches!(
+                cur_clause,
+                FmtClause::Select
+                    | FmtClause::Set
+                    | FmtClause::Where
+                    | FmtClause::Having
+                    | FmtClause::On
+                    | FmtClause::GroupBy
+                    | FmtClause::OrderBy
+            ));
+
+        // Emit whitespace / newline before `t`.
         if let Some(p) = prev {
-            let line_comment = p.kind == Kind::Comment && !p.text.starts_with("/*");
-            let list_break = p.text == "," && list.last() == Some(&true);
+            let prev_line_comment = p.kind == Kind::Comment && !p.text.starts_with("/*");
+            let open_subquery_first = p.text == "(" && frames.last().unwrap().is_subquery;
+            let trailing_comma_break = cfg.comma_style == CommaStyle::Trailing
+                && breakable_list
+                && p.text == ","
+                && t.kind != Kind::Comment;
+            let leading_comma_break =
+                cfg.comma_style == CommaStyle::Leading && breakable_list && t.text == ",";
+
             if p.text == ";" && t.kind != Kind::Comment {
-                out.push_str("\n\n");
-            } else if line_comment
-                || clause
-                || list_break
-                || (t.kind == Kind::Comment && gap.contains('\n'))
+                out.push_str(&stmt_sep);
+            } else if prev_line_comment {
+                out.push('\n');
+                if !after_semi_comment {
+                    let level = if let Some(ind) = closed_subquery_indent {
+                        ind
+                    } else if starts_clause {
+                        if t.is("ON") && cfg.indent_join_on {
+                            base_indent + 1
+                        } else {
+                            base_indent
+                        }
+                    } else if is_and_or_break
+                        || trailing_comma_break
+                        || leading_comma_break
+                        || (breakable_list && prev_code.is_some_and(|(pc, _)| pc.text == ","))
+                    {
+                        base_indent + 1
+                    } else {
+                        base_indent
+                    };
+                    out.push_str(&indent_unit.repeat(level.min(24)));
+                }
+                after_semi_comment = false;
+            } else if t.kind == Kind::Comment && gap.contains('\n') {
+                out.push('\n');
+                out.push_str(&indent_unit.repeat(base_indent.min(24)));
+            } else if let Some(close_ind) = closed_subquery_indent {
+                out.push('\n');
+                out.push_str(&indent_unit.repeat(close_ind.min(24)));
+            } else if open_subquery_first {
+                out.push('\n');
+                out.push_str(&indent_unit.repeat(base_indent.min(24)));
+            } else if starts_clause {
+                if t.is("ON") {
+                    if cfg.indent_join_on {
+                        out.push('\n');
+                        out.push_str(&indent_unit.repeat((base_indent + 1).min(24)));
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push('\n');
+                    out.push_str(&indent_unit.repeat(base_indent.min(24)));
+                }
+            } else if is_with_comma {
+                out.push('\n');
+                out.push_str(&indent_unit.repeat(base_indent.min(24)));
+            } else if is_first_list_item
+                || trailing_comma_break
+                || leading_comma_break
+                || is_and_or_break
             {
                 out.push('\n');
-                out.push_str(&indent_unit.repeat((depth + usize::from(list_break)).min(24)));
-            } else if !gap.is_empty() || p.text == "," || comparison(p.text) || comparison(t.text) {
-                out.push(' ');
+                out.push_str(&indent_unit.repeat((base_indent + 1).min(24)));
+            } else if is_case_when_else {
+                out.push('\n');
+                out.push_str(&indent_unit.repeat((list_item_indent + cur_case_depth).min(24)));
+            } else if is_case_end {
+                out.push('\n');
+                out.push_str(
+                    &indent_unit
+                        .repeat((list_item_indent + cur_case_depth.saturating_sub(1)).min(24)),
+                );
+            } else {
+                // Inline spacing decision.
+                let no_space = p.text == "("
+                    || t.text == ")"
+                    || t.text == ","
+                    || t.text == ";"
+                    || p.text == "."
+                    || t.text == "."
+                    || (p.kind == Kind::Word && t.kind == Kind::String && p.end() == t.start)
+                    || (t.text == "("
+                        && (matches!(p.kind, Kind::Identifier)
+                            || (p.kind == Kind::Word && !prev_code.is_some_and(|(_, kw)| kw))))
+                    || (prev_was_unary_sign
+                        && matches!(
+                            t.kind,
+                            Kind::Number | Kind::Word | Kind::Identifier | Kind::Variable
+                        )
+                        || (prev_was_unary_sign && t.text == "("))
+                    || (p.kind == Kind::Symbol
+                        && matches!(p.text, "~" | "!")
+                        && t.kind != Kind::Comment)
+                    || (!cfg.space_around_operators
+                        && (comparison(p.text)
+                            || comparison(t.text)
+                            || prev_was_binary_op
+                            || is_binary_op));
+                if !no_space {
+                    out.push(' ');
+                }
             }
         }
-        // LEFT and RIGHT can be function names. Preserve original spelling for identifiers and calls.
-        if uppercase_keywords
-            && keyword
-            && !tokens
-                .get(i + 1)
-                .is_some_and(|n| n.text == "." || n.text == "(")
-        {
-            out.push_str(&t.text.to_ascii_uppercase());
+
+        // Emit formatted token text.
+        if is_keyword {
+            match cfg.keyword_case {
+                KeywordCase::Upper => out.push_str(&t.text.to_ascii_uppercase()),
+                KeywordCase::Lower => out.push_str(&t.text.to_ascii_lowercase()),
+                KeywordCase::Preserve => out.push_str(t.text),
+            }
         } else {
             out.push_str(t.text);
         }
+
+        // Update state after emitting `t`.
+        if t.kind == Kind::Comment && prev.is_some_and(|p| p.text == ";") && !gap.contains('\n') {
+            after_semi_comment = true;
+        }
+
         if t.text == "(" {
-            depth += 1;
-            list.push(false);
+            let subquery = cfg.indent_subqueries
+                && next_code
+                    .is_some_and(|n| n.kind == Kind::Word && in_words(n.text, "SELECT WITH"));
+            let next_indent = if subquery {
+                frames.last().unwrap().base_indent + 1
+            } else {
+                frames.last().unwrap().base_indent
+            };
+            frames.push(FmtFrame {
+                is_subquery: subquery,
+                clause: FmtClause::None,
+                between_pending: false,
+                case_depth: 0,
+                base_indent: next_indent,
+            });
+        } else if t.text == ";" {
+            frames.clear();
+            frames.push(FmtFrame::root());
+        } else if is_keyword {
+            let frame = frames.last_mut().unwrap();
+            if t.is("BETWEEN") {
+                frame.between_pending = true;
+            } else if t.is("AND") && frame.between_pending {
+                frame.between_pending = false;
+            } else if t.is("CASE") && cfg.format_case_expr {
+                frame.case_depth += 1;
+            } else if t.is("END") && cfg.format_case_expr && frame.case_depth > 0 {
+                frame.case_depth -= 1;
+            } else if in_query_frame {
+                if t.is("SELECT") {
+                    frame.clause = FmtClause::Select;
+                    frame.between_pending = false;
+                } else if t.is("WITH") {
+                    frame.clause = FmtClause::With;
+                    frame.between_pending = false;
+                } else if t.is("FROM") {
+                    frame.clause = FmtClause::From;
+                    frame.between_pending = false;
+                } else if starts_join {
+                    frame.clause = FmtClause::Join;
+                    frame.between_pending = false;
+                } else if t.is("ON") && frame.clause == FmtClause::Join {
+                    frame.clause = FmtClause::On;
+                    frame.between_pending = false;
+                } else if t.is("WHERE") {
+                    frame.clause = FmtClause::Where;
+                    frame.between_pending = false;
+                } else if t.is("GROUP") && next_code.is_some_and(|n| n.is("BY")) {
+                    frame.clause = FmtClause::GroupBy;
+                    frame.between_pending = false;
+                } else if t.is("HAVING") {
+                    frame.clause = FmtClause::Having;
+                    frame.between_pending = false;
+                } else if t.is("ORDER") && next_code.is_some_and(|n| n.is("BY")) {
+                    frame.clause = FmtClause::OrderBy;
+                    frame.between_pending = false;
+                } else if t.is("SET") {
+                    frame.clause = FmtClause::Set;
+                    frame.between_pending = false;
+                } else if t.is("VALUES") {
+                    frame.clause = FmtClause::Values;
+                    frame.between_pending = false;
+                } else if in_words(t.text, "LIMIT UNION INTERSECT EXCEPT RETURNING") {
+                    frame.clause = FmtClause::None;
+                    frame.between_pending = false;
+                }
+            }
         }
-        if t.text == ";" {
-            depth = 0;
-            list.clear();
-            list.push(false);
-        }
-        if word && (t.is("SELECT") || clause) {
-            *list.last_mut().unwrap() = t.is("SELECT") || t.is("SET");
+
+        if t.kind != Kind::Comment {
+            prev_code = Some((t, is_keyword));
+            prev_was_binary_op = is_binary_op;
+            prev_was_unary_sign = is_unary_sign;
         }
     }
+
     out.push_str(&input[tokens.last().unwrap().end()..]);
     Ok(out)
 }
@@ -984,5 +1387,108 @@ mod tests {
         assert_eq!(stmts[1], "DROP PROCEDURE IF EXISTS `app`.`p`");
         assert!(stmts[2].contains("SELECT '$$ not end';") && stmts[2].ends_with("END"));
         assert!(split_delimiter_script("SELECT 1; SELECT 2;").is_none());
+    }
+
+    #[test]
+    fn transform_case_preserves_strings_comments_numbers_and_introducers() {
+        let sql = "select _utf8mb4'Hello World', \"MixedCase\", 1.3e-4, x'4a', a.user_name from users a -- Keep Comment\n/* Keep Block */ where status = 'Active';";
+        let upper = transform_case_range(sql, 0..sql.len(), true);
+        assert_eq!(
+            upper,
+            "SELECT _utf8mb4'Hello World', \"MixedCase\", 1.3e-4, x'4a', A.USER_NAME FROM USERS A -- Keep Comment\n/* Keep Block */ WHERE STATUS = 'Active';"
+        );
+        let lower = transform_case_range(&upper, 0..upper.len(), false);
+        assert_eq!(lower, sql);
+    }
+
+    #[test]
+    fn formats_sql_with_configurable_rules_and_stays_idempotent() {
+        let sample = "with active as (select id, name from users where active=1) select u.id, u.name, count(*) over (partition by u.dept_id order by u.id), case when u.score>=90 then 'A' else 'B' end as grade from active u left join orders o on o.user_id=u.id and o.status='paid' where u.created_at between '2026-01-01' and '2026-12-31' and u.flag=-1 group by u.id, u.name order by u.id desc limit 20;";
+
+        // 1. Default rules: clean multi-line SELECT, CTE indentation, JOIN ON indent,
+        //    AND break (but BETWEEN...AND preserved!), CASE WHEN formatting, compact window fn.
+        let def =
+            format_range_with_config(sample, 0..sample.len(), 4, &SqlFormat::default()).unwrap();
+        assert!(
+            def.contains("WITH active AS (\n    SELECT\n        id,\n        name"),
+            "{def}"
+        );
+        assert!(
+            def.contains("LEFT JOIN orders o\n    ON o.user_id = u.id\n    AND o.status = 'paid'"),
+            "{def}"
+        );
+        assert!(
+            def.contains("BETWEEN '2026-01-01' AND '2026-12-31'\n    AND u.flag = -1"),
+            "{def}"
+        );
+        assert!(
+            def.contains("count(*) OVER (PARTITION BY u.dept_id ORDER BY u.id)"),
+            "{def}"
+        );
+        assert!(
+            def.contains(
+                "CASE\n        WHEN u.score >= 90 THEN 'A'\n        ELSE 'B'\n    END AS grade"
+            ),
+            "{def}"
+        );
+        assert_eq!(
+            def,
+            format_range_with_config(&def, 0..def.len(), 4, &SqlFormat::default()).unwrap(),
+            "default formatting must be idempotent"
+        );
+
+        // 2. Leading comma + lowercase keywords + break GROUP BY / ORDER BY + 2-space indent.
+        let custom = SqlFormat {
+            keyword_case: KeywordCase::Lower,
+            select_columns: ListLayout::NewLineEach,
+            comma_style: CommaStyle::Leading,
+            break_and_or: false,
+            indent_join_on: false,
+            break_group_order: true,
+            format_case_expr: false,
+            indent_subqueries: true,
+            space_around_operators: false,
+            blank_lines_between_statements: 0,
+        };
+        let formatted_custom =
+            format_range_with_config(sample, 0..sample.len(), 2, &custom).unwrap();
+        assert!(
+            formatted_custom.contains("select\n  u.id\n  , u.name"),
+            "{formatted_custom}"
+        );
+        assert!(
+            formatted_custom.contains("left join orders o on o.user_id=u.id and o.status='paid'"),
+            "{formatted_custom}"
+        );
+        assert!(
+            formatted_custom.contains("group by\n  u.id\n  , u.name"),
+            "{formatted_custom}"
+        );
+        assert_eq!(
+            formatted_custom,
+            format_range_with_config(&formatted_custom, 0..formatted_custom.len(), 2, &custom)
+                .unwrap(),
+            "custom formatting must be idempotent"
+        );
+
+        // 3. Inline SELECT + Preserve keyword case + 2 blank lines between statements.
+        let multi = "Select a, b From t1; select c from t2;";
+        let inline_cfg = SqlFormat {
+            keyword_case: KeywordCase::Preserve,
+            select_columns: ListLayout::Inline,
+            blank_lines_between_statements: 2,
+            ..SqlFormat::default()
+        };
+        let formatted_inline =
+            format_range_with_config(multi, 0..multi.len(), 4, &inline_cfg).unwrap();
+        assert_eq!(
+            formatted_inline,
+            "Select a, b\nFrom t1;\n\n\nselect c\nfrom t2;"
+        );
+        assert_eq!(
+            formatted_inline,
+            format_range_with_config(&formatted_inline, 0..formatted_inline.len(), 4, &inline_cfg)
+                .unwrap()
+        );
     }
 }

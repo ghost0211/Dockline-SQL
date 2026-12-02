@@ -24,14 +24,179 @@ const CELL_LIMIT: usize = 64 * 1024;
 const RESULT_BUDGET: usize = 16 * 1024 * 1024;
 const SESSION_ATTRIBUTE: &str = "dockline_query_session";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Failure {
+    pub code: Option<u16>,
+    pub sql_state: Option<String>,
     pub message: String,
     pub disconnected: bool,
 }
 
+impl Failure {
+    pub fn local(message: impl Into<String>, disconnected: bool) -> Self {
+        Self {
+            code: None,
+            sql_state: None,
+            message: message.into(),
+            disconnected,
+        }
+    }
+
+    pub fn display_text(&self) -> String {
+        match (self.code, self.sql_state.as_deref()) {
+            (Some(code), Some(state)) if !state.is_empty() => {
+                format!("ERROR {code} ({state}): {}", self.message)
+            }
+            (Some(code), _) => format!("ERROR {code}: {}", self.message),
+            _ => self.message.clone(),
+        }
+    }
+
+    /// Returns `(title_key, hint_key)` for well-known MySQL error codes so the UI can
+    /// render clear localized explanations alongside the raw server message.
+    pub fn diagnosis(&self) -> Option<(&'static str, &'static str)> {
+        let code = self.code?;
+        Some(match code {
+            1007 => (
+                "Database already exists",
+                "Use CREATE DATABASE IF NOT EXISTS or choose another database name.",
+            ),
+            1008 => (
+                "Database does not exist",
+                "Verify the schema name or use DROP DATABASE IF EXISTS.",
+            ),
+            1044 | 1045 => (
+                "Access denied",
+                "Check the username, password, client host, and privileges for this server.",
+            ),
+            1046 => (
+                "No database selected",
+                "Double-click or right-click a database in the sidebar to set it active, or run USE `schema`;",
+            ),
+            1048 => (
+                "Column cannot be NULL",
+                "Provide a non-NULL value for this column or allow NULL in the table definition.",
+            ),
+            1049 => (
+                "Unknown database",
+                "Refresh the sidebar and verify the schema name spelling.",
+            ),
+            1050 => (
+                "Table already exists",
+                "Use CREATE TABLE IF NOT EXISTS or import into the existing table instead.",
+            ),
+            1051 | 1146 => (
+                "Table or view does not exist",
+                "Check the active database and verify table spelling and case sensitivity.",
+            ),
+            1052 => (
+                "Ambiguous column name",
+                "Qualify the column with its table name or alias (for example `u.id`).",
+            ),
+            1054 => (
+                "Unknown column",
+                "Check the column spelling and make sure the right table or alias is referenced.",
+            ),
+            1055 => (
+                "GROUP BY expression error (ONLY_FULL_GROUP_BY)",
+                "Include non-aggregated SELECT columns in GROUP BY or wrap them in an aggregate function such as ANY_VALUE().",
+            ),
+            1060 => (
+                "Duplicate column name",
+                "Choose a unique column name or alias in this table or query.",
+            ),
+            1062 => (
+                "Duplicate key value",
+                "A row with this primary or unique key already exists. Update the key or use INSERT IGNORE / ON DUPLICATE KEY UPDATE.",
+            ),
+            1064 => (
+                "SQL syntax error",
+                "Inspect the SQL near the quoted fragment and line number for missing commas, quotes, parentheses, or reserved words.",
+            ),
+            1096 => (
+                "No tables used",
+                "Specify a table in FROM when using SELECT *, or select explicit expressions instead (for example SELECT 1 FROM DUAL).",
+            ),
+            1111 => (
+                "Invalid use of group function",
+                "Aggregate functions such as COUNT() or SUM() cannot be placed in WHERE; use HAVING instead.",
+            ),
+            1136 => (
+                "Column count does not match value count",
+                "Make sure the number of values in VALUES (...) matches the listed target columns.",
+            ),
+            1142 => (
+                "Insufficient privileges",
+                "Your MySQL account lacks permission for this operation. Ask an administrator to GRANT the required privilege.",
+            ),
+            1205 => (
+                "Lock wait timeout exceeded",
+                "Another session is holding a row or table lock. Check Active sessions (PROCESSLIST) or retry the statement.",
+            ),
+            1213 => (
+                "Deadlock detected",
+                "MySQL rolled back this transaction due to conflicting lock order. Re-run the transaction.",
+            ),
+            1264 => (
+                "Numeric value out of range",
+                "The value exceeds the column's numeric type range. Widen the column type or check the input value.",
+            ),
+            1265 | 1406 => (
+                "Data too long or truncated",
+                "The input value exceeds the column length or allowed ENUM/SET values.",
+            ),
+            1290 => (
+                "Server option or read-only restriction",
+                "The server is running in read-only mode or restricts this operation (such as secure_file_priv).",
+            ),
+            1292 => (
+                "Incorrect date, time, or numeric value",
+                "Verify date/time format (YYYY-MM-DD HH:MM:SS) and numeric literals.",
+            ),
+            1305 => (
+                "Function or procedure does not exist",
+                "Check the routine name, schema prefix, and that there is no stray space before `(`.",
+            ),
+            1364 => (
+                "Field has no default value",
+                "Supply a value for every NOT NULL column without a DEFAULT value.",
+            ),
+            1366 => (
+                "Incorrect string or encoding value",
+                "The column charset may not support these characters (e.g., emoji requires utf8mb4).",
+            ),
+            1451 | 1452 => (
+                "Foreign key constraint violation",
+                "Referenced parent or child rows violate a foreign key rule. Update related rows first.",
+            ),
+            2002 | 2003 => (
+                "Cannot connect to MySQL server",
+                "Verify the host, port, firewall, SSH tunnel, and that MySQL is running.",
+            ),
+            2006 | 2013 => (
+                "Connection to MySQL server lost",
+                "The server closed the connection or query exceeded wait_timeout / max_allowed_packet. Reconnect and retry.",
+            ),
+            3140 | 3141 => (
+                "Invalid JSON document",
+                "Validate that the JSON string uses double-quoted keys and valid JSON syntax.",
+            ),
+            _ => return None,
+        })
+    }
+}
+
 impl From<mysql::Error> for Failure {
     fn from(error: mysql::Error) -> Self {
+        let disconnected = error.is_connectivity_error();
+        if let mysql::Error::MySqlError(server) = error {
+            return Self {
+                code: Some(server.code),
+                sql_state: (!server.state.is_empty()).then_some(server.state),
+                message: server.message,
+                disconnected,
+            };
+        }
         let detail = error.to_string();
         let cert_error = detail.contains("invalid peer certificate");
         let message = if cert_error && detail.contains("UnknownIssuer") {
@@ -46,8 +211,10 @@ impl From<mysql::Error> for Failure {
             detail
         };
         Self {
-            disconnected: error.is_connectivity_error(),
+            code: None,
+            sql_state: None,
             message,
+            disconnected,
         }
     }
 }
@@ -152,6 +319,39 @@ pub struct Grid {
     pub total_rows: usize,
     pub truncated_cells: bool,
     pub more_rows: bool,
+}
+
+impl Grid {
+    /// Returns a copy of this grid with columns reordered according to `order`
+    /// (`display_col -> source_col`).
+    pub fn reordered(&self, order: &[usize]) -> Self {
+        if order.len() != self.columns.len() {
+            return self.clone();
+        }
+        Self {
+            columns: order
+                .iter()
+                .filter_map(|&src| self.columns.get(src).cloned())
+                .collect(),
+            column_meta: order
+                .iter()
+                .filter_map(|&src| self.column_meta.get(src).cloned())
+                .collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| {
+                    order
+                        .iter()
+                        .map(|&src| row.get(src).cloned().unwrap_or(Cell::Null))
+                        .collect()
+                })
+                .collect(),
+            total_rows: self.total_rows,
+            truncated_cells: self.truncated_cells,
+            more_rows: self.more_rows,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -306,6 +506,232 @@ pub fn build_edit_object_sql(object: &SchemaObject, raw_ddl: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MonitorKind {
+    Processes,
+    Variables,
+    Status,
+}
+
+impl MonitorKind {
+    pub const ALL: [Self; 3] = [Self::Processes, Self::Variables, Self::Status];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Processes => "Active sessions",
+            Self::Variables => "Server variables",
+            Self::Status => "Server status",
+        }
+    }
+}
+
+pub fn format_set_variable_sql(name: &str, value: &str, global: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("Invalid MySQL system variable name.".into());
+    }
+    let scope = if global { "GLOBAL" } else { "SESSION" };
+    let trimmed = value.trim();
+    let rhs = if trimmed.eq_ignore_ascii_case("DEFAULT") {
+        "DEFAULT".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("ON") {
+        "ON".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("OFF") {
+        "OFF".to_owned()
+    } else if !trimmed.is_empty()
+        && (trimmed.parse::<i64>().is_ok()
+            || trimmed.parse::<u64>().is_ok()
+            || (trimmed.contains('.') && trimmed.parse::<f64>().is_ok()))
+    {
+        trimmed.to_owned()
+    } else {
+        sql_quote(value)
+    };
+    Ok(format!("SET {scope} `{name}` = {rhs}"))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountEntry {
+    pub user: String,
+    pub host: String,
+    pub plugin: String,
+    pub locked: bool,
+    pub password_expired: bool,
+    pub is_role: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleEdge {
+    pub from_user: String,
+    pub from_host: String,
+    pub to_user: String,
+    pub to_host: String,
+    pub with_admin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsersSnapshot {
+    pub accounts: Vec<AccountEntry>,
+    pub role_edges: Vec<RoleEdge>,
+    pub supports_roles: bool,
+}
+
+pub fn format_account_ref(user: &str, host: &str) -> String {
+    format!("{}@{}", sql_quote(user), sql_quote(host))
+}
+
+fn validate_plugin_name(plugin: &str) -> Result<Option<&str>, String> {
+    let p = plugin.trim();
+    if p.is_empty() {
+        return Ok(None);
+    }
+    if p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Ok(Some(p))
+    } else {
+        Err("Invalid authentication plugin name.".into())
+    }
+}
+
+pub fn build_create_user_sql(
+    user: &str,
+    host: &str,
+    password: &str,
+    plugin: &str,
+    locked: bool,
+) -> Result<String, String> {
+    let user = user.trim();
+    let host = if host.trim().is_empty() {
+        "%"
+    } else {
+        host.trim()
+    };
+    if user.is_empty() {
+        return Err("Username cannot be empty.".into());
+    }
+    let account = format_account_ref(user, host);
+    let mut sql = format!("CREATE USER {account}");
+    if let Some(plugin) = validate_plugin_name(plugin)? {
+        sql.push_str(&format!(" IDENTIFIED WITH {plugin}"));
+        if !password.is_empty() {
+            sql.push_str(&format!(" BY {}", sql_quote(password)));
+        }
+    } else if !password.is_empty() {
+        sql.push_str(&format!(" IDENTIFIED BY {}", sql_quote(password)));
+    }
+    if locked {
+        sql.push_str(" ACCOUNT LOCK");
+    }
+    Ok(sql)
+}
+
+pub fn build_alter_user_password_sql(
+    user: &str,
+    host: &str,
+    password: &str,
+    plugin: &str,
+) -> Result<String, String> {
+    let account = format_account_ref(user, host);
+    let mut sql = format!("ALTER USER {account}");
+    if let Some(plugin) = validate_plugin_name(plugin)? {
+        sql.push_str(&format!(
+            " IDENTIFIED WITH {plugin} BY {}",
+            sql_quote(password)
+        ));
+    } else {
+        sql.push_str(&format!(" IDENTIFIED BY {}", sql_quote(password)));
+    }
+    Ok(sql)
+}
+
+pub fn build_alter_user_lock_sql(user: &str, host: &str, lock: bool) -> String {
+    format!(
+        "ALTER USER {} ACCOUNT {}",
+        format_account_ref(user, host),
+        if lock { "LOCK" } else { "UNLOCK" }
+    )
+}
+
+pub fn build_drop_account_sql(user: &str, host: &str, is_role: bool) -> String {
+    let keyword = if is_role { "ROLE" } else { "USER" };
+    format!("DROP {keyword} {}", format_account_ref(user, host))
+}
+
+pub fn build_create_role_sql(name: &str, host: &str) -> Result<String, String> {
+    let name = name.trim();
+    let host = if host.trim().is_empty() {
+        "%"
+    } else {
+        host.trim()
+    };
+    if name.is_empty() {
+        return Err("Role name cannot be empty.".into());
+    }
+    Ok(format!("CREATE ROLE {}", format_account_ref(name, host)))
+}
+
+pub fn build_privilege_sql(
+    grant: bool,
+    privileges: &[&str],
+    schema: &str,
+    table: &str,
+    user: &str,
+    host: &str,
+    with_grant_option: bool,
+) -> Result<String, String> {
+    if privileges.is_empty() {
+        return Err("Select at least one privilege.".into());
+    }
+    let priv_list = if privileges.contains(&"ALL PRIVILEGES") {
+        "ALL PRIVILEGES".to_owned()
+    } else {
+        privileges.join(", ")
+    };
+    let schema = schema.trim();
+    let table = table.trim();
+    let target = if schema.is_empty() || schema == "*" {
+        "*.*".to_owned()
+    } else if table.is_empty() || table == "*" {
+        format!("{}.*", identifier(schema))
+    } else {
+        format!("{}.{}", identifier(schema), identifier(table))
+    };
+    let account = format_account_ref(user, host);
+    if grant {
+        let mut sql = format!("GRANT {priv_list} ON {target} TO {account}");
+        if with_grant_option {
+            sql.push_str(" WITH GRANT OPTION");
+        }
+        Ok(sql)
+    } else {
+        Ok(format!("REVOKE {priv_list} ON {target} FROM {account}"))
+    }
+}
+
+pub fn build_role_assignment_sql(
+    grant: bool,
+    role_user: &str,
+    role_host: &str,
+    target_user: &str,
+    target_host: &str,
+    with_admin: bool,
+) -> String {
+    let role_ref = format_account_ref(role_user, role_host);
+    let target_ref = format_account_ref(target_user, target_host);
+    if grant {
+        let mut sql = format!("GRANT {role_ref} TO {target_ref}");
+        if with_admin {
+            sql.push_str(" WITH ADMIN OPTION");
+        }
+        sql
+    } else {
+        format!("REVOKE {role_ref} FROM {target_ref}")
+    }
+}
+
+pub fn build_default_role_all_sql(user: &str, host: &str) -> String {
+    format!("SET DEFAULT ROLE ALL TO {}", format_account_ref(user, host))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inspection {
     Columns,
     Indexes,
@@ -380,6 +806,37 @@ pub enum Browse {
     EditObjectDdl {
         object: SchemaObject,
     },
+    Monitor {
+        tab: u64,
+        kind: MonitorKind,
+        global: bool,
+    },
+    KillProcess {
+        tab: u64,
+        process_id: u64,
+        query_only: bool,
+    },
+    SetVariable {
+        tab: u64,
+        name: String,
+        value: String,
+        global: bool,
+    },
+    LoadUsers {
+        tab: u64,
+    },
+    LoadGrants {
+        tab: u64,
+        user: String,
+        host: String,
+    },
+    RunAccountSql {
+        tab: u64,
+        sql: String,
+        summary: String,
+        reload_users: bool,
+        reload_grants_for: Option<(String, String)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -387,17 +844,28 @@ pub enum Browse {
 pub enum ExportFormat {
     #[default]
     Csv,
+    Xlsx,
+    Xls,
     Json,
     SqlInsert,
     Markdown,
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 4] = [Self::Csv, Self::Json, Self::SqlInsert, Self::Markdown];
+    pub const ALL: [Self; 6] = [
+        Self::Csv,
+        Self::Xlsx,
+        Self::Xls,
+        Self::Json,
+        Self::SqlInsert,
+        Self::Markdown,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Csv => "CSV (.csv)",
+            Self::Xlsx => "Excel (.xlsx)",
+            Self::Xls => "Excel 97-2003 (.xls)",
             Self::Json => "JSON (.json)",
             Self::SqlInsert => "SQL INSERT (.sql)",
             Self::Markdown => "Markdown (.md)",
@@ -407,6 +875,8 @@ impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Csv => "csv",
+            Self::Xlsx => "xlsx",
+            Self::Xls => "xls",
             Self::Json => "json",
             Self::SqlInsert => "sql",
             Self::Markdown => "md",
@@ -467,6 +937,32 @@ pub enum Event {
         object: SchemaObject,
         result: Result<String, Failure>,
     },
+    MonitorData {
+        tab: u64,
+        kind: MonitorKind,
+        global: bool,
+        result: Result<Grid, Failure>,
+    },
+    MonitorAction {
+        tab: u64,
+        result: Result<String, Failure>,
+    },
+    UsersLoaded {
+        tab: u64,
+        result: Result<UsersSnapshot, Failure>,
+    },
+    GrantsLoaded {
+        tab: u64,
+        user: String,
+        host: String,
+        result: Result<Vec<String>, Failure>,
+    },
+    UsersAction {
+        tab: u64,
+        reload_users: bool,
+        reload_grants_for: Option<(String, String)>,
+        result: Result<String, Failure>,
+    },
     Cancelled(Result<(), String>),
     Exported(Result<(usize, PathBuf), String>),
 }
@@ -518,10 +1014,7 @@ impl Workers {
                     match ssh::Tunnel::open(cfg, &profile_clone.host, profile_clone.port) {
                         Ok(t) => Some(Arc::new(t)),
                         Err(message) => {
-                            sink.send(Event::Connected(Err(Failure {
-                                message,
-                                disconnected: true,
-                            })));
+                            sink.send(Event::Connected(Err(Failure::local(message, true))));
                             return;
                         }
                     }
@@ -603,11 +1096,10 @@ impl Workers {
                                         .query_first::<u64, _>(count_sql)
                                         .map(|n| n.unwrap_or(0))
                                         .map_err(Failure::from),
-                                    None => Err(Failure {
-                                        message: "Total count is only available for plain SELECT queries."
-                                            .into(),
-                                        disconnected: false,
-                                    }),
+                                    None => Err(Failure::local(
+                                        "Total count is only available for plain SELECT queries.",
+                                        false,
+                                    )),
                                 };
                                 last_used = Instant::now();
                                 let disconnected =
@@ -716,26 +1208,105 @@ impl Workers {
                         }
                     }
                     Browse::EditObjectDdl { object } => {
-                        let result =
-                            with_catalog(&mut catalog, &opts, |conn| {
-                                let grid = inspect(
-                                    conn,
-                                    &object,
-                                    Inspection::Definition,
-                                    &DataQuery::default(),
-                                )?;
-                                let raw =
-                                    object.kind.definition(&grid).map(Cell::text).ok_or_else(
-                                        || Failure {
-                                            message:
-                                                "MySQL did not return a definition for this object."
-                                                    .into(),
-                                            disconnected: false,
-                                        },
-                                    )?;
-                                Ok(build_edit_object_sql(&object, raw))
-                            });
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            let grid = inspect(
+                                conn,
+                                &object,
+                                Inspection::Definition,
+                                &DataQuery::default(),
+                            )?;
+                            let raw =
+                                object
+                                    .kind
+                                    .definition(&grid)
+                                    .map(Cell::text)
+                                    .ok_or_else(|| {
+                                        Failure::local(
+                                            "MySQL did not return a definition for this object.",
+                                            false,
+                                        )
+                                    })?;
+                            Ok(build_edit_object_sql(&object, raw))
+                        });
                         Event::EditObjectDdl { object, result }
+                    }
+                    Browse::Monitor { tab, kind, global } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            load_monitor(conn, kind, global)
+                        });
+                        Event::MonitorData {
+                            tab,
+                            kind,
+                            global,
+                            result,
+                        }
+                    }
+                    Browse::KillProcess {
+                        tab,
+                        process_id,
+                        query_only,
+                    } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            let sql = if query_only {
+                                format!("KILL QUERY {process_id}")
+                            } else {
+                                format!("KILL {process_id}")
+                            };
+                            conn.query_drop(&sql)?;
+                            Ok(if query_only {
+                                format!("Sent KILL QUERY {process_id}")
+                            } else {
+                                format!("Terminated session #{process_id}")
+                            })
+                        });
+                        Event::MonitorAction { tab, result }
+                    }
+                    Browse::SetVariable {
+                        tab,
+                        name,
+                        value,
+                        global,
+                    } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            let sql = format_set_variable_sql(&name, &value, global)
+                                .map_err(|message| Failure::local(message, false))?;
+                            conn.query_drop(&sql)?;
+                            Ok(format!("Updated {name} = {value}"))
+                        });
+                        Event::MonitorAction { tab, result }
+                    }
+                    Browse::LoadUsers { tab } => {
+                        let result = with_catalog(&mut catalog, &opts, load_users_snapshot);
+                        Event::UsersLoaded { tab, result }
+                    }
+                    Browse::LoadGrants { tab, user, host } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            load_account_grants(conn, &user, &host)
+                        });
+                        Event::GrantsLoaded {
+                            tab,
+                            user,
+                            host,
+                            result,
+                        }
+                    }
+                    Browse::RunAccountSql {
+                        tab,
+                        sql,
+                        summary,
+                        reload_users,
+                        reload_grants_for,
+                    } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            conn.query_drop(&sql)?;
+                            Ok(summary.clone())
+                        });
+                        Event::UsersAction {
+                            tab,
+                            reload_users,
+                            reload_grants_for,
+                            result,
+                        }
                     }
                 };
                 sink.send(event);
@@ -796,16 +1367,30 @@ impl Workers {
             sink.send(Event::Exported(result));
         });
     }
+
+    pub fn start_import(
+        &self,
+        job: crate::import::ImportJob,
+    ) -> Result<Receiver<crate::import::ImportProgress>, String> {
+        let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
+        let Some((opts, _tunnel)) = ep else {
+            return Err("Connection is not active.".into());
+        };
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            crate::import::run_import(opts, job, tx, wake);
+        });
+        Ok(rx)
+    }
 }
 
 pub fn test_connection(profile: &Profile, password: String) -> Result<SessionInfo, Failure> {
     let tunnel = match profile.ssh.as_ref().filter(|s| s.enabled) {
-        Some(cfg) => Some(ssh::Tunnel::open(cfg, &profile.host, profile.port).map_err(
-            |message| Failure {
-                message,
-                disconnected: true,
-            },
-        )?),
+        Some(cfg) => Some(
+            ssh::Tunnel::open(cfg, &profile.host, profile.port)
+                .map_err(|message| Failure::local(message, true))?,
+        ),
         None => None,
     };
     let local_port = tunnel.as_ref().map(|t| t.local_port);
@@ -1175,11 +1760,110 @@ fn inspect(
     }
     match report.outputs.into_iter().next() {
         Some(Output::Grid(grid)) => Ok(grid),
-        _ => Err(Failure {
-            message: "The server returned no object information.".into(),
-            disconnected: false,
-        }),
+        _ => Err(Failure::local(
+            "The server returned no object information.",
+            false,
+        )),
     }
+}
+
+fn load_monitor(conn: &mut Conn, kind: MonitorKind, global: bool) -> Result<Grid, Failure> {
+    let sql = match (kind, global) {
+        (MonitorKind::Processes, _) => "SHOW FULL PROCESSLIST",
+        (MonitorKind::Variables, true) => "SHOW GLOBAL VARIABLES",
+        (MonitorKind::Variables, false) => "SHOW SESSION VARIABLES",
+        (MonitorKind::Status, true) => "SHOW GLOBAL STATUS",
+        (MonitorKind::Status, false) => "SHOW SESSION STATUS",
+    };
+    let report = execute(conn, sql, 50_000, false, None);
+    if let Some(error) = report.failure {
+        return Err(error);
+    }
+    match report.outputs.into_iter().next() {
+        Some(Output::Grid(grid)) => Ok(grid),
+        _ => Err(Failure::local(
+            "The server returned no diagnostic data.",
+            false,
+        )),
+    }
+}
+
+fn load_users_snapshot(conn: &mut Conn) -> Result<UsersSnapshot, Failure> {
+    let raw_rows: Vec<(String, String, String, String, String, String)> = match conn.query(
+        "SELECT User, Host, COALESCE(plugin, ''), COALESCE(account_locked, 'N'), \
+         COALESCE(password_expired, 'N'), COALESCE(authentication_string, '') \
+         FROM mysql.user ORDER BY User, Host",
+    ) {
+        Ok(rows) => rows,
+        Err(mysql::Error::MySqlError(err)) if err.code == 1054 => {
+            // Fallback for older MySQL/MariaDB variants lacking account_locked/authentication_string.
+            let basic: Vec<(String, String)> =
+                conn.query("SELECT User, Host FROM mysql.user ORDER BY User, Host")?;
+            basic
+                .into_iter()
+                .map(|(u, h)| (u, h, String::new(), "N".into(), "N".into(), String::new()))
+                .collect()
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let (supports_roles, role_edges) = match conn
+        .query::<(String, String, String, String, String), _>(
+            "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, WITH_ADMIN_OPTION \
+         FROM mysql.role_edges ORDER BY FROM_USER, FROM_HOST, TO_USER, TO_HOST",
+        ) {
+        Ok(rows) => (
+            true,
+            rows.into_iter()
+                .map(|(fu, fh, tu, th, adm)| RoleEdge {
+                    from_user: fu,
+                    from_host: fh,
+                    to_user: tu,
+                    to_host: th,
+                    with_admin: adm.eq_ignore_ascii_case("Y"),
+                })
+                .collect(),
+        ),
+        Err(_) => (false, Vec::new()),
+    };
+
+    let role_keys: std::collections::HashSet<(&str, &str)> = role_edges
+        .iter()
+        .map(|e| (e.from_user.as_str(), e.from_host.as_str()))
+        .collect();
+
+    let accounts = raw_rows
+        .into_iter()
+        .map(
+            |(user, host, plugin, locked_flag, expired_flag, auth_str)| {
+                let locked = locked_flag.eq_ignore_ascii_case("Y");
+                let password_expired = expired_flag.eq_ignore_ascii_case("Y");
+                let builtin_system = user.starts_with("mysql.") || user == "mariadb.sys";
+                let is_role = role_keys.contains(&(user.as_str(), host.as_str()))
+                    || (supports_roles && locked && auth_str.is_empty() && !builtin_system);
+                AccountEntry {
+                    user,
+                    host,
+                    plugin,
+                    locked,
+                    password_expired,
+                    is_role,
+                }
+            },
+        )
+        .collect();
+
+    Ok(UsersSnapshot {
+        accounts,
+        role_edges,
+        supports_roles,
+    })
+}
+
+fn load_account_grants(conn: &mut Conn, user: &str, host: &str) -> Result<Vec<String>, Failure> {
+    let sql = format!("SHOW GRANTS FOR {}", format_account_ref(user, host));
+    let rows: Vec<String> = conn.query(sql)?;
+    Ok(rows)
 }
 
 fn column_type_info(ty: mysql::consts::ColumnType, binary: bool) -> (&'static str, bool, bool) {
@@ -1534,6 +2218,32 @@ pub fn export_grid(grid: &Grid, path: &Path, cfg: &ExportOptions) -> Result<usiz
             writer.flush().map_err(|e| e.to_string())?;
             Ok(grid.rows.len())
         }
+        ExportFormat::Xlsx => {
+            let mut writer = crate::excel::XlsxWriter::create(
+                path,
+                &grid.columns,
+                &grid.column_meta,
+                cfg.csv_null_literal,
+            )?;
+            for row in &grid.rows {
+                writer.write_row(row)?;
+            }
+            writer.finish()?;
+            Ok(grid.rows.len())
+        }
+        ExportFormat::Xls => {
+            let mut writer = crate::excel::XlsWriter::create(
+                path,
+                &grid.columns,
+                &grid.column_meta,
+                cfg.csv_null_literal,
+            )?;
+            for row in &grid.rows {
+                writer.write_row(row)?;
+            }
+            writer.finish()?;
+            Ok(grid.rows.len())
+        }
         ExportFormat::Json => {
             let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
             out.write_all(b"[\n").map_err(|e| e.to_string())?;
@@ -1717,6 +2427,38 @@ fn run_stream_export(
                     count += 1;
                 }
                 writer.flush().map_err(|e| e.to_string())?;
+            }
+            ExportFormat::Xlsx => {
+                let mut writer =
+                    crate::excel::XlsxWriter::create(path, &columns, &meta, cfg.csv_null_literal)?;
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    let cells: Vec<Cell> = row
+                        .unwrap()
+                        .into_iter()
+                        .zip(&binary)
+                        .map(|(v, &b)| cell(v, b))
+                        .collect();
+                    writer.write_row(&cells)?;
+                    count += 1;
+                }
+                writer.finish()?;
+            }
+            ExportFormat::Xls => {
+                let mut writer =
+                    crate::excel::XlsWriter::create(path, &columns, &meta, cfg.csv_null_literal)?;
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    let cells: Vec<Cell> = row
+                        .unwrap()
+                        .into_iter()
+                        .zip(&binary)
+                        .map(|(v, &b)| cell(v, b))
+                        .collect();
+                    writer.write_row(&cells)?;
+                    count += 1;
+                }
+                writer.finish()?;
             }
             ExportFormat::Json => {
                 let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
@@ -2185,6 +2927,48 @@ mod tests {
             assert!(content.contains(needle), "{format:?}: {content}");
             let _ = fs::remove_file(&file);
         }
+        for (format, magic) in [
+            (ExportFormat::Xlsx, b"PK\x03\x04".as_slice()),
+            (
+                ExportFormat::Xls,
+                b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".as_slice(),
+            ),
+        ] {
+            let file = dir.join(format!("out.{}", format.extension()));
+            let count = export_grid(
+                &grid,
+                &file,
+                &ExportOptions {
+                    format,
+                    csv_bom: false,
+                    csv_null_literal: false,
+                    table_name: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 2);
+            let bytes = fs::read(&file).unwrap();
+            assert!(bytes.starts_with(magic), "{format:?} header mismatch");
+            let _ = fs::remove_file(&file);
+        }
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn formats_and_diagnoses_mysql_server_errors_cleanly() {
+        let server_err = mysql::MySqlError {
+            state: "HY000".into(),
+            message: "No tables used".into(),
+            code: 1096,
+        };
+        let failure = Failure::from(mysql::Error::MySqlError(server_err));
+        assert_eq!(failure.code, Some(1096));
+        assert_eq!(failure.sql_state.as_deref(), Some("HY000"));
+        assert_eq!(failure.message, "No tables used");
+        assert_eq!(failure.display_text(), "ERROR 1096 (HY000): No tables used");
+        assert!(!failure.display_text().contains("MySqlError"));
+        let (title, hint) = failure.diagnosis().expect("1096 should have diagnosis");
+        assert_eq!(title, "No tables used");
+        assert!(hint.contains("FROM"));
     }
 }

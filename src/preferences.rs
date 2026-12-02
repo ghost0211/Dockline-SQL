@@ -110,6 +110,99 @@ impl IdentifierQuote {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeywordCase {
+    #[default]
+    Upper,
+    Lower,
+    Preserve,
+}
+
+impl KeywordCase {
+    pub const ALL: [Self; 3] = [Self::Upper, Self::Lower, Self::Preserve];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Upper => "UPPERCASE",
+            Self::Lower => "lowercase",
+            Self::Preserve => "Preserve original",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommaStyle {
+    #[default]
+    Trailing,
+    Leading,
+}
+
+impl CommaStyle {
+    pub const ALL: [Self; 2] = [Self::Trailing, Self::Leading];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trailing => "Trailing (col,)",
+            Self::Leading => "Leading (, col)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListLayout {
+    #[default]
+    NewLineEach,
+    FirstOnSameLine,
+    Inline,
+}
+
+impl ListLayout {
+    pub const ALL: [Self; 3] = [Self::NewLineEach, Self::FirstOnSameLine, Self::Inline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewLineEach => "Each item on new line",
+            Self::FirstOnSameLine => "First item after keyword",
+            Self::Inline => "Keep inline",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SqlFormat {
+    pub keyword_case: KeywordCase,
+    pub select_columns: ListLayout,
+    pub comma_style: CommaStyle,
+    pub break_and_or: bool,
+    pub indent_join_on: bool,
+    pub break_group_order: bool,
+    pub format_case_expr: bool,
+    pub indent_subqueries: bool,
+    pub space_around_operators: bool,
+    pub blank_lines_between_statements: u8,
+}
+
+impl Default for SqlFormat {
+    fn default() -> Self {
+        Self {
+            keyword_case: KeywordCase::Upper,
+            select_columns: ListLayout::NewLineEach,
+            comma_style: CommaStyle::Trailing,
+            break_and_or: true,
+            indent_join_on: true,
+            break_group_order: false,
+            format_case_expr: true,
+            indent_subqueries: true,
+            space_around_operators: true,
+            blank_lines_between_statements: 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Editor {
@@ -125,6 +218,7 @@ pub struct Editor {
     pub syntax_check: bool,
     pub syntax_colors: bool,
     pub format_uppercase: bool,
+    pub format: SqlFormat,
     pub highlight_active_line: bool,
     pub highlight_matching_brackets: bool,
     pub auto_close_pairs: bool,
@@ -146,6 +240,7 @@ impl Default for Editor {
             syntax_check: true,
             syntax_colors: true,
             format_uppercase: true,
+            format: SqlFormat::default(),
             highlight_active_line: true,
             highlight_matching_brackets: true,
             auto_close_pairs: true,
@@ -200,13 +295,151 @@ impl Default for Results {
     }
 }
 
+pub const DEFAULT_CODE_FONT: &str = "Sarasa Term SC";
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Fonts {
+    /// Empty means system default UI font (Segoe UI + Microsoft YaHei).
+    pub ui: String,
+    pub editor: String,
+    pub console: String,
+    pub results: String,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Self {
+            ui: String::new(),
+            editor: DEFAULT_CODE_FONT.into(),
+            console: DEFAULT_CODE_FONT.into(),
+            results: DEFAULT_CODE_FONT.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiEngine {
+    #[default]
+    DirectApi,
+    LocalAgent,
+}
+
+impl AiEngine {
+    pub const ALL: [Self; 2] = [Self::DirectApi, Self::LocalAgent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DirectApi => "Direct LLM API",
+            Self::LocalAgent => "Local Agent CLI",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    #[default]
+    OpenAiCompatible,
+    Anthropic,
+}
+
+impl ApiProtocol {
+    pub const ALL: [Self; 2] = [Self::OpenAiCompatible, Self::Anthropic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI compatible",
+            Self::Anthropic => "Anthropic Claude",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAgentKind {
+    #[default]
+    Agy,
+    Codex,
+    Pi,
+}
+
+impl LocalAgentKind {
+    pub const ALL: [Self; 3] = [Self::Agy, Self::Codex, Self::Pi];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agy => "AGY CLI (agy)",
+            Self::Codex => "Codex CLI (codex)",
+            Self::Pi => "Pi CLI (pi)",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub engine: AiEngine,
+    pub protocol: ApiProtocol,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_credential_id: Option<String>,
+    pub temperature: f32,
+    pub system_prompt: String,
+    pub agent_kind: LocalAgentKind,
+    pub agent_custom_path: String,
+    pub agent_model: String,
+    pub agent_extra_args: String,
+    pub agent_allow_file_edit: bool,
+    pub max_schema_tables: u8,
+    pub include_column_comments: bool,
+    pub include_editor_sql: bool,
+    pub auto_save_backing_file: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            engine: AiEngine::DirectApi,
+            protocol: ApiProtocol::OpenAiCompatible,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            api_key_credential_id: None,
+            temperature: 0.2,
+            system_prompt: String::new(),
+            agent_kind: LocalAgentKind::Agy,
+            agent_custom_path: String::new(),
+            agent_model: String::new(),
+            agent_extra_args: String::new(),
+            agent_allow_file_edit: true,
+            max_schema_tables: 12,
+            include_column_comments: true,
+            include_editor_sql: true,
+            auto_save_backing_file: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub editor: Editor,
     pub results: Results,
+    pub fonts: Fonts,
+    pub ai: AiSettings,
     pub zoom: u8,
     pub sidebar: bool,
+    pub ai_panel: bool,
     pub restore_workspace: bool,
     pub confirm_close_dirty: bool,
     pub remember_password: bool,
@@ -228,8 +461,11 @@ impl Default for Preferences {
         Self {
             editor: Editor::default(),
             results: Results::default(),
+            fonts: Fonts::default(),
+            ai: AiSettings::default(),
             zoom: 100,
             sidebar: true,
+            ai_panel: false,
             restore_workspace: true,
             confirm_close_dirty: true,
             remember_password: true,
@@ -253,6 +489,8 @@ impl Preferences {
         self.editor.font_size = self.editor.font_size.clamp(10, 28);
         self.editor.tab_size = self.editor.tab_size.clamp(2, 8);
         self.editor.completion_min_chars = self.editor.completion_min_chars.clamp(1, 4);
+        self.editor.format.blank_lines_between_statements =
+            self.editor.format.blank_lines_between_statements.min(2);
         self.results.page_size = self.results.page_size.clamp(10, 5_000);
         self.results.query_rows = self.results.query_rows.clamp(1, 50_000);
         self.results.preview_rows = self.results.preview_rows.clamp(10, 5_000);
@@ -266,6 +504,8 @@ impl Preferences {
         self.history_limit = self.history_limit.min(500);
         self.zoom = self.zoom.clamp(75, 175);
         self.query_timeout_secs = self.query_timeout_secs.clamp(5, 3600);
+        self.ai.temperature = self.ai.temperature.clamp(0.0, 2.0);
+        self.ai.max_schema_tables = self.ai.max_schema_tables.clamp(1, 50);
     }
 
     pub fn load() -> Result<Self, String> {

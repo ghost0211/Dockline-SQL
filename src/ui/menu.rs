@@ -11,6 +11,7 @@ use super::chrome;
 
 pub(super) enum View {
     Sidebar,
+    AiPanel,
     Wrap,
     LineNumbers,
     Zoom(i8),
@@ -57,7 +58,8 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
             i.kind != db::Inspection::Definition
                 && matches!(i.results.get(&i.kind), Some(Load::Ready(_)))
         }
-        Content::Console(_) => false,
+        Content::Monitor(m) => m.active_grid().is_some(),
+        Content::Console(_) | Content::Users(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -232,6 +234,15 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             enabled,
                             Action::EditSql(editor::Command::Complete),
                         );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
+                            tr("AI generate SQL…"),
+                            "Ctrl+K",
+                            enabled,
+                            Action::AiOpenInline,
+                        );
                     });
                     ui.menu_button(tr("View"), |ui| {
                         item(
@@ -245,6 +256,18 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             "Ctrl+B",
                             true,
                             Action::View(View::Sidebar),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            if app.settings.ai_panel {
+                                tr("Hide AI assistant")
+                            } else {
+                                tr("Show AI assistant")
+                            },
+                            "Ctrl+Shift+A",
+                            true,
+                            Action::View(View::AiPanel),
                         );
                         item(
                             ui,
@@ -424,33 +447,46 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 actions,
                                 tr("Active sessions (PROCESSLIST)"),
                                 "",
-                                connected && !busy,
-                                Action::RunDiagnostic(
-                                    profile.clone(),
-                                    "SHOW FULL PROCESSLIST;".into(),
-                                ),
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Processes),
                             );
                             item(
                                 ui,
                                 actions,
                                 tr("Server variables"),
                                 "",
-                                connected && !busy,
-                                Action::RunDiagnostic(
-                                    profile.clone(),
-                                    "SHOW GLOBAL VARIABLES;".into(),
-                                ),
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Variables),
                             );
                             item(
                                 ui,
                                 actions,
                                 tr("Server status"),
                                 "",
-                                connected && !busy,
-                                Action::RunDiagnostic(
-                                    profile.clone(),
-                                    "SHOW GLOBAL STATUS;".into(),
-                                ),
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Status),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Users & roles"),
+                                "",
+                                connected,
+                                Action::OpenUsers(profile.clone()),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Import data…"),
+                                "",
+                                connected,
+                                Action::OpenImport {
+                                    profile: profile.clone(),
+                                    schema: session
+                                        .and_then(|s| s.default_schema.clone())
+                                        .unwrap_or_default(),
+                                    table: None,
+                                },
                             );
                             item(
                                 ui,
@@ -470,6 +506,14 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             "Ctrl+,",
                             true,
                             Action::Settings,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("AI assistant settings…"),
+                            "",
+                            true,
+                            Action::OpenAiSettings,
                         );
                         ui.separator();
                         ui.menu_button(tr("Language"), |ui| {

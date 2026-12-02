@@ -1,4 +1,5 @@
 use locale::{msg, tr};
+mod ai_panel;
 #[cfg(windows)]
 mod chrome;
 mod console;
@@ -6,26 +7,30 @@ mod dialog;
 mod editor;
 mod edits;
 mod grid;
+mod import_dialog;
 mod locale;
 mod menu;
+mod monitor;
 mod sidebar;
 mod style;
 mod suggestions;
 mod table_editor;
+mod users;
 mod workspace;
 
 use crate::{
-    db,
-    preferences::{Language, Preferences, Theme as ThemeSetting},
+    ai, db,
+    preferences::{AiEngine, Language, LocalAgentKind, Preferences, Theme as ThemeSetting},
     profiles::{self, Profile},
     session_store, updater,
 };
 use eframe::egui::*;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs,
+    hash::{Hash, Hasher},
     path::PathBuf,
-    sync::mpsc,
+    sync::{atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -41,7 +46,7 @@ impl<T> From<Result<T, db::Failure>> for Load<T> {
     fn from(value: Result<T, db::Failure>) -> Self {
         match value {
             Ok(value) => Self::Ready(value),
-            Err(error) => Self::Error(error.message),
+            Err(error) => Self::Error(error.display_text()),
         }
     }
 }
@@ -100,6 +105,8 @@ enum Content {
     Query(Query),
     Object(Inspector),
     Console(console::Console),
+    Monitor(monitor::Monitor),
+    Users(users::UsersView),
 }
 
 struct Tab {
@@ -125,9 +132,10 @@ enum Dialog {
     Close(u64),
     Exit,
     Settings {
-        draft: Preferences,
+        draft: Box<Preferences>,
         error: Option<String>,
         page: dialog::SettingsPage,
+        ai: Box<dialog::AiSettingsDraft>,
     },
     Shortcuts,
     About,
@@ -175,6 +183,7 @@ enum Dialog {
         full_query: bool,
         can_stream: bool,
     },
+    Import(Box<import_dialog::ImportDialog>),
     ChooseObject {
         profile: String,
         name: String,
@@ -186,12 +195,40 @@ enum Action {
     ConnectionForm,
     Edit(String),
     DuplicateConnection(String),
-    RunDiagnostic(String, String),
+    OpenMonitor(String, db::MonitorKind),
+    RefreshMonitor(u64),
+    KillProcess {
+        tab: u64,
+        process_id: u64,
+        query_only: bool,
+    },
+    SetServerVariable {
+        tab: u64,
+        name: String,
+        value: String,
+        global: bool,
+    },
+    OpenUsers(String),
+    RefreshUsers(u64),
+    LoadAccountGrants {
+        tab: u64,
+        user: String,
+        host: String,
+    },
+    RunAccountSql {
+        tab: u64,
+        sql: String,
+        summary: String,
+        reload_users: bool,
+        reload_grants_for: Option<(String, String)>,
+    },
     Connect(String),
     Disconnect(String),
     Remove(String),
     Refresh(String),
     ToggleConnectionFold(String),
+    ToggleConnectionGroup(String),
+    TogglePinConnection(String),
     CollapseAll(Option<String>),
     ToggleTableExpand(String, String, String),
     UseSchema(String, String),
@@ -223,6 +260,31 @@ enum Action {
     EditSql(editor::Command),
     View(menu::View),
     Settings,
+    OpenAiSettings,
+    AiOpenInline,
+    AiSendChat {
+        tab: Option<u64>,
+        prompt: String,
+    },
+    AiInlineGenerate {
+        tab: u64,
+        prompt: String,
+    },
+    AiCancel,
+    AiApplySql {
+        tab: u64,
+        sql: String,
+        mode: editor::AiApplyMode,
+        close_inline: bool,
+    },
+    AiRunSql {
+        tab: u64,
+        sql: String,
+    },
+    AiSelectBackend {
+        engine: AiEngine,
+        agent: Option<LocalAgentKind>,
+    },
     Language(Language),
     Theme(ThemeSetting),
     Find,
@@ -247,6 +309,11 @@ enum Action {
     Rollback(String),
     Cancel(String),
     Export,
+    OpenImport {
+        profile: String,
+        schema: String,
+        table: Option<String>,
+    },
     Cell(String, String),
     EditCell(usize, usize),
     ToggleDeleteRow(usize),
@@ -260,6 +327,7 @@ pub struct App {
     profile_read_failed: bool,
     sessions: HashMap<String, Session>,
     collapsed_connections: HashSet<String>,
+    collapsed_groups: HashSet<String>,
     tabs: Vec<Tab>,
     active: u64,
     next: u64,
@@ -279,6 +347,7 @@ pub struct App {
     startup_update_rx: Option<mpsc::Receiver<Result<updater::CheckStatus, String>>>,
     available_update: Option<updater::ReleaseInfo>,
     pending_table_refresh: Option<(String, String, String)>,
+    ai_panel: ai_panel::AiPanelState,
 }
 
 struct PendingLookup {
@@ -300,10 +369,10 @@ impl App {
     }
 
     pub fn new(ctx: &Context) -> Self {
-        style::setup(ctx);
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let settings_result = Preferences::load();
         let settings = settings_result.as_ref().cloned().unwrap_or_default();
+        style::apply_fonts(ctx, &settings.fonts);
         locale::set(settings.language);
         style::apply(ctx, settings.theme, settings.accent);
         let (profiles, mut notice) = match profiles::load() {
@@ -335,6 +404,7 @@ impl App {
             notice,
             sessions: HashMap::new(),
             collapsed_connections: HashSet::new(),
+            collapsed_groups: HashSet::new(),
             tabs: Vec::new(),
             active: 0,
             next: 1,
@@ -352,6 +422,7 @@ impl App {
             startup_update_rx: None,
             available_update: None,
             pending_table_refresh: None,
+            ai_panel: ai_panel::AiPanelState::default(),
         };
         if cfg!(not(test)) && app.settings.check_updates_on_startup {
             app.startup_update_rx = Some(updater::check_latest_async(ctx.clone()));
@@ -571,6 +642,255 @@ impl App {
         }
     }
 
+    fn open_monitor(&mut self, profile_id: String, kind: db::MonitorKind) {
+        let Some(profile) = self.get_profile(&profile_id).cloned() else {
+            return;
+        };
+        if let Some(existing_id) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Content::Monitor(m)
+                if tab.profile.as_deref() == Some(profile_id.as_str()) && m.kind == kind =>
+            {
+                Some(tab.id)
+            }
+            _ => None,
+        }) {
+            self.active = existing_id;
+            self.refresh_monitor(existing_id);
+            return;
+        }
+        let id = self.next;
+        self.next += 1;
+        let title = msg!("{} · {}", "{} · {}", tr(kind.label()), profile.name);
+        self.tabs.push(Tab {
+            id,
+            name: title,
+            profile: Some(profile_id.clone()),
+            content: Content::Monitor(monitor::Monitor::new(kind)),
+        });
+        self.active = id;
+        self.preferred = Some(profile_id);
+        self.refresh_monitor(id);
+    }
+
+    fn refresh_monitor(&mut self, tab_id: u64) {
+        let Some((profile_id, kind, global)) =
+            self.tabs.iter_mut().find_map(|tab| match &mut tab.content {
+                Content::Monitor(m) if tab.id == tab_id => {
+                    m.loading = true;
+                    Some((tab.profile.clone()?, m.kind, m.global))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            if let Some(Tab {
+                content: Content::Monitor(m),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            {
+                m.loading = false;
+            }
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::Monitor {
+                tab: tab_id,
+                kind,
+                global,
+            })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
+    fn kill_process(&mut self, tab_id: u64, process_id: u64, query_only: bool) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.profile.clone())
+        else {
+            return;
+        };
+        if self.get_profile(&profile_id).is_some_and(|p| p.read_only) {
+            self.notice(tr("Read-only connection: write statement blocked."), true);
+            return;
+        }
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::KillProcess {
+                tab: tab_id,
+                process_id,
+                query_only,
+            })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
+    fn set_server_variable(&mut self, tab_id: u64, name: String, value: String, global: bool) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.profile.clone())
+        else {
+            return;
+        };
+        if self.get_profile(&profile_id).is_some_and(|p| p.read_only) {
+            self.notice(tr("Read-only connection: write statement blocked."), true);
+            return;
+        }
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::SetVariable {
+                tab: tab_id,
+                name,
+                value,
+                global,
+            })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
+    fn open_users(&mut self, profile_id: String) {
+        let Some(profile) = self.get_profile(&profile_id).cloned() else {
+            return;
+        };
+        if let Some(existing_id) = self.tabs.iter().find_map(|tab| match &tab.content {
+            Content::Users(_) if tab.profile.as_deref() == Some(profile_id.as_str()) => {
+                Some(tab.id)
+            }
+            _ => None,
+        }) {
+            self.active = existing_id;
+            self.refresh_users(existing_id);
+            return;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.tabs.push(Tab {
+            id,
+            name: msg!("Users & roles · {}", "用户与角色 · {}", profile.name),
+            profile: Some(profile_id.clone()),
+            content: Content::Users(users::UsersView::new()),
+        });
+        self.active = id;
+        self.preferred = Some(profile_id);
+        self.refresh_users(id);
+    }
+
+    fn refresh_users(&mut self, tab_id: u64) {
+        let Some(profile_id) = self.tabs.iter_mut().find_map(|tab| match &mut tab.content {
+            Content::Users(u) if tab.id == tab_id => {
+                u.loading = true;
+                tab.profile.clone()
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            if let Some(Tab {
+                content: Content::Users(u),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            {
+                u.loading = false;
+            }
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::LoadUsers { tab: tab_id })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
+    fn load_account_grants(&mut self, tab_id: u64, user: String, host: String) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.profile.clone())
+        else {
+            return;
+        };
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::LoadGrants {
+                tab: tab_id,
+                user,
+                host,
+            })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
+    fn run_account_sql(
+        &mut self,
+        tab_id: u64,
+        sql: String,
+        summary: String,
+        reload_users: bool,
+        reload_grants_for: Option<(String, String)>,
+    ) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.profile.clone())
+        else {
+            return;
+        };
+        if self.get_profile(&profile_id).is_some_and(|p| p.read_only) {
+            self.notice(tr("Read-only connection: write statement blocked."), true);
+            return;
+        }
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            return;
+        };
+        if session
+            .workers
+            .browse
+            .send(db::Browse::RunAccountSql {
+                tab: tab_id,
+                sql,
+                summary,
+                reload_users,
+                reload_grants_for,
+            })
+            .is_err()
+        {
+            self.notice(tr("The catalog session is unavailable."), true);
+        }
+    }
+
     fn console_submit(&mut self, tab_id: u64) {
         let Some((profile_id, prompt, raw, current_schema)) =
             self.tabs.iter_mut().find_map(|tab| match &mut tab.content {
@@ -590,7 +910,15 @@ impl App {
         let parsed = console::parse_command(&raw);
         let trimmed = raw.trim();
         match parsed {
-            console::ParsedCommand::Empty => {}
+            console::ParsedCommand::Empty => {
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.append(&format!("{prompt}\n"));
+                }
+            }
             console::ParsedCommand::Clear => {
                 if let Some(Tab {
                     content: Content::Console(c),
@@ -716,6 +1044,9 @@ impl App {
         if settings.theme != self.settings.theme || settings.accent != self.settings.accent {
             style::apply(ctx, settings.theme, settings.accent);
         }
+        if settings.fonts != self.settings.fonts {
+            style::apply_fonts(ctx, &settings.fonts);
+        }
         self.settings = settings;
         ctx.request_repaint();
         Ok(())
@@ -725,6 +1056,12 @@ impl App {
         let mut draft = self.settings.clone();
         match change {
             menu::View::Sidebar => draft.sidebar = !draft.sidebar,
+            menu::View::AiPanel => {
+                draft.ai_panel = !draft.ai_panel;
+                if draft.ai_panel {
+                    self.ai_panel.focus_input = true;
+                }
+            }
             menu::View::Wrap => draft.editor.wrap = !draft.editor.wrap,
             menu::View::LineNumbers => draft.editor.line_numbers = !draft.editor.line_numbers,
             menu::View::Zoom(delta) => draft.zoom = draft.zoom.saturating_add_signed(delta),
@@ -805,6 +1142,8 @@ impl App {
         password: Option<&str>,
         remember: bool,
     ) -> Result<Profile, String> {
+        profile.group = profile.group.trim().to_owned();
+        profile.note = profile.note.trim().to_owned();
         let previous = profile.credential_id.take();
         profile.credential_id = if !remember {
             None
@@ -1142,6 +1481,73 @@ impl App {
                         inspector.selections.remove(&kind);
                     }
                 }
+                db::Event::MonitorData {
+                    tab,
+                    kind,
+                    global,
+                    result,
+                } => {
+                    if let Some(Tab {
+                        name: tab_name,
+                        content: Content::Monitor(monitor),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        monitor.apply_data(kind, global, result);
+                        *tab_name = msg!("{} · {}", "{} · {}", tr(monitor.kind.label()), name);
+                    }
+                }
+                db::Event::MonitorAction { tab, result } => match result {
+                    Ok(message) => {
+                        self.notice(message, false);
+                        self.refresh_monitor(tab);
+                    }
+                    Err(error) => {
+                        self.notice(error.display_text(), true);
+                    }
+                },
+                db::Event::UsersLoaded { tab, result } => {
+                    if let Some(Tab {
+                        content: Content::Users(view),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        view.apply_users(result);
+                    }
+                }
+                db::Event::GrantsLoaded {
+                    tab,
+                    user,
+                    host,
+                    result,
+                } => {
+                    if let Some(Tab {
+                        content: Content::Users(view),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        view.apply_grants(&user, &host, result);
+                    }
+                }
+                db::Event::UsersAction {
+                    tab,
+                    reload_users,
+                    reload_grants_for,
+                    result,
+                } => match result {
+                    Ok(message) => {
+                        self.notice(message, false);
+                        if reload_users {
+                            self.refresh_users(tab);
+                        }
+                        if let Some((u, h)) = reload_grants_for {
+                            self.load_account_grants(tab, u, h);
+                        }
+                    }
+                    Err(error) => {
+                        self.notice(error.display_text(), true);
+                    }
+                },
                 db::Event::Cancelled(result) => {
                     session.cancelling = false;
                     if let Err(error) = result {
@@ -1379,7 +1785,7 @@ impl App {
                         Self::apply_column_info_to_grid(grid, schema, table, cols);
                     }
                 }
-                Content::Console(_) => {}
+                Content::Console(_) | Content::Monitor(_) | Content::Users(_) => {}
             }
         }
     }
@@ -1680,7 +2086,8 @@ impl App {
                     && matches!(i.results.get(&i.kind), Some(Load::Ready(_))),
                 online && i.kind == db::Inspection::Data,
             ),
-            Content::Console(_) => (false, false),
+            Content::Monitor(m) => (m.active_grid().is_some(), false),
+            Content::Console(_) | Content::Users(_) => (false, false),
         };
         if !has_grid {
             return;
@@ -1699,7 +2106,14 @@ impl App {
         let ext = format.extension();
         let default_name = match &tab.content {
             Content::Object(i) => format!("{}.{ext}", i.object.name),
-            Content::Query(_) | Content::Console(_) => format!("results.{ext}"),
+            Content::Monitor(m) => match m.kind {
+                db::MonitorKind::Processes => format!("processlist.{ext}"),
+                db::MonitorKind::Variables => format!("server_variables.{ext}"),
+                db::MonitorKind::Status => format!("server_status.{ext}"),
+            },
+            Content::Query(_) | Content::Console(_) | Content::Users(_) => {
+                format!("results.{ext}")
+            }
         };
         let Some(path) = rfd::FileDialog::new()
             .add_filter(format.label(), &[ext])
@@ -1710,7 +2124,9 @@ impl App {
         };
         let table_name = match &tab.content {
             Content::Object(i) => Some(i.object.qualified()),
-            Content::Query(_) | Content::Console(_) => None,
+            Content::Query(_) | Content::Console(_) | Content::Monitor(_) | Content::Users(_) => {
+                None
+            }
         };
         let cfg = db::ExportOptions {
             format,
@@ -1746,20 +2162,53 @@ impl App {
                 return;
             }
         }
+        let reordered: Option<db::Grid>;
         let grid = match &tab.content {
             Content::Query(query) => match query
                 .report
                 .as_ref()
                 .and_then(|report| report.outputs.get(query.selected_output))
             {
-                Some(db::Output::Grid(grid)) => grid,
+                Some(db::Output::Grid(grid)) => {
+                    let order = query
+                        .selections
+                        .get(&query.selected_output)
+                        .map(grid::Selection::column_order)
+                        .unwrap_or(&[]);
+                    if order.len() == grid.columns.len()
+                        && order.iter().enumerate().any(|(i, &src)| i != src)
+                    {
+                        reordered = Some(grid.reordered(order));
+                        reordered.as_ref().unwrap()
+                    } else {
+                        grid
+                    }
+                }
                 _ => return,
             },
             Content::Object(inspector) => match inspector.results.get(&inspector.kind) {
-                Some(Load::Ready(grid)) => grid,
+                Some(Load::Ready(grid)) => {
+                    let order = inspector
+                        .selections
+                        .get(&inspector.kind)
+                        .map(grid::Selection::column_order)
+                        .unwrap_or(&[]);
+                    if order.len() == grid.columns.len()
+                        && order.iter().enumerate().any(|(i, &src)| i != src)
+                    {
+                        reordered = Some(grid.reordered(order));
+                        reordered.as_ref().unwrap()
+                    } else {
+                        grid
+                    }
+                }
                 _ => return,
             },
-            Content::Console(_) => return,
+            Content::Monitor(monitor) => match monitor.active_grid() {
+                Some(grid) => grid,
+                None => return,
+            },
+            Content::Console(_) | Content::Users(_) => return,
         };
         match db::export_grid(grid, &path, &cfg) {
             Ok(rows) => self.notice(
@@ -2002,6 +2451,429 @@ impl App {
         self.run_sql_unchecked(sql, profile_id, tab_id);
     }
 
+    fn open_settings(&mut self, page: dialog::SettingsPage) {
+        self.dialog = Some(Dialog::Settings {
+            draft: Box::new(self.settings.clone()),
+            error: None,
+            page,
+            ai: Box::new(dialog::AiSettingsDraft::from_settings(&self.settings.ai)),
+        });
+    }
+
+    fn build_tab_snapshot(
+        &self,
+        ctx: &Context,
+        tab_id: Option<u64>,
+        user_prompt: &str,
+    ) -> ai::TabContextSnapshot {
+        let resolved_id = tab_id.or_else(|| self.ai_panel.target_tab_id(self));
+        if let Some(id) = resolved_id
+            && let Some(tab) = self.tabs.iter().find(|t| t.id == id)
+            && let Content::Query(query) = &tab.content
+        {
+            let (backing_file, is_draft) = match &query.path {
+                Some(p) => (p.clone(), false),
+                None => (ai::draft_path(tab.id), true),
+            };
+            let connection_name = tab
+                .profile
+                .as_deref()
+                .and_then(|pid| self.get_profile(pid))
+                .map(|p| p.name.clone());
+            let session = tab
+                .profile
+                .as_deref()
+                .and_then(|pid| self.sessions.get(pid));
+            let mysql_version = session
+                .and_then(|s| s.info.as_ref())
+                .map(|info| info.version.clone());
+            let active_schema = session.and_then(|s| s.default_schema.clone());
+            let (cursor_line, cursor_col) = editor::cursor(ctx, tab.id, &query.sql);
+            let selection = editor::selected_text(ctx, tab.id, &query.sql);
+            let last_error = query
+                .report
+                .as_ref()
+                .and_then(|r| r.failure.as_ref())
+                .map(db::Failure::display_text);
+
+            let tables: Vec<String> = session
+                .and_then(|s| {
+                    let schema = active_schema.as_deref()?;
+                    let group = s.groups.get(schema)?.get(&db::ObjectKind::Table)?;
+                    match &group.objects {
+                        Some(Load::Ready(list)) => {
+                            Some(list.iter().map(|o| o.name.clone()).collect())
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_default();
+            let columns_cache: HashMap<(String, String), Vec<db::ColumnInfo>> = session
+                .map(|s| {
+                    s.columns
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            Load::Ready(cols) => Some((k.clone(), cols.clone())),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let schema_summary = ai::build_schema_summary(
+                active_schema.as_deref(),
+                &tables,
+                &columns_cache,
+                &self.ai_panel.pinned_tables,
+                &query.sql,
+                user_prompt,
+                usize::from(self.settings.ai.max_schema_tables),
+                self.settings.ai.include_column_comments,
+            );
+
+            return ai::TabContextSnapshot {
+                tab_id: tab.id,
+                tab_title: tab.name.clone(),
+                backing_file,
+                is_draft,
+                connection_name,
+                mysql_version,
+                active_schema,
+                cursor_line,
+                cursor_col,
+                full_sql: query.sql.clone(),
+                selection,
+                last_error,
+                schema_summary,
+            };
+        }
+
+        let preferred_profile = self
+            .preferred
+            .as_deref()
+            .and_then(|id| self.get_profile(id));
+        let preferred_session = self
+            .preferred
+            .as_deref()
+            .and_then(|id| self.sessions.get(id));
+        ai::TabContextSnapshot {
+            tab_id: 0,
+            tab_title: tr("No active query tab").to_owned(),
+            backing_file: ai::draft_path(0),
+            is_draft: true,
+            connection_name: preferred_profile.map(|p| p.name.clone()),
+            mysql_version: preferred_session
+                .and_then(|s| s.info.as_ref())
+                .map(|i| i.version.clone()),
+            active_schema: preferred_session.and_then(|s| s.default_schema.clone()),
+            cursor_line: 1,
+            cursor_col: 1,
+            full_sql: String::new(),
+            selection: String::new(),
+            last_error: None,
+            schema_summary: String::new(),
+        }
+    }
+
+    fn sync_active_tab_context(&mut self, ctx: &Context) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(target_id) = self.ai_panel.target_tab_id(self) else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == target_id) else {
+            return;
+        };
+        let Content::Query(query) = &tab.content else {
+            return;
+        };
+        let session = tab
+            .profile
+            .as_deref()
+            .and_then(|pid| self.sessions.get(pid));
+        let active_schema = session.and_then(|s| s.default_schema.as_deref());
+        let (cursor_line, _) = editor::cursor(ctx, tab.id, &query.sql);
+
+        let mut hasher = DefaultHasher::new();
+        tab.id.hash(&mut hasher);
+        tab.name.hash(&mut hasher);
+        query.path.hash(&mut hasher);
+        active_schema.hash(&mut hasher);
+        cursor_line.hash(&mut hasher);
+        query.sql.len().hash(&mut hasher);
+        if query.sql.len() <= 256 * 1024 {
+            query.sql.hash(&mut hasher);
+        }
+        let sig = hasher.finish();
+        if sig == self.ai_panel.last_sync_sig {
+            return;
+        }
+        self.ai_panel.last_sync_sig = sig;
+
+        let snapshot = self.build_tab_snapshot(ctx, Some(target_id), "");
+        let _ = ai::sync_tab_backing_file(&snapshot, false);
+    }
+
+    fn cancel_ai_request(&mut self) {
+        if let Some(job) = self.ai_panel.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if job.inline_mode
+                && let Some(Tab {
+                    content: Content::Query(query),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == job.tab_id)
+            {
+                query.assist.ai.running = false;
+                query.assist.ai.streaming.clear();
+            }
+        }
+    }
+
+    fn start_ai_request(
+        &mut self,
+        ctx: &Context,
+        tab_id: Option<u64>,
+        prompt: String,
+        inline_mode: bool,
+    ) {
+        self.cancel_ai_request();
+        let snapshot = self.build_tab_snapshot(ctx, tab_id, &prompt);
+        let api_key = ai::load_api_key(&self.settings.ai);
+        let history = if inline_mode {
+            if let Some(Tab {
+                content: Content::Query(query),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == snapshot.tab_id)
+            {
+                query.assist.ai.running = true;
+                query.assist.ai.streaming.clear();
+                query.assist.ai.preview_sql = None;
+                query.assist.ai.error = None;
+            }
+            Vec::new()
+        } else {
+            self.ai_panel.error = None;
+            let hist = self.ai_panel.messages.clone();
+            self.ai_panel.messages.push(ai::ChatMessage {
+                role: ai::ChatRole::User,
+                text: prompt.clone(),
+                updated_file: None,
+            });
+            hist
+        };
+
+        let (rx, cancel) = ai::start_request(
+            ctx.clone(),
+            self.settings.ai.clone(),
+            api_key,
+            snapshot.clone(),
+            history,
+            prompt,
+            inline_mode,
+        );
+        self.ai_panel.active_job = Some(ai_panel::ActiveAiJob {
+            tab_id: snapshot.tab_id,
+            backing_file: snapshot.backing_file,
+            inline_mode,
+            streaming_text: String::new(),
+            rx,
+            cancel,
+        });
+    }
+
+    fn poll_ai(&mut self, ctx: &Context) {
+        let mut finished: Option<ai::AiEvent> = None;
+        let mut inline_delta: Option<(u64, String)> = None;
+        if let Some(job) = &mut self.ai_panel.active_job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ai::AiEvent::Delta(chunk)) => {
+                        job.streaming_text.push_str(&chunk);
+                        if job.inline_mode {
+                            inline_delta = Some((job.tab_id, job.streaming_text.clone()));
+                        }
+                    }
+                    Ok(done @ ai::AiEvent::Done { .. }) => {
+                        finished = Some(done);
+                        break;
+                    }
+                    Ok(err @ ai::AiEvent::Error(_)) => {
+                        finished = Some(err);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = Some(ai::AiEvent::Error(
+                            tr("AI request stopped unexpectedly.").to_owned(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((tab_id, text)) = inline_delta
+            && let Some(Tab {
+                content: Content::Query(query),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            query.assist.ai.streaming = text;
+        }
+        let Some(event) = finished else {
+            return;
+        };
+        let Some(job) = self.ai_panel.active_job.take() else {
+            return;
+        };
+        match event {
+            ai::AiEvent::Done {
+                full_text,
+                updated_file_content,
+            } => {
+                if let Some(new_sql) = &updated_file_content
+                    && let Some(Tab {
+                        content: Content::Query(query),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == job.tab_id)
+                {
+                    let has_real_path = query.path.is_some();
+                    editor::apply_ai_sql(
+                        ctx,
+                        job.tab_id,
+                        query,
+                        new_sql,
+                        editor::AiApplyMode::ReplaceAll,
+                    );
+                    if has_real_path {
+                        query.dirty = false;
+                    }
+                    self.notice(
+                        tr("AI updated the backing SQL file and reloaded the tab."),
+                        false,
+                    );
+                }
+
+                if job.inline_mode {
+                    let sql = ai::extract_sql_blocks(&full_text)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| full_text.trim().to_owned());
+                    if let Some(Tab {
+                        content: Content::Query(query),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == job.tab_id)
+                    {
+                        query.assist.ai.running = false;
+                        query.assist.ai.streaming.clear();
+                        if sql.is_empty() {
+                            query.assist.ai.error =
+                                Some(tr("AI returned an empty response.").to_owned());
+                        } else {
+                            query.assist.ai.preview_sql = Some(sql);
+                        }
+                    }
+                } else {
+                    self.ai_panel.messages.push(ai::ChatMessage {
+                        role: ai::ChatRole::Assistant,
+                        text: full_text,
+                        updated_file: updated_file_content.map(|_| job.backing_file),
+                    });
+                }
+            }
+            ai::AiEvent::Error(err) => {
+                if job.inline_mode {
+                    if let Some(Tab {
+                        content: Content::Query(query),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == job.tab_id)
+                    {
+                        query.assist.ai.running = false;
+                        query.assist.ai.streaming.clear();
+                        query.assist.ai.error = Some(err);
+                    }
+                } else {
+                    self.ai_panel.error = Some(err);
+                }
+            }
+            ai::AiEvent::Delta(_) => {}
+        }
+    }
+
+    fn apply_ai_sql(
+        &mut self,
+        ctx: &Context,
+        tab_id: u64,
+        sql: String,
+        mode: editor::AiApplyMode,
+        close_inline: bool,
+    ) {
+        let auto_save = self.settings.ai.auto_save_backing_file;
+        let mut saved_notice: Option<PathBuf> = None;
+        let mut save_err: Option<String> = None;
+        if let Some(Tab {
+            content: Content::Query(query),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            editor::apply_ai_sql(ctx, tab_id, query, &sql, mode);
+            if close_inline {
+                query.assist.ai.open = false;
+                query.assist.ai.preview_sql = None;
+                query.assist.ai.error = None;
+            }
+            if auto_save && let Some(path) = query.path.clone() {
+                match fs::write(&path, &query.sql) {
+                    Ok(()) => {
+                        query.dirty = false;
+                        saved_notice = Some(path);
+                    }
+                    Err(e) => save_err = Some(e.to_string()),
+                }
+            }
+            self.active = tab_id;
+        }
+        if let Some(path) = saved_notice {
+            self.notice(
+                msg!(
+                    "Applied AI SQL and saved {}",
+                    "已应用 AI SQL 并保存 {}",
+                    path.display()
+                ),
+                false,
+            );
+        } else if let Some(err) = save_err {
+            self.notice(
+                msg!(
+                    "Applied AI SQL, but auto-save failed: {err}",
+                    "已应用 AI SQL，但自动保存失败：{err}"
+                ),
+                true,
+            );
+        }
+    }
+
+    fn run_ai_sql(&mut self, tab_id: u64, sql: String) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.profile.clone())
+        else {
+            self.notice(tr("Select a MySQL connection before running SQL."), true);
+            return;
+        };
+        if !self
+            .sessions
+            .get(&profile_id)
+            .is_some_and(|s| s.info.is_some())
+        {
+            self.notice(tr("Connect to MySQL before running SQL."), true);
+            return;
+        }
+        self.active = tab_id;
+        self.run_sql(sql, profile_id, tab_id);
+    }
+
     fn close_tab(&mut self, id: u64) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
@@ -2039,6 +2911,7 @@ impl App {
                     let mut copy = profile.clone();
                     copy.id = profiles::new_id();
                     copy.credential_id = None;
+                    copy.pinned = false;
                     copy.name = msg!("{} (copy)", "{}（副本）", copy.name);
                     self.dialog = Some(Dialog::Connection(Box::new(dialog::Connection::new(
                         copy,
@@ -2047,11 +2920,31 @@ impl App {
                     ))));
                 }
             }
-            Action::RunDiagnostic(id, sql) => {
-                self.new_query(sql.clone(), Some(id.clone()), None);
-                let tab_id = self.active;
-                self.run_sql_unchecked(sql, id, tab_id);
+            Action::OpenMonitor(id, kind) => self.open_monitor(id, kind),
+            Action::RefreshMonitor(tab_id) => self.refresh_monitor(tab_id),
+            Action::KillProcess {
+                tab,
+                process_id,
+                query_only,
+            } => self.kill_process(tab, process_id, query_only),
+            Action::SetServerVariable {
+                tab,
+                name,
+                value,
+                global,
+            } => self.set_server_variable(tab, name, value, global),
+            Action::OpenUsers(id) => self.open_users(id),
+            Action::RefreshUsers(tab_id) => self.refresh_users(tab_id),
+            Action::LoadAccountGrants { tab, user, host } => {
+                self.load_account_grants(tab, user, host);
             }
+            Action::RunAccountSql {
+                tab,
+                sql,
+                summary,
+                reload_users,
+                reload_grants_for,
+            } => self.run_account_sql(tab, sql, summary, reload_users, reload_grants_for),
             Action::Connect(id) => {
                 if self.sessions.contains_key(&id) {
                     return;
@@ -2097,6 +2990,36 @@ impl App {
             Action::ToggleConnectionFold(id) => {
                 if !self.collapsed_connections.remove(&id) {
                     self.collapsed_connections.insert(id);
+                }
+            }
+            Action::ToggleConnectionGroup(group) => {
+                if !self.collapsed_groups.remove(&group) {
+                    self.collapsed_groups.insert(group);
+                }
+            }
+            Action::TogglePinConnection(id) => {
+                if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
+                    p.pinned = !p.pinned;
+                    let pinned = p.pinned;
+                    let name = p.name.clone();
+                    if let Err(error) = profiles::save(&self.profiles) {
+                        self.notice(
+                            msg!(
+                                "Could not save connections: {error}",
+                                "无法保存连接：{error}"
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.notice(
+                            if pinned {
+                                msg!("Pinned {name}", "已置顶 {name}")
+                            } else {
+                                msg!("Unpinned {name}", "已取消置顶 {name}")
+                            },
+                            false,
+                        );
+                    }
                 }
             }
             Action::CollapseAll(target) => match target {
@@ -2418,12 +3341,44 @@ impl App {
                 }
             }
             Action::View(change) => self.change_view(ctx, change),
-            Action::Settings => {
-                self.dialog = Some(Dialog::Settings {
-                    draft: self.settings.clone(),
-                    error: None,
-                    page: dialog::SettingsPage::Appearance,
-                })
+            Action::Settings => self.open_settings(dialog::SettingsPage::Appearance),
+            Action::OpenAiSettings => self.open_settings(dialog::SettingsPage::Ai),
+            Action::AiOpenInline => {
+                if let Some(query) = self.active_query() {
+                    editor::open_inline_ai(query);
+                } else {
+                    if !self.settings.ai_panel {
+                        self.change_view(ctx, menu::View::AiPanel);
+                    }
+                    self.ai_panel.focus_input = true;
+                }
+            }
+            Action::AiSendChat { tab, prompt } => {
+                self.start_ai_request(ctx, tab, prompt, false);
+            }
+            Action::AiInlineGenerate { tab, prompt } => {
+                self.start_ai_request(ctx, Some(tab), prompt, true);
+            }
+            Action::AiCancel => self.cancel_ai_request(),
+            Action::AiApplySql {
+                tab,
+                sql,
+                mode,
+                close_inline,
+            } => self.apply_ai_sql(ctx, tab, sql, mode, close_inline),
+            Action::AiRunSql { tab, sql } => self.run_ai_sql(tab, sql),
+            Action::AiSelectBackend { engine, agent } => {
+                let mut draft = self.settings.clone();
+                draft.ai.engine = engine;
+                if let Some(kind) = agent {
+                    draft.ai.agent_kind = kind;
+                }
+                if let Err(error) = self.save_settings(ctx, draft) {
+                    self.notice(
+                        msg!("Could not save settings: {error}", "无法保存设置：{error}"),
+                        true,
+                    );
+                }
             }
             Action::Language(language) => {
                 let mut settings = self.settings.clone();
@@ -2535,6 +3490,29 @@ impl App {
                 }
             }
             Action::Export => self.open_export_dialog(),
+            Action::OpenImport {
+                profile,
+                schema,
+                table,
+            } => {
+                if self.get_profile(&profile).is_some_and(|p| p.read_only) {
+                    self.notice(tr("Read-only connection: write statement blocked."), true);
+                } else {
+                    let effective_schema = if schema.is_empty() {
+                        self.sessions
+                            .get(&profile)
+                            .and_then(|s| s.default_schema.clone())
+                            .unwrap_or_default()
+                    } else {
+                        schema
+                    };
+                    self.dialog = Some(Dialog::Import(Box::new(import_dialog::ImportDialog::new(
+                        profile,
+                        effective_schema,
+                        table,
+                    ))));
+                }
+            }
             Action::Cell(label, value) => {
                 self.dialog = Some(Dialog::Cell {
                     label,
@@ -2656,6 +3634,8 @@ impl eframe::App for App {
         locale::set(self.settings.language);
         style::sync(ctx, self.settings.accent);
         self.process_events();
+        self.poll_ai(ctx);
+        self.sync_active_tab_context(ctx);
         if ctx.input(|input| input.viewport().close_requested())
             && !self.allow_exit
             && ((self.settings.confirm_close_dirty
@@ -2688,6 +3668,12 @@ impl eframe::App for App {
                 (Modifiers::CTRL, Key::F, Action::Find),
                 (Modifiers::CTRL, Key::H, Action::Replace),
                 (Modifiers::CTRL, Key::B, Action::View(menu::View::Sidebar)),
+                (
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    Key::A,
+                    Action::View(menu::View::AiPanel),
+                ),
+                (Modifiers::CTRL, Key::K, Action::AiOpenInline),
                 (Modifiers::ALT, Key::Z, Action::View(menu::View::Wrap)),
                 (
                     Modifiers::CTRL,
@@ -2745,6 +3731,9 @@ impl eframe::App for App {
         }
         if self.settings.sidebar {
             sidebar::show(ctx, self, &mut actions);
+        }
+        if self.settings.ai_panel {
+            ai_panel::show(ctx, self, &mut actions);
         }
         workspace::show(ctx, self, &mut actions);
         if !actions.is_empty() {

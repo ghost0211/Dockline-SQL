@@ -693,6 +693,573 @@ pub(super) fn tr(text: &str) -> &str {
         "Running…" => "正在执行…",
         "Type SQL or 'help' and press Enter…" => "输入 SQL 或 help 后按回车执行…",
         "Connection is offline" => "连接已断开",
+        "Reset column order" => "重置列顺序",
+        "Active sessions" => "活动会话",
+        "All categories" => "全部分类",
+        "Charset" => "字符集与排序规则",
+        "Memory & cache" => "内存与缓存",
+        "Logs & binlog" => "日志与主从复制",
+        "Timeouts" => "超时设置",
+        "SQL & security" => "SQL 模式与安全",
+        "Manual" => "手动刷新",
+        "Export table to CSV / Excel / JSON" => "将当前列表导出为 CSV / Excel / JSON",
+        "Auto-refresh" => "定时刷新",
+        "Updated just now" => "刚刚更新",
+        "Reconnect to this server in the sidebar to inspect live diagnostics." => {
+            "请在左侧栏重新连接此服务器，以查看实时监控信息。"
+        }
+        "Loading active sessions…" => "正在加载活动会话…",
+        "Could not load active sessions" => "无法加载活动会话",
+        "Filter by user, host, db, state, SQL…" => "按用户、主机、库名、状态或 SQL 筛选…",
+        "Hide Sleep" => "隐藏休眠会话",
+        "Kill query" => "终止查询",
+        "Kill session" => "断开连接",
+        "Cannot terminate current connection" => "无法终止当前客户端自身连接",
+        "Disabled on read-only connections" => "只读连接已禁止修改操作",
+        "Stop the running query on this thread (KILL QUERY)" => {
+            "中止该线程正在执行的语句，保留连接（KILL QUERY）"
+        }
+        "Terminate this MySQL client connection (KILL)" => "强制断开该 MySQL 客户端连接（KILL）",
+        "Confirm" => "确认",
+        "ID" => "线程 ID",
+        "User" => "用户",
+        "Command" => "命令",
+        "Time (s)" => "耗时 (秒)",
+        "State" => "状态",
+        "SQL / Info" => "正在执行的 SQL",
+        "Kill query (KILL QUERY)" => "终止查询 (KILL QUERY)",
+        "Kill session (KILL)" => "断开会话连接 (KILL)",
+        "Inspect full SQL" => "查看完整 SQL",
+        "Copy SQL" => "复制 SQL",
+        "Copy process ID" => "复制线程 ID",
+        "Loading server variables…" => "正在加载服务器变量…",
+        "Could not load server variables" => "无法加载服务器变量",
+        "Search variable name or value…" => "搜索变量名或当前值…",
+        "Edit value…" => "修改变量值…",
+        "Modify this MySQL variable dynamically (SET GLOBAL/SESSION)" => {
+            "动态修改此 MySQL 系统变量（执行 SET GLOBAL / SESSION）"
+        }
+        "Variable name" => "变量名",
+        "Value" => "当前值",
+        "Inspect full value" => "查看完整值",
+        "Copy variable name" => "复制变量名",
+        "Copy SET statement" => "复制 SET 语句",
+        "Loading server status…" => "正在加载服务器状态…",
+        "Could not load server status" => "无法加载服务器状态",
+        "Uptime" => "运行时长",
+        "Queries" => "累计查询",
+        "Slow queries" => "慢查询数",
+        "Check slow log" => "建议排查慢日志",
+        "Healthy" => "状态正常",
+        "Network I/O" => "网络流量",
+        "InnoDB buffer hit" => "InnoDB 缓冲池命中率",
+        "Filter status metric name or value…" => "搜索状态指标名称或数值…",
+        "Non-zero only" => "仅显示非零项",
+        "Changed only" => "仅显示变化项",
+        "Status metric" => "状态指标",
+        "Delta / rate" => "变化量 / 速率",
+        "No matching rows" => "没有匹配的数据",
+        "Try clearing the search filter or changing the active toggle." => {
+            "请清空搜索关键字或调整上方筛选开关。"
+        }
+        "Executing…" => "正在执行…",
+        "Type SQL or 'help' (Enter to run, Shift+Enter newline)" => {
+            "输入 SQL 或 help（Enter 执行，Shift+Enter 换行）"
+        }
+        "SQL formatting" => "SQL 格式化",
+        "UPPERCASE" => "全部大写",
+        "lowercase" => "全部小写",
+        "Preserve original" => "保持原样",
+        "Trailing (col,)" => "行尾逗号 (col,)",
+        "Leading (, col)" => "行首逗号 (, col)",
+        "Each item on new line" => "每项独占一行并缩进",
+        "First item after keyword" => "首项紧跟关键词",
+        "Keep inline" => "保持单行紧凑",
+        "Keywords & list layout" => "关键词与列表排版",
+        "Keyword casing" => "关键词大小写",
+        "How SQL keywords and data types are cased on Ctrl+Shift+F" => {
+            "执行 Ctrl+Shift+F 格式化时 SQL 关键词与数据类型的大小写风格"
+        }
+        "Spaces per indentation level used by SQL Formatter" => {
+            "SQL 格式化器每层缩进使用的空格数量"
+        }
+        "SELECT / SET column layout" => "SELECT / SET 列排版方式",
+        "Choose whether column lists wrap onto indented lines or stay inline" => {
+            "决定查询字段与 UPDATE SET 列表是逐行换行缩进还是保持单行"
+        }
+        "Comma placement" => "换行逗号位置",
+        "Place commas at the end or start of wrapped list lines" => {
+            "控制多行列项换行时逗号放在上一行末尾还是下一行开头"
+        }
+        "Clauses & expressions" => "子句与表达式细节",
+        "Line break before AND / OR" => "AND / OR 条件自动换行",
+        "Put AND / OR conditions on indented lines (preserves BETWEEN ... AND)" => {
+            "在 WHERE / HAVING / ON 中将 AND / OR 换行缩进（自动保留 BETWEEN ... AND）"
+        }
+        "Indent JOIN ON on a new line" => "JOIN ON 单独换行缩进",
+        "Place JOIN ON conditions on an indented line beneath JOIN" => {
+            "将 JOIN 的关联条件 ON 换行并缩进一级显示"
+        }
+        "Wrap GROUP BY and ORDER BY columns" => "GROUP BY / ORDER BY 字段换行",
+        "Place each GROUP BY / ORDER BY item on its own indented line" => {
+            "将 GROUP BY 与 ORDER BY 的每个排序/分组字段单独换行缩进"
+        }
+        "Format CASE WHEN expressions" => "格式化 CASE WHEN 表达式",
+        "Indent WHEN, ELSE, and END branches across multiple lines" => {
+            "将 CASE WHEN / ELSE / END 各分支分层换行缩进"
+        }
+        "Indent CTEs and subqueries" => "CTE 与子查询换行缩进",
+        "Wrap and indent parenthesized SELECT subqueries and WITH clauses" => {
+            "对括号包裹的 SELECT 子查询与 WITH 公共表表达式进行多行缩进"
+        }
+        "Spaces around operators" => "运算符两侧加空格",
+        "Insert spaces around =, >=, !=, +, -, *, and /" => {
+            "在 =、>=、!=、+、-、*、/ 等二元运算符两侧自动插入空格"
+        }
+        "Blank lines between statements" => "多条语句间的空行数",
+        "Empty lines inserted after semicolons between queries" => {
+            "多条 SQL 语句分号之间保留的空行数量"
+        }
+        "Live preview" => "实时预览效果",
+        "Copy metric name" => "复制指标名称",
+        "Output literal NULL instead of empty cells in CSV / Excel" => {
+            "在 CSV / Excel 导出中将 NULL 输出为文本 NULL 而非空白单元格"
+        }
+        "SQL ERROR" => "SQL 执行错误",
+        "Database already exists" => "数据库已存在",
+        "Use CREATE DATABASE IF NOT EXISTS or choose another database name." => {
+            "请使用 CREATE DATABASE IF NOT EXISTS，或更换其他数据库名称。"
+        }
+        "Database does not exist" => "数据库不存在",
+        "Verify the schema name or use DROP DATABASE IF EXISTS." => {
+            "请核对数据库名称，或使用 DROP DATABASE IF EXISTS。"
+        }
+        "Access denied" => "访问被拒绝",
+        "Check the username, password, client host, and privileges for this server." => {
+            "请检查用户名、密码、客户端允许主机以及当前账号权限。"
+        }
+        "No database selected" => "未选择当前数据库",
+        "Double-click or right-click a database in the sidebar to set it active, or run USE `schema`;" => {
+            "请在左侧栏右键目标库设为当前数据库，或在 SQL 前添加 USE `库名`;。"
+        }
+        "Column cannot be NULL" => "字段不允许为 NULL",
+        "Provide a non-NULL value for this column or allow NULL in the table definition." => {
+            "请为该字段提供非空值，或在表结构中允许该列为空。"
+        }
+        "Unknown database" => "未知数据库",
+        "Refresh the sidebar and verify the schema name spelling." => {
+            "请刷新左侧栏并核对数据库名称拼写。"
+        }
+        "Table already exists" => "数据表已存在",
+        "Use CREATE TABLE IF NOT EXISTS or import into the existing table instead." => {
+            "请使用 CREATE TABLE IF NOT EXISTS，或改用「导入已有表」模式。"
+        }
+        "Table or view does not exist" => "表或视图不存在",
+        "Check the active database and verify table spelling and case sensitivity." => {
+            "请确认当前活动数据库是否正确，并检查表名拼写与大小写。"
+        }
+        "Ambiguous column name" => "列名存在歧义",
+        "Qualify the column with its table name or alias (for example `u.id`)." => {
+            "多表查询存在同名列，请使用表名或别名限定字段（例如 `u.id`）。"
+        }
+        "Unknown column" => "未知字段名",
+        "Check the column spelling and make sure the right table or alias is referenced." => {
+            "请检查字段拼写，并确认所属表名或别名是否正确。"
+        }
+        "GROUP BY expression error (ONLY_FULL_GROUP_BY)" => {
+            "GROUP BY 表达式不合规 (ONLY_FULL_GROUP_BY)"
+        }
+        "Include non-aggregated SELECT columns in GROUP BY or wrap them in an aggregate function such as ANY_VALUE()." => {
+            "请将 SELECT 中的非聚合列加入 GROUP BY，或使用 ANY_VALUE() 等聚合函数包裹。"
+        }
+        "Duplicate column name" => "存在重复列名",
+        "Choose a unique column name or alias in this table or query." => {
+            "请为当前表或查询中的重复列指定唯一名称或别名。"
+        }
+        "Duplicate key value" => "主键或唯一键冲突",
+        "A row with this primary or unique key already exists. Update the key or use INSERT IGNORE / ON DUPLICATE KEY UPDATE." => {
+            "目标表中已存在相同主键或唯一索引值，可修改键值或改用 INSERT IGNORE / ON DUPLICATE KEY UPDATE。"
+        }
+        "SQL syntax error" => "SQL 语法错误",
+        "Inspect the SQL near the quoted fragment and line number for missing commas, quotes, parentheses, or reserved words." => {
+            "请重点检查提示片段与行号附近是否缺少逗号、引号、括号，或未用反引号包裹保留字。"
+        }
+        "No tables used" => "未指定数据表",
+        "Specify a table in FROM when using SELECT *, or select explicit expressions instead (for example SELECT 1 FROM DUAL)." => {
+            "使用 SELECT * 时必须在 FROM 中指定实际数据表，或改写为明确表达式（例如 SELECT 1 FROM DUAL）。"
+        }
+        "Invalid use of group function" => "聚合函数使用位置错误",
+        "Aggregate functions such as COUNT() or SUM() cannot be placed in WHERE; use HAVING instead." => {
+            "COUNT()、SUM() 等聚合函数不能出现在 WHERE 条件中，请改用 HAVING。"
+        }
+        "Column count does not match value count" => "字段数量与值数量不匹配",
+        "Make sure the number of values in VALUES (...) matches the listed target columns." => {
+            "请检查 VALUES (...) 中的值个数是否与目标字段列表一致。"
+        }
+        "Insufficient privileges" => "权限不足",
+        "Your MySQL account lacks permission for this operation. Ask an administrator to GRANT the required privilege." => {
+            "当前 MySQL 账号缺少此操作权限，请联系管理员或在「用户与角色管理」中授予相应权限。"
+        }
+        "Lock wait timeout exceeded" => "锁等待超时",
+        "Another session is holding a row or table lock. Check Active sessions (PROCESSLIST) or retry the statement." => {
+            "其他会话正持有行锁或表锁，可打开「活动会话」排查阻塞进程或稍后重试。"
+        }
+        "Deadlock detected" => "检测到死锁",
+        "MySQL rolled back this transaction due to conflicting lock order. Re-run the transaction." => {
+            "因事务加锁顺序冲突已被 MySQL 自动回滚，请重新执行事务。"
+        }
+        "Numeric value out of range" => "数值超出范围",
+        "The value exceeds the column's numeric type range. Widen the column type or check the input value." => {
+            "写入数值超过字段类型允许范围，请核对数据或调大字段类型。"
+        }
+        "Data too long or truncated" => "数据超长或被截断",
+        "The input value exceeds the column length or allowed ENUM/SET values." => {
+            "输入内容超出字段最大长度限制，或不在 ENUM/SET 允许值范围内。"
+        }
+        "Server option or read-only restriction" => "服务端只读或安全选项限制",
+        "The server is running in read-only mode or restricts this operation (such as secure_file_priv)." => {
+            "MySQL 实例可能处于只读模式，或受 secure_file_priv 等服务端安全参数限制。"
+        }
+        "Incorrect date, time, or numeric value" => "日期、时间或数值格式错误",
+        "Verify date/time format (YYYY-MM-DD HH:MM:SS) and numeric literals." => {
+            "请检查日期时间格式（YYYY-MM-DD HH:MM:SS）及数字字面量是否合法。"
+        }
+        "Function or procedure does not exist" => "存储过程或函数不存在",
+        "Check the routine name, schema prefix, and that there is no stray space before `(`." => {
+            "请检查存储过程/函数名称与所属库名，并确认函数名与左括号之间没有多余空格。"
+        }
+        "Field has no default value" => "必填字段缺少默认值",
+        "Supply a value for every NOT NULL column without a DEFAULT value." => {
+            "请为所有无默认值的 NOT NULL 字段提供值。"
+        }
+        "Incorrect string or encoding value" => "字符串字符集不兼容",
+        "The column charset may not support these characters (e.g., emoji requires utf8mb4)." => {
+            "目标列字符集可能不支持当前字符（如 Emoji 表情需要 utf8mb4）。"
+        }
+        "Foreign key constraint violation" => "违反外键约束",
+        "Referenced parent or child rows violate a foreign key rule. Update related rows first." => {
+            "关联父表或子表记录不满足外键约束，请先处理关联数据。"
+        }
+        "Cannot connect to MySQL server" => "无法连接到 MySQL 服务器",
+        "Verify the host, port, firewall, SSH tunnel, and that MySQL is running." => {
+            "请检查主机地址、端口、防火墙、SSH 隧道配置及 MySQL 服务运行状态。"
+        }
+        "Connection to MySQL server lost" => "与 MySQL 服务器连接中断",
+        "The server closed the connection or query exceeded wait_timeout / max_allowed_packet. Reconnect and retry." => {
+            "连接可能已超时断开或数据包超过 max_allowed_packet，请重新连接后重试。"
+        }
+        "Invalid JSON document" => "JSON 格式无效",
+        "Validate that the JSON string uses double-quoted keys and valid JSON syntax." => {
+            "请确认 JSON 文本键名使用双引号且符合标准 JSON 语法。"
+        }
+        "Fonts" => "字体设置",
+        "SQL editor font" => "SQL 编辑器字体",
+        "Default: Sarasa Term SC (auto-fallback if not installed)" => {
+            "默认启用 Sarasa Term SC（未安装时自动回退系统等宽字体）"
+        }
+        "CLI console font" => "命令行窗口字体",
+        "Monospace font for the interactive MySQL console" => {
+            "MySQL 交互式命令行窗口使用的等宽字体"
+        }
+        "Query results font" => "查询结果字体",
+        "Font used for query result grid cells and SQL errors" => {
+            "结果表格单元格与 SQL 错误详情使用的字体"
+        }
+        "Interface font" => "界面字体",
+        "UI font for menus, sidebar, dialogs, and labels" => {
+            "菜单、侧边栏、弹窗及界面标签使用的字体"
+        }
+        "Sync editor font to console & results" => "编辑器字体一键同步到命令行与查询结果",
+        "Choose custom font file (.ttf / .otf / .ttc)" => {
+            "浏览并选择自定义字体文件 (.ttf / .otf / .ttc)"
+        }
+        "Font files" => "字体文件",
+        "System default" => "跟随系统默认",
+        "if installed" => "若已安装",
+        "Users & roles" => "用户与角色管理",
+        "New role" => "新建角色",
+        "New user" => "新建用户",
+        "Reconnect to this server to manage users and roles." => {
+            "请重新连接服务器后再管理用户与角色。"
+        }
+        "Loading users and roles…" => "正在加载用户与角色列表…",
+        "Could not load MySQL accounts" => "无法加载 MySQL 账号列表",
+        "Search user or host…" => "搜索用户名、角色名或主机…",
+        "Role" => "角色",
+        "Locked" => "已锁定",
+        "Active" => "正常",
+        "Create new MySQL user" => "新建 MySQL 用户",
+        "Create new MySQL role" => "新建 MySQL 角色",
+        "Auth plugin" => "认证插件",
+        "Server default" => "服务器默认",
+        "Create locked" => "创建时锁定账号",
+        "Create user" => "创建用户",
+        "Role name" => "角色名",
+        "Create role" => "创建角色",
+        "Select a user or role" => "请选择一个用户或角色",
+        "Choose an account on the left to inspect grants, manage roles, or modify privileges." => {
+            "在左侧列表中选择一个账号，查看 SHOW GRANTS 权限、分配角色或授予/撤销权限。"
+        }
+        "Password expired" => "密码已过期",
+        "Change password…" => "修改密码…",
+        "Unlock account" => "解锁账号",
+        "Lock account" => "锁定账号",
+        "Drop role" => "删除角色",
+        "Drop user" => "删除用户",
+        "New password" => "新密码",
+        "Role assignments" => "角色分配",
+        "Members with this role" => "拥有此角色的成员",
+        "No users currently assigned to this role." => "当前尚无用户被授予此角色。",
+        "Click to revoke role from user" => "点击从该用户撤销此角色",
+        "No roles assigned to this user." => "当前尚未为此用户分配任何角色。",
+        "Click to revoke this role" => "点击撤销该角色",
+        "Select role…" => "选择要分配的角色…",
+        "Assign role" => "分配角色",
+        "Set default roles = ALL" => "设为默认激活全部角色",
+        "Current grants (SHOW GRANTS)" => "当前权限明细 (SHOW GRANTS)",
+        "Loading grants…" => "正在加载权限…",
+        "Copy grants" => "复制全部权限语句",
+        "Grant or revoke privileges" => "权限授予与撤销",
+        "Target scope" => "作用范围",
+        "Global (*.*)" => "全局 (*.*)",
+        "Database (`db`.*)" => "指定数据库 (`db`.*)",
+        "Table (`db`.`tbl`)" => "指定数据表 (`db`.`tbl`)",
+        "Grant privileges" => "授予权限",
+        "Revoke privileges" => "撤销权限",
+        "Import data…" => "导入数据…",
+        "Import data into table…" => "导入数据到此表…",
+        "Import data" => "导入数据",
+        "1. Source file (Excel / CSV)" => "1. 选择数据文件（Excel / CSV）",
+        "Choose file…" => "选择文件…",
+        "Excel & CSV files" => "Excel 与 CSV 文件",
+        "Supports .xlsx, .xls, .csv, and .tsv files." => {
+            "支持 .xlsx、.xls、.csv 与 .tsv 格式文件。"
+        }
+        "Worksheet" => "工作表",
+        "Delimiter" => "分隔符",
+        "Auto detect" => "自动识别",
+        "Comma (,)" => "逗号 (,)",
+        "Tab (\\t)" => "制表符 (Tab)",
+        "Semicolon (;)" => "分号 (;)",
+        "First row is header" => "首行作为列名",
+        "Empty cells as NULL" => "空单元格视为 NULL",
+        "\"NULL\" as NULL" => "文本 \"NULL\" 视为 NULL",
+        "2. Target table" => "2. 目标数据表",
+        "Import into existing table" => "导入到已有表",
+        "Create new table" => "导入并新建表",
+        "Target table" => "目标表",
+        "Mode" => "写入策略",
+        "INSERT (append rows)" => "INSERT（追加写入）",
+        "INSERT IGNORE (skip duplicates)" => "INSERT IGNORE（跳过主键冲突行）",
+        "REPLACE INTO (overwrite matching keys)" => "REPLACE INTO（覆盖同主键记录）",
+        "TRUNCATE + INSERT (replace all rows)" => "清空原表后写入（TRUNCATE + INSERT）",
+        "Warning: TRUNCATE will erase all existing rows in the target table before importing." => {
+            "注意：导入前将执行 TRUNCATE 清空目标表中的全部现有数据。"
+        }
+        "Continue on row errors (skip failed rows and report summary)" => {
+            "遇到单行错误时继续导入（跳过失败行并汇总报错）"
+        }
+        "New table name" => "新表名称",
+        "Add AUTO_INCREMENT primary key (id)" => "自动添加自增主键列 (id)",
+        "Continue on row errors" => "遇错继续导入",
+        "3. Column mapping" => "3. 字段映射",
+        "Source column" => "源文件列",
+        "Sample value" => "首行示例值",
+        "Target column" => "目标表字段",
+        "(Ignore)" => "（忽略此列）",
+        "Select a target table to map columns." => "请先选择目标数据表以配置字段映射。",
+        "Loading target table columns…" => "正在读取目标表字段…",
+        "3. New table columns (auto-inferred)" => "3. 新表字段定义（已自动推断类型）",
+        "Use" => "导入",
+        "Column name" => "字段名",
+        "MySQL type" => "MySQL 类型",
+        "Data preview (first 5 rows)" => "数据预览（前 5 行）",
+        "Start import" => "开始导入",
+        "Import task stopped unexpectedly." => "导入任务意外中断。",
+        "Select a target database and table." => "请选择目标数据库和数据表。",
+        "Map at least one source column to a target column." => {
+            "请至少将一个源列映射到目标表字段。"
+        }
+        "Click to select · Double-click to sort · Drag to reorder" => {
+            "单击选中 · 双击排序 · 拖动调整列顺序"
+        }
+        "Nullable" => "允许 NULL",
+        "Group" => "分组",
+        "Optional (e.g. Development, Production)" => "选填（如：开发、测试、生产）",
+        "Select…" => "选择…",
+        "Ungrouped" => "未分组",
+        "Note" => "备注",
+        "Optional notes for this server (usage, owner, etc.)" => {
+            "选填，记录该服务器用途、负责人等备注信息"
+        }
+        "Pin to top" => "置顶",
+        "Unpin" => "取消置顶",
+        "AI assistant" => "AI 助手",
+        "AI assistant settings…" => "AI 助手设置…",
+        "AI settings" => "AI 设置",
+        "Open AI settings" => "打开 AI 设置",
+        "Show AI assistant" => "显示 AI 助手栏",
+        "Hide AI assistant" => "隐藏 AI 助手栏",
+        "Show AI assistant (Ctrl+Shift+A)" => "显示 AI 助手栏 (Ctrl+Shift+A)",
+        "Hide AI assistant (Ctrl+Shift+A)" => "隐藏 AI 助手栏 (Ctrl+Shift+A)",
+        "Show AI assistant panel" => "显示右侧 AI 助手栏",
+        "Display the collapsible AI SQL assistant on the right" => {
+            "在主界面右侧显示可隐藏的 AI SQL 助手面板"
+        }
+        "Toggle AI assistant" => "显示 / 隐藏 AI 助手栏",
+        "AI generate SQL" => "AI 生成 SQL",
+        "AI generate SQL…" => "AI 生成 SQL…",
+        "Ctrl+K · Generate SQL with AI in editor" => "Ctrl+K · 在编辑器内用自然语言直接生成 SQL",
+        "Describe the SQL you want to generate (Enter to run, Esc to close)…" => {
+            "用自然语言描述要生成的 SQL（Enter 生成，Esc 关闭）…"
+        }
+        "Generate" => "生成",
+        "Generating…" => "正在生成…",
+        "Stop" => "停止",
+        "Insert at cursor" => "插入光标处",
+        "Insert at cursor in bound SQL tab" => "插入到当前绑定标签的光标位置",
+        "Replace selection" => "替换选区",
+        "Replace selection in bound SQL tab" => "替换当前绑定标签中选中的 SQL",
+        "Overwrite" => "覆盖标签",
+        "Overwrite tab" => "覆盖当前标签",
+        "Replace entire content of bound SQL tab" => "覆盖当前绑定 SQL 标签的全部内容",
+        "New tab" => "新标签",
+        "Run this SQL on the bound tab's connection" => "在当前绑定标签的连接上执行此 SQL",
+        "Clear conversation" => "清空对话",
+        "Direct API" => "直连 API",
+        "Direct LLM API" => "直连大模型 API",
+        "Local Agent CLI" => "本地 Agent CLI",
+        "Local CLI Agent" => "本地 Agent CLI",
+        "OpenAI compatible" => "OpenAI 兼容协议",
+        "Anthropic Claude" => "Anthropic Claude",
+        "Auto-follow" => "跟随活动标签",
+        "Click to lock AI context to this tab or auto-follow the active tab" => {
+            "点击锁定当前标签页，或切换回自动跟随当前活动标签"
+        }
+        "Draft" => "草稿镜像",
+        "Copy backing file path" => "复制实体文件路径",
+        "No connection bound" => "未绑定连接",
+        "@ Tables" => "@ 参考表",
+        "Expand tables in the active schema first" => "请先在左侧栏展开当前数据库的表列表",
+        "Clear pinned tables" => "清空已选参考表",
+        "Click to unpin table" => "点击移除此参考表",
+        "Switch to a SQL query tab to bind file & schema context" => {
+            "切换到 SQL 查询标签即可自动绑定实体文件与库表上下文"
+        }
+        "Explain selection" => "解释选中 SQL",
+        "Explain SQL" => "解释当前 SQL",
+        "Explain the selected SQL query clearly and point out any potential issues." => {
+            "请清晰解释选中的 SQL 语句逻辑，并指出潜在的性能或正确性问题。"
+        }
+        "Explain the SQL query in the current tab clearly." => {
+            "请清晰解释当前标签页中的 SQL 查询逻辑。"
+        }
+        "Optimize SQL" => "优化 SQL",
+        "Optimize the SQL in the current tab for MySQL performance and indexing, and provide the improved SQL." => {
+            "请从 MySQL 执行性能与索引利用角度优化当前标签页中的 SQL，并给出优化后的 SQL 语句。"
+        }
+        "Fix error" => "修复报错",
+        "Analyze the latest MySQL error in the current tab and provide the fixed SQL." => {
+            "请分析当前标签页最近一次 MySQL 报错原因，并给出修复后的完整 SQL。"
+        }
+        "Inline Ctrl+K" => "Ctrl+K 内联生成",
+        "Open inline SQL generator inside the editor" => "在 SQL 编辑器顶部打开内联生成栏",
+        "Ask AI to write, optimize, or explain SQL… (Enter to send, Shift+Enter for newline)" => {
+            "输入需求让 AI 生成、优化或解释 SQL…（Enter 发送，Shift+Enter 换行）"
+        }
+        "Send" => "发送",
+        "You" => "你",
+        "Synced to tab" => "已同步至标签",
+        "SQL AI Assistant" => "SQL AI 助手",
+        "Generate, optimize, and debug MySQL queries using your active tab, backing .sql file, and loaded table schema." => {
+            "自动携带当前活动标签、实体 .sql 文件路径与已加载的库表字段元数据，帮你生成、优化和排错 MySQL 语句。"
+        }
+        "No API key configured yet. Add an API key or switch to a local CLI agent (AGY / Codex / Pi)." => {
+            "尚未配置 API Key。请前往 AI 设置填写 Key，或直接切换为本机已安装的 CLI Agent（AGY / Codex / Pi）。"
+        }
+        "No active query tab" => "无活动查询标签",
+        "AI connection test stopped unexpectedly." => "AI 连接测试意外中断。",
+        "AI request stopped unexpectedly." => "AI 请求意外中断。",
+        "AI returned an empty response." => "AI 返回了空响应。",
+        "AI updated the backing SQL file and reloaded the tab." => {
+            "AI 已更新实体 SQL 文件并热重载到当前标签页。"
+        }
+        "Select a MySQL connection before running SQL." => "请先为该标签页选择一个 MySQL 连接。",
+        "Connect to MySQL before running SQL." => "请先连接到 MySQL 再执行 SQL。",
+        "AI engine & connection" => "AI 引擎与连接检测",
+        "Backend engine" => "后端引擎",
+        "Use direct LLM API or reuse a local CLI agent installed on this machine" => {
+            "选择直连大模型 HTTP API，或复用本机已安装的命令行 Agent"
+        }
+        "Detected local agents:" => "本机已检测到的 Agent：",
+        "Test AI connection" => "测试 AI 连接",
+        "Quick provider presets" => "主流服务商快速预设",
+        "API protocol" => "API 协议",
+        "OpenAI Chat Completions or Anthropic Messages" => {
+            "选择 OpenAI 兼容 Chat Completions 协议或 Anthropic Messages 协议"
+        }
+        "Base URL" => "接口地址 (Base URL)",
+        "API endpoint root (e.g. https://api.deepseek.com/v1)" => {
+            "大模型接口根地址（例如 https://api.deepseek.com/v1）"
+        }
+        "Model" => "模型名称",
+        "Model identifier sent to the API" => "发送给 API 接口的 model 参数值",
+        "API Key" => "API Key",
+        "Stored encrypted in Windows Credential Manager (never plaintext)" => {
+            "加密存储在 Windows 凭据管理器中，绝不明文写入配置文件"
+        }
+        "Show" => "显示",
+        "Hide" => "隐藏",
+        "Optional for local Ollama" => "本地 Ollama 可留空",
+        "Temperature" => "采样温度 (Temperature)",
+        "Lower values produce more deterministic SQL (0.0 – 2.0)" => {
+            "数值越低生成的 SQL 越稳定准确（0.0 – 2.0）"
+        }
+        "CLI agent" => "本地命令行 Agent",
+        "Reuse your existing local agent login, quota, and tools" => {
+            "复用本机 Agent 已有登录态、额度与文件工具能力"
+        }
+        "Custom executable path" => "自定义可执行文件路径",
+        "Leave blank for auto-detection" => "留空则自动扫描本机安装路径与 PATH",
+        "Browse executable" => "浏览选择可执行文件",
+        "Executables" => "可执行文件",
+        "Auto-detect" => "自动检测",
+        "Model override" => "指定模型（可选）",
+        "Optional --model flag passed to the local CLI agent" => {
+            "可选，作为 --model 参数传给本地 Agent"
+        }
+        "Use agent default" => "使用 Agent 默认模型",
+        "Extra CLI arguments" => "附加命令行参数",
+        "Optional whitespace-separated flags appended to the command" => {
+            "可选，按空格分隔的额外参数，将附加到 Agent 命令末尾"
+        }
+        "Allow agent to edit active .sql file" => "允许 Agent 直接修改当前活动 .sql 文件",
+        "When enabled, edits written to the tab's backing .sql file hot-reload into the editor (Ctrl+Z supported)" => {
+            "启用后，Agent 对绑定实体文件的修改会自动热重载到标签页，并支持 Ctrl+Z 撤销"
+        }
+        "Context & active file bridge" => "上下文与实体文件桥接",
+        "Include current tab SQL & selection" => "自动携带当前标签页 SQL 与选区",
+        "Attach active editor SQL and selection automatically with each AI request" => {
+            "每次发送 AI 请求时自动附带当前编辑器内容与选中片段"
+        }
+        "Include column comments in schema" => "附带字段备注 (COMMENT)",
+        "Send MySQL column comments to improve business-term SQL generation" => {
+            "将 MySQL 列备注一并发给 AI，大幅提升中文业务词汇转 SQL 的准确度"
+        }
+        "Max schema tables attached" => "最多附带表结构数量",
+        "Upper limit of tables included in prompt metadata (1 – 50)" => {
+            "单次请求最多注入多少张相关表的字段元数据（1 – 50）"
+        }
+        "Auto-save .sql file after applying AI SQL" => "应用 AI 生成的 SQL 后自动保存文件",
+        "Automatically save changes to disk when applying AI SQL on a saved file tab" => {
+            "当标签页已绑定本地 .sql 文件时，点击插入/覆盖后自动写入磁盘"
+        }
+        "Custom system prompt" => "自定义系统提示词 (System Prompt)",
+        "Optional extra rules (e.g. naming conventions, MySQL 8 idioms, business prefixes)" => {
+            "选填，可补充团队 SQL 规范、常用业务口径或字段约定"
+        }
+        "Active context manifest:" => "活动上下文清单：",
+        "Copy path" => "复制路径",
         _ => text,
     }
 }

@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod ai;
 mod db;
+mod excel;
+mod import;
 mod preferences;
 mod profiles;
 mod session_store;

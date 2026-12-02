@@ -861,10 +861,11 @@ dependencies = [
 
 [[package]]
 name = "dockline-sql"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "csv",
  "eframe",
+ "flate2",
  "keyring",
  "mysql",
  "rfd",

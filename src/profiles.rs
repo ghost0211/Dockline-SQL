@@ -107,6 +107,12 @@ pub struct Profile {
     pub environment: Environment,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshConfig>,
 }
@@ -126,6 +132,9 @@ impl Default for Profile {
             credential_id: None,
             environment: Environment::Default,
             read_only: false,
+            group: String::new(),
+            note: String::new(),
+            pinned: false,
             ssh: None,
         }
     }
