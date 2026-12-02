@@ -15,6 +15,154 @@ enum Glyph {
     Close,
 }
 
+fn window_border_color(dark: bool, focused: bool) -> Color32 {
+    match (dark, focused) {
+        (false, true) => rgb(0x738494),
+        (false, false) => rgb(0x99A7B4),
+        (true, true) => rgb(0x526477),
+        (true, false) => rgb(0x3A4959),
+    }
+}
+
+fn window_corner_radius(ctx: &Context) -> u8 {
+    (8.0 / ctx.zoom_factor()).round().clamp(4.0, 14.0) as u8
+}
+
+#[cfg(windows)]
+pub(super) fn sync_native_frame(ctx: &Context) {
+    use std::cell::Cell;
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            Graphics::Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+                DwmSetWindowAttribute,
+            },
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{EnumThreadWindows, GW_OWNER, GetWindow, IsWindowVisible},
+        },
+        core::BOOL,
+    };
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct FrameState {
+        hwnd: usize,
+        dark: bool,
+        focused: bool,
+        enlarged: bool,
+    }
+
+    unsafe extern "system" fn find_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() {
+                *(lparam as *mut HWND) = hwnd;
+                return 0;
+            }
+            1
+        }
+    }
+
+    let mut hwnd: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(find_window),
+            (&mut hwnd as *mut HWND) as LPARAM,
+        );
+    }
+    if hwnd.is_null() {
+        return;
+    }
+
+    let (maximized, fullscreen, focused) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.maximized.unwrap_or(false),
+            viewport.fullscreen.unwrap_or(false),
+            input.focused,
+        )
+    });
+    let state = FrameState {
+        hwnd: hwnd as usize,
+        dark: palette().dark,
+        focused,
+        enlarged: maximized || fullscreen,
+    };
+
+    thread_local! {
+        static LAST_FRAME_STATE: Cell<Option<FrameState>> = const { Cell::new(None) };
+    }
+    if LAST_FRAME_STATE.get() == Some(state) {
+        return;
+    }
+    LAST_FRAME_STATE.set(Some(state));
+
+    let corner_pref = if state.enlarged {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    let border_color: u32 = if state.enlarged {
+        DWMWA_COLOR_NONE
+    } else {
+        let c = window_border_color(state.dark, state.focused);
+        u32::from(c.r()) | (u32::from(c.g()) << 8) | (u32::from(c.b()) << 16)
+    };
+    let dark_mode: i32 = i32::from(state.dark);
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner_pref as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&border_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+pub(super) fn paint_window_border(ctx: &Context) {
+    let (maximized, fullscreen, focused) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.maximized.unwrap_or(false),
+            viewport.fullscreen.unwrap_or(false),
+            input.focused,
+        )
+    });
+    if maximized || fullscreen {
+        return;
+    }
+    let rect = ctx.content_rect();
+    if !rect.is_positive() {
+        return;
+    }
+    let color = window_border_color(palette().dark, focused);
+    let radius = window_corner_radius(ctx);
+    let painter = ctx.layer_painter(LayerId::new(
+        Order::Foreground,
+        Id::new("window chrome border"),
+    ));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.5_f32, color),
+        StrokeKind::Inside,
+    );
+}
+
 pub(super) fn resize_handles(ctx: &Context) {
     let (maximized, fullscreen, focused) = ctx.input(|input| {
         let viewport = input.viewport();
@@ -106,6 +254,7 @@ pub(super) fn layout(ui: &mut Ui, sidebar: bool, actions: &mut Vec<Action>) -> (
             rect,
             glyph,
             label,
+            enlarged,
         )
         .clicked()
         {
@@ -138,6 +287,7 @@ pub(super) fn layout(ui: &mut Ui, sidebar: bool, actions: &mut Vec<Action>) -> (
         sidebar_rect,
         Glyph::Sidebar,
         label,
+        enlarged,
     )
     .clicked()
     {
@@ -203,7 +353,7 @@ pub(super) fn drag_area(ui: &mut Ui, title: &str) {
     }
 }
 
-fn control(ui: &Ui, id: Id, rect: Rect, glyph: Glyph, label: &str) -> Response {
+fn control(ui: &Ui, id: Id, rect: Rect, glyph: Glyph, label: &str, enlarged: bool) -> Response {
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     let painter = ui.painter();
@@ -224,15 +374,24 @@ fn control(ui: &Ui, id: Id, rect: Rect, glyph: Glyph, label: &str) -> Response {
         } else {
             colors.soft
         };
-        painter.rect_filled(
-            rect,
-            if matches!(glyph, Glyph::Sidebar) {
-                5
-            } else {
-                0
-            },
-            background,
-        );
+        let (fill_rect, corner) = if matches!(glyph, Glyph::Sidebar) {
+            (rect, CornerRadius::same(5))
+        } else if window_close && !enlarged {
+            let r = window_corner_radius(ui.ctx()).saturating_sub(1);
+            (
+                Rect::from_min_max(
+                    pos2(rect.left(), rect.top() + 1.0),
+                    pos2(rect.right() - 1.0, rect.bottom()),
+                ),
+                CornerRadius {
+                    ne: r,
+                    ..CornerRadius::ZERO
+                },
+            )
+        } else {
+            (rect, CornerRadius::ZERO)
+        };
+        painter.rect_filled(fill_rect, corner, background);
     }
     if response.has_focus() && !pressed {
         painter.rect_stroke(
@@ -399,4 +558,38 @@ fn title_buttons_and_blank_space_route_to_window_actions() {
             .commands
             .contains(&ViewportCommand::BeginResize(ResizeDirection::SouthEast))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn window_border_renders_rounded_only_when_restored() {
+    let ctx = Context::default();
+    let run = |maximized: bool, fullscreen: bool| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.maximized = Some(maximized);
+        viewport.fullscreen = Some(fullscreen);
+        ctx.run(input, |ctx| {
+            paint_window_border(ctx);
+        })
+    };
+
+    let restored = run(false, false);
+    let has_rounded_border = restored.shapes.iter().any(|s| match &s.shape {
+        Shape::Rect(r) => {
+            r.rect == Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))
+                && r.corner_radius == CornerRadius::same(8)
+                && r.stroke.width >= 1.5
+                && r.stroke.color == window_border_color(palette().dark, true)
+        }
+        _ => false,
+    });
+    assert!(has_rounded_border, "expected rounded border when restored");
+
+    assert!(run(true, false).shapes.is_empty());
+    assert!(run(false, true).shapes.is_empty());
 }

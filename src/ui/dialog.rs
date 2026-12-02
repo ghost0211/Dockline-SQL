@@ -653,7 +653,8 @@ fn settings_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, palette().border))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = palette().surface;
             ui.label(text(title, 12.0, palette().accent).strong());
             ui.add_space(6.0);
             body(ui);
@@ -661,9 +662,16 @@ fn settings_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(8.0);
 }
 
-fn setting_row(ui: &mut Ui, title: &str, subtitle: &str, control: impl FnOnce(&mut Ui)) {
+fn setting_row_sized(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    control_w: f32,
+    control: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
-        let left_w = (ui.available_width() - 185.0).max(160.0);
+        let gap = ui.spacing().item_spacing.x;
+        let left_w = (ui.available_width() - control_w - gap).max(140.0);
         ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
             ui.label(text(title, 13.0, palette().ink));
             if !subtitle.is_empty() {
@@ -672,12 +680,50 @@ fn setting_row(ui: &mut Ui, title: &str, subtitle: &str, control: impl FnOnce(&m
         });
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
-    ui.add_space(5.0);
+    ui.add_space(6.0);
+}
+
+fn setting_row(ui: &mut Ui, title: &str, subtitle: &str, control: impl FnOnce(&mut Ui)) {
+    setting_row_sized(ui, title, subtitle, 196.0, control);
 }
 
 fn setting_toggle(ui: &mut Ui, title: &str, subtitle: &str, value: &mut bool) {
-    setting_row(ui, title, subtitle, |ui| {
+    setting_row_sized(ui, title, subtitle, 36.0, |ui| {
+        ui.visuals_mut().widgets.inactive.bg_fill = palette().surface;
         ui.checkbox(value, "");
+    });
+}
+
+fn setting_slider(ui: &mut Ui, title: &str, subtitle: &str, slider: Slider<'_>) {
+    setting_row_sized(ui, title, subtitle, 210.0, |ui| {
+        ui.allocate_ui_with_layout(
+            vec2(210.0, 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().slider_width = 132.0;
+                ui.spacing_mut().slider_rail_height = 6.0;
+                let colors = palette();
+                let visuals = ui.visuals_mut();
+                visuals.widgets.inactive.bg_fill = colors.nav_line;
+                visuals.widgets.inactive.weak_bg_fill = colors.surface;
+                visuals.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, colors.accent);
+                visuals.widgets.hovered.bg_fill = colors.surface;
+                visuals.widgets.hovered.fg_stroke = Stroke::new(1.75_f32, colors.accent);
+                visuals.widgets.active.bg_fill = colors.surface;
+                visuals.widgets.active.fg_stroke = Stroke::new(2.0_f32, colors.accent);
+                visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
+                    colors.accent.r(),
+                    colors.accent.g(),
+                    colors.accent.b(),
+                    190,
+                );
+                ui.add(
+                    slider
+                        .trailing_fill(true)
+                        .handle_shape(eframe::egui::style::HandleShape::Circle),
+                );
+            },
+        );
     });
 }
 
@@ -725,58 +771,70 @@ fn settings(
         ui.separator();
         ui.add_space(4.0);
 
-        let nav_w = 158.0;
+        let nav_w = 160.0;
+        let nav_gap = 12.0;
+        let right_w = (modal_w - nav_w - nav_gap).max(280.0);
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = nav_gap;
             frame(palette().nav, 6, 6)
                 .corner_radius(8)
                 .stroke(Stroke::new(1.0_f32, palette().border))
                 .show(ui, |ui| {
-                    ui.set_min_size(vec2(nav_w, body_h));
-                    ui.set_max_width(nav_w);
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for option in SettingsPage::ALL {
-                        let active = *page == option;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(nav_w - 12.0, 32.0), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            let p = ui.painter_at(rect);
-                            if active {
-                                p.rect_filled(rect, 6, palette().soft);
-                                p.rect_filled(
-                                    Rect::from_min_size(
-                                        rect.min + vec2(0.0, 6.0),
-                                        vec2(3.0, rect.height() - 12.0),
-                                    ),
-                                    1,
-                                    palette().accent,
-                                );
-                            } else if resp.hovered() {
-                                p.rect_filled(rect, 6, palette().nav_panel);
+                    let inner_w = nav_w - 12.0;
+                    let inner_h = (body_h - 12.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, inner_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_min_size(vec2(inner_w, inner_h));
+                            ui.set_max_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for option in SettingsPage::ALL {
+                                let active = *page == option;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(inner_w, 34.0), Sense::click());
+                                if ui.is_rect_visible(rect) {
+                                    let p = ui.painter_at(rect);
+                                    if active {
+                                        p.rect_filled(rect, 6, palette().soft);
+                                        p.rect_filled(
+                                            Rect::from_min_size(
+                                                rect.min + vec2(0.0, 7.0),
+                                                vec2(3.0, rect.height() - 14.0),
+                                            ),
+                                            1,
+                                            palette().accent,
+                                        );
+                                    } else if resp.hovered() {
+                                        p.rect_filled(rect, 6, palette().nav_panel);
+                                    }
+                                    let color = if active {
+                                        palette().accent
+                                    } else {
+                                        palette().nav_text
+                                    };
+                                    option.icon().paint(
+                                        &p,
+                                        pos2(rect.left() + 18.0, rect.center().y),
+                                        14.0,
+                                        color,
+                                    );
+                                    p.text(
+                                        pos2(rect.left() + 36.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        option.label(),
+                                        FontId::proportional(13.0),
+                                        color,
+                                    );
+                                }
+                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    *page = option;
+                                }
                             }
-                            let color = if active {
-                                palette().accent
-                            } else {
-                                palette().nav_text
-                            };
-                            option
-                                .icon()
-                                .paint(&p, pos2(rect.left() + 18.0, rect.center().y), 14.0, color);
-                            p.text(
-                                pos2(rect.left() + 34.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                option.label(),
-                                FontId::proportional(13.0),
-                                color,
-                            );
-                        }
-                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            *page = option;
-                        }
-                    }
+                        },
+                    );
                 });
 
-            ui.add_space(10.0);
-            let right_w = (modal_w - nav_w - 26.0).max(280.0);
             ui.allocate_ui_with_layout(
                 vec2(right_w, body_h),
                 Layout::top_down(Align::LEFT),
@@ -785,7 +843,13 @@ fn settings(
                         .id_salt(("settings page", *page as u8))
                         .max_height(body_h)
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match page {
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .inner_margin(Margin {
+                                    right: 10,
+                                    ..Margin::ZERO
+                                })
+                                .show(ui, |ui| match page {
                             SettingsPage::Appearance => {
                                 settings_card(ui, tr("Appearance"), |ui| {
                                     setting_row(
@@ -851,15 +915,11 @@ fn settings(
                                             });
                                         },
                                     );
-                                    setting_row(
+                                    setting_slider(
                                         ui,
                                         tr("Interface zoom"),
                                         tr("Scale the entire UI from 75% to 175%"),
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(&mut draft.zoom, 75..=175).suffix("%"),
-                                            );
-                                        },
+                                        Slider::new(&mut draft.zoom, 75..=175).suffix("%"),
                                     );
                                 });
                                 settings_card(ui, tr("Workspace & layout"), |ui| {
@@ -891,16 +951,12 @@ fn settings(
                             }
                             SettingsPage::Editor => {
                                 settings_card(ui, tr("Typography & indentation"), |ui| {
-                                    setting_row(
+                                    setting_slider(
                                         ui,
                                         tr("Font size"),
                                         tr("Monospace font size in SQL editor"),
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(&mut draft.editor.font_size, 10..=28)
-                                                    .suffix(" px"),
-                                            );
-                                        },
+                                        Slider::new(&mut draft.editor.font_size, 10..=28)
+                                            .suffix(" px"),
                                     );
                                     setting_row(
                                         ui,
@@ -1061,48 +1117,30 @@ fn settings(
                                     );
                                 });
                                 settings_card(ui, tr("Grid sizing"), |ui| {
-                                    setting_row(
+                                    setting_slider(
                                         ui,
                                         tr("Default result pane height"),
                                         tr("Initial split ratio of the results pane"),
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(
-                                                    &mut draft.results.default_height,
-                                                    25..=75,
-                                                )
-                                                .suffix("%"),
-                                            );
-                                        },
+                                        Slider::new(&mut draft.results.default_height, 25..=75)
+                                            .suffix("%"),
                                     );
-                                    setting_row(
+                                    setting_slider(
                                         ui,
                                         tr("Result font size"),
                                         tr("Monospace font size inside result tables"),
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(&mut draft.results.font_size, 10..=24)
-                                                    .suffix(" px"),
-                                            );
-                                        },
+                                        Slider::new(&mut draft.results.font_size, 10..=24)
+                                            .suffix(" px"),
                                     );
                                     let minimum = 22.max(draft.results.font_size + 7);
                                     if draft.results.row_height < minimum {
                                         draft.results.row_height = minimum;
                                     }
-                                    setting_row(
+                                    setting_slider(
                                         ui,
                                         tr("Result row height"),
                                         tr("Vertical height of each data row"),
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(
-                                                    &mut draft.results.row_height,
-                                                    minimum..=48,
-                                                )
-                                                .suffix(" px"),
-                                            );
-                                        },
+                                        Slider::new(&mut draft.results.row_height, minimum..=48)
+                                            .suffix(" px"),
                                     );
                                 });
                             }
@@ -1202,10 +1240,11 @@ fn settings(
                                         tr("Quietly check GitHub Releases when Dockline SQL starts"),
                                         &mut draft.check_updates_on_startup,
                                     );
-                                    setting_row(
+                                    setting_row_sized(
                                         ui,
                                         tr("Current version"),
                                         updater::REPO_URL,
+                                        220.0,
                                         |ui| {
                                             if button(
                                                 ui,
@@ -1229,6 +1268,7 @@ fn settings(
                                     );
                                 });
                             }
+                        });
                         });
                 },
             );
@@ -2631,5 +2671,118 @@ fn confirm(ctx: &Context, title: &str, description: &str, verb: &str) -> Choice 
         Choice::No
     } else {
         response.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Action;
+
+    fn collect_text_positions(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_owned(), t.pos)),
+            Shape::Vec(list) => {
+                for item in list {
+                    collect_text_positions(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_filled_rects(shape: &Shape, out: &mut Vec<(Rect, Color32)>) {
+        match shape {
+            Shape::Rect(r) if r.fill != Color32::TRANSPARENT => out.push((r.rect, r.fill)),
+            Shape::Vec(list) => {
+                for item in list {
+                    collect_filled_rects(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn settings_dialog_stacks_navigation_vertically_and_paints_visible_slider() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        super::super::locale::set(Language::English);
+        super::super::style::apply(&ctx, ThemeSetting::Light, Accent::Teal);
+        app.action(&ctx, Action::Settings);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut run = |time: f64| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    super::super::locale::set(Language::English);
+                    show(ctx, &mut app);
+                },
+            )
+        };
+        let _ = run(0.0);
+        let output = run(1.0);
+
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_positions(&clipped.shape, &mut texts);
+            collect_filled_rects(&clipped.shape, &mut rects);
+        }
+
+        // Find each nav label in the left column (the leftmost occurrence of "Appearance" is the nav item).
+        let mut nav_positions = Vec::new();
+        for option in SettingsPage::ALL {
+            let label = option.label();
+            let pos = texts
+                .iter()
+                .filter(|(t, _)| t == label)
+                .map(|(_, p)| *p)
+                .min_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap_or_else(|| panic!("missing nav item {label}"));
+            nav_positions.push((label, pos));
+        }
+        let base_x = nav_positions[0].1.x;
+        for (i, (label, pos)) in nav_positions.iter().enumerate() {
+            assert!(
+                (pos.x - base_x).abs() < 2.0,
+                "nav item {label} shifted horizontally: x={} vs {base_x}",
+                pos.x
+            );
+            if i > 0 {
+                let prev = nav_positions[i - 1].1.y;
+                assert!(
+                    pos.y > prev + 28.0,
+                    "nav item {label} overlaps previous row: y={} vs {prev}",
+                    pos.y
+                );
+            }
+        }
+
+        // Verify slider rail is wide and visible against the canvas card fill.
+        let has_slider_rail = rects.iter().any(|(r, fill)| {
+            *fill == palette().nav_line && r.width() >= 120.0 && r.height() <= 10.0
+        });
+        assert!(has_slider_rail, "expected visible horizontal slider rail");
+
+        // Verify modal container did not blow past its configured 760px inner width (+52px margins).
+        let modal_rect = rects
+            .iter()
+            .filter(|(r, fill)| {
+                *fill == palette().surface && r.width() > 600.0 && r.height() > 300.0
+            })
+            .map(|(r, _)| *r)
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("expected settings modal surface rect");
+        assert!(
+            modal_rect.width() <= 830.0,
+            "settings modal overflowed expected width: {}",
+            modal_rect.width()
+        );
     }
 }

@@ -698,6 +698,12 @@ fn handle_input(
         response.request_focus();
     }
     if let Some(anchor) = selection.drag_anchor {
+        let wheel = ui.input(|i| i.smooth_scroll_delta);
+        if wheel != Vec2::ZERO {
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
         if let Some(pos) = pointer.or_else(|| ui.input(|i| i.pointer.hover_pos()))
             && body.is_positive()
         {
@@ -705,7 +711,7 @@ fn handle_input(
             if let Some(cell) = hit(target) {
                 selection.select(anchor, cell);
             }
-            if response.dragged_by(primary) {
+            if wheel == Vec2::ZERO && response.dragged_by(primary) {
                 let scroll = (target - pos).clamp(vec2(-24.0, -24.0), vec2(24.0, 24.0));
                 if scroll != Vec2::ZERO {
                     ui.scroll_with_delta_animation(scroll, egui::style::ScrollAnimation::none());
@@ -1001,6 +1007,7 @@ pub(super) fn show_with_edits(
     ScrollArea::both()
         .id_salt(id)
         .auto_shrink([false, false])
+        .animated(false)
         .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
         .show_viewport(ui, |ui, view| {
             let (rect, _) =

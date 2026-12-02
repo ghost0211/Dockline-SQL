@@ -1168,7 +1168,8 @@ fn code_view(
 ) -> egui::text_edit::TextEditOutput {
     let font = FontId::monospace(f32::from(settings.font_size));
     let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
-    let viewport = ui.available_size();
+    let scroll_rect = ui.available_rect_before_wrap();
+    let viewport = scroll_rect.size();
     let gutter_width = if settings.line_numbers { 51.0 } else { 0.0 };
     let code_width = (viewport.x - gutter_width - 30.0).max(72.0);
     let offsets: Vec<_> = check
@@ -1178,6 +1179,11 @@ fn code_view(
     ScrollArea::both()
         .id_salt(editor_id.with("scroll"))
         .auto_shrink([false, false])
+        .animated(false)
+        .scroll_source(
+            egui::scroll_area::ScrollSource::SCROLL_BAR
+                | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+        )
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal_top(|ui| {
@@ -1202,7 +1208,7 @@ fn code_view(
                     }
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
                 };
-                let out = TextEdit::multiline(buffer)
+                let mut out = TextEdit::multiline(buffer)
                     .id(editor_id)
                     .font(font)
                     .code_editor()
@@ -1357,6 +1363,64 @@ fn code_view(
                         None,
                     );
                 }
+                // ScrollArea ignores mouse-wheel events whenever any widget is dragged; forward
+                // wheel and viewport-edge scroll while primary-button selecting text.
+                let select_key = editor_id.with("drag_select");
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+                let active_drag = ui.ctx().is_being_dragged(out.response.id);
+                let (mut selecting, mut wheel_scrolled) = if !primary_down {
+                    (false, false)
+                } else {
+                    ui.ctx()
+                        .data(|d| d.get_temp::<(bool, bool)>(select_key))
+                        .unwrap_or((false, false))
+                };
+                if primary_pressed && out.response.hovered() {
+                    selecting = true;
+                    wheel_scrolled = false;
+                }
+                if active_drag && primary_down {
+                    selecting = true;
+                }
+                if selecting && primary_down {
+                    let wheel = ui.input(|i| i.smooth_scroll_delta);
+                    if wheel != Vec2::ZERO {
+                        ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                        ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
+                        wheel_scrolled = true;
+                        ui.ctx().request_repaint();
+                    } else if active_drag
+                        && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+                        && scroll_rect.is_positive()
+                    {
+                        let clamped = scroll_rect.shrink(4.0).clamp(pos);
+                        let edge = (clamped - pos).clamp(vec2(-18.0, -18.0), vec2(18.0, 18.0));
+                        if edge != Vec2::ZERO {
+                            ui.scroll_with_delta_animation(
+                                edge,
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            ui.ctx().request_repaint_after(Duration::from_millis(16));
+                        }
+                    }
+                    if wheel_scrolled
+                        && !active_drag
+                        && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+                        && let Some(mut range) = out.state.cursor.char_range()
+                    {
+                        let target = out.galley.cursor_from_pos(pos - out.galley_pos);
+                        if range.primary != target {
+                            range.primary = target;
+                            out.state.cursor.set_char_range(Some(range));
+                            out.state.clone().store(ui.ctx(), editor_id);
+                            out.cursor_range = Some(range);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(select_key, (selecting, wheel_scrolled)));
                 out
             })
             .inner
@@ -1703,5 +1767,107 @@ mod tests {
         assert_eq!(object.schema.as_deref(), Some("仓库"));
         assert_eq!(object.name, "items");
         assert!(!q.dirty);
+    }
+
+    #[test]
+    fn drag_select_supports_mouse_wheel_scrolling_and_extends_selection() {
+        let ctx = Context::default();
+        let sql: String = (1..=60)
+            .map(|n| format!("SELECT {n} AS line_{n:02};\n"))
+            .collect();
+        let q = query(&sql);
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 180.0)));
+        let settings = EditorSettings::default();
+        let mut time = 0.0_f64;
+
+        let mut run_frame = |events: Vec<Event>| -> (Pos2, Option<CCursorRange>) {
+            time += 0.03;
+            let mut galley_pos = Pos2::ZERO;
+            let mut range = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect,
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let mut buffer = q.sql.as_str();
+                        let out =
+                            code_view(ui, id(9), &mut buffer, None, &[], false, false, &settings);
+                        galley_pos = out.galley_pos;
+                        range = out.cursor_range;
+                    });
+                },
+            );
+            (galley_pos, range)
+        };
+
+        let (initial_galley, _) = run_frame(vec![]);
+        let start = initial_galley + vec2(8.0, 6.0);
+        let drag_pos = initial_galley + vec2(40.0, 48.0);
+
+        // Press on line 1, then drag down to begin selection.
+        run_frame(vec![
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let (_, after_drag) = run_frame(vec![Event::PointerMoved(drag_pos)]);
+        let before_wheel = after_drag.expect("expected active selection after drag");
+        assert!(
+            before_wheel.primary.index > before_wheel.secondary.index,
+            "expected forward selection before wheel: {before_wheel:?}"
+        );
+
+        // Scroll downward with mouse wheel while still holding the primary button.
+        let mut scrolled_galley = initial_galley;
+        let mut after_wheel = before_wheel;
+        for step in 0..8 {
+            let mut events = Vec::new();
+            if step == 0 || step == 2 {
+                events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, -140.0),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let (gp, r) = run_frame(events);
+            scrolled_galley = gp;
+            if let Some(r) = r {
+                after_wheel = r;
+            }
+        }
+
+        assert!(
+            scrolled_galley.y < initial_galley.y - 60.0,
+            "expected editor viewport to scroll down during drag select: initial={}, after={}",
+            initial_galley.y,
+            scrolled_galley.y
+        );
+        assert_eq!(
+            after_wheel.secondary.index, before_wheel.secondary.index,
+            "selection anchor should stay fixed while wheel-scrolling"
+        );
+        assert!(
+            after_wheel.primary.index > before_wheel.primary.index + 80,
+            "expected selection to extend across newly scrolled lines: before={}, after={}",
+            before_wheel.primary.index,
+            after_wheel.primary.index
+        );
+
+        // Releasing mouse keeps the extended selection intact.
+        let (_, after_release) = run_frame(vec![Event::PointerButton {
+            pos: drag_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(after_release, Some(after_wheel));
     }
 }

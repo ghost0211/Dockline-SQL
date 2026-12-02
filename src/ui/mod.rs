@@ -2557,7 +2557,10 @@ impl eframe::App for App {
         }
 
         #[cfg(windows)]
-        chrome::resize_handles(ctx);
+        {
+            chrome::sync_native_frame(ctx);
+            chrome::resize_handles(ctx);
+        }
         let mut actions = Vec::new();
         menu::show(ctx, self, &mut actions);
         if self.settings.status_bar {
@@ -2574,6 +2577,8 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         dialog::show(ctx, self);
+        #[cfg(windows)]
+        chrome::paint_window_border(ctx);
     }
 }
 
