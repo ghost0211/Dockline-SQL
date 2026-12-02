@@ -1,0 +1,576 @@
+use super::{FUNCTIONS, KEYWORDS, Kind, TYPES, Token, in_words, lex};
+use crate::db::identifier;
+use std::ops::Range;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub schema: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Schema,
+    Expression,
+    Relation,
+    Procedure,
+    Variable,
+}
+
+pub struct Context {
+    pub range: Range<usize>,
+    pub prefix: String,
+    pub position: Position,
+    pub qualifier: Option<String>,
+    pub owner: Option<String>,
+    pub sources: Vec<Source>,
+    ctes: Vec<(String, Vec<String>)>,
+    variables: Vec<String>,
+    pub schema: Option<String>,
+    pub next_paren: bool,
+    pub next_dot: bool,
+    quoted: bool,
+}
+
+fn parenthesized<'a, 's>(
+    tokens: &'a [Token<'s>],
+    start: usize,
+) -> Option<(&'a [Token<'s>], usize)> {
+    if tokens.get(start)?.text != "(" {
+        return None;
+    }
+    let mut depth = 1;
+    for (i, t) in tokens.iter().enumerate().skip(start + 1) {
+        match t.text {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some((&tokens[start + 1..i], i + 1));
+        }
+    }
+    None
+}
+
+fn common_tables(tokens: &[Token<'_>]) -> Vec<(String, Vec<String>)> {
+    let mut tables = Vec::new();
+    if !tokens.first().is_some_and(|t| t.is("WITH")) {
+        return tables;
+    }
+    let mut i = 1 + usize::from(tokens.get(1).is_some_and(|t| t.is("RECURSIVE")));
+    while let Some(name) = tokens.get(i).and_then(|t| t.name()) {
+        i += 1;
+        let mut columns = Vec::new();
+        if let Some((names, next)) = parenthesized(tokens, i) {
+            columns.extend(names.iter().filter_map(|t| t.name()));
+            i = next;
+        }
+        if !tokens.get(i).is_some_and(|t| t.is("AS")) {
+            break;
+        }
+        let Some((body, next)) = parenthesized(tokens, i + 1) else {
+            break;
+        };
+        if columns.is_empty() && body.first().is_some_and(|t| t.is("SELECT")) {
+            let mut depth = 0;
+            let mut begin = 1;
+            for end in 1..=body.len() {
+                let current = body.get(end);
+                if depth == 0 && current.is_none_or(|t| t.text == "," || t.is("FROM")) {
+                    let field = &body[begin..end];
+                    if let Some(last) = field.last().and_then(|last| last.name())
+                        && (field.len() == 1
+                            || field
+                                .get(field.len().saturating_sub(2))
+                                .is_some_and(|t| t.is("AS") || t.text == "."))
+                    {
+                        columns.push(last);
+                    }
+                    if !current.is_some_and(|t| t.text == ",") {
+                        break;
+                    }
+                    begin = end + 1;
+                }
+                match current.map(|t| t.text) {
+                    Some("(") => depth += 1,
+                    Some(")") => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        tables.push((name, columns));
+        if !tokens.get(next).is_some_and(|t| t.text == ",") {
+            break;
+        }
+        i = next + 1;
+    }
+    tables
+}
+
+fn alias_name(token: Token<'_>) -> Option<String> {
+    if token.kind == Kind::Identifier
+        || (token.kind == Kind::Word && !in_words(token.text, KEYWORDS))
+    {
+        token.name()
+    } else {
+        None
+    }
+}
+
+// A subquery can see its enclosing aliases, but aliases inside a sibling subquery are hidden.
+fn query_scopes(tokens: &[Token<'_>], caret: usize) -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut parents = vec![0];
+    let mut token_scopes = Vec::with_capacity(tokens.len());
+    let mut brackets = Vec::new();
+    let mut scope = 0;
+    let mut active = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.text == ")" {
+            scope = brackets.pop().unwrap_or(0);
+        }
+        token_scopes.push(scope);
+        if token.text == "(" {
+            brackets.push(scope);
+            if tokens
+                .get(i + 1)
+                .is_some_and(|t| t.is("SELECT") || t.is("WITH"))
+            {
+                parents.push(scope);
+                scope = parents.len() - 1;
+            }
+        }
+        if token.start < caret {
+            active = scope;
+        }
+    }
+    let mut distance = vec![None; parents.len()];
+    for depth in 0..parents.len() {
+        distance[active] = Some(depth);
+        if active == 0 {
+            break;
+        }
+        active = parents[active];
+    }
+    (token_scopes, distance)
+}
+
+fn relations(tokens: &[Token<'_>], caret: usize) -> Vec<Source> {
+    let (scopes, distance) = query_scopes(tokens, caret);
+    let mut sources = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let Some(depth) = distance[scopes[i]] else {
+            continue;
+        };
+        if !in_words(t.text, "FROM JOIN UPDATE INTO STRAIGHT_JOIN") {
+            continue;
+        }
+        let mut index = i + 1;
+        while let Some(first) = tokens.get(index).and_then(|t| t.name()) {
+            index += 1;
+            let (schema, table) = if tokens.get(index).is_some_and(|t| t.text == ".") {
+                let Some(name) = tokens.get(index + 1).and_then(|t| t.name()) else {
+                    break;
+                };
+                index += 2;
+                (Some(first), name)
+            } else {
+                (None, first)
+            };
+            if tokens.get(index).is_some_and(|t| t.is("AS")) {
+                index += 1;
+            }
+            let alias = tokens.get(index).and_then(|t| alias_name(*t));
+            if alias.is_some() {
+                index += 1;
+            }
+            let source = Source {
+                schema,
+                table,
+                alias,
+            };
+            sources.push((depth, source));
+            if !t.is("FROM") || !tokens.get(index).is_some_and(|t| t.text == ",") {
+                break;
+            }
+            index += 1;
+        }
+    }
+    sources.sort_by_key(|(depth, _)| *depth);
+    let mut aliases = std::collections::HashSet::new();
+    let mut visible = Vec::new();
+    for (_, source) in sources {
+        if source
+            .alias
+            .as_ref()
+            .is_some_and(|alias| !aliases.insert(alias.to_lowercase()))
+            || visible.contains(&source)
+        {
+            continue;
+        }
+        visible.push(source);
+        if visible.len() == 12 {
+            break;
+        }
+    }
+    visible
+}
+
+pub fn last_use(sql: &str) -> Option<String> {
+    if !sql
+        .as_bytes()
+        .windows(3)
+        .any(|s| s.eq_ignore_ascii_case(b"use"))
+    {
+        return None;
+    }
+    let tokens = lex(sql);
+    tokens
+        .split(|t| t.text == ";")
+        .filter_map(|s| {
+            let mut code = s.iter().filter(|t| t.kind != Kind::Comment);
+            if !code.next()?.is("USE") {
+                return None;
+            }
+            let name = code.next()?.name()?;
+            code.next().is_none().then_some(name)
+        })
+        .next_back()
+}
+
+impl Context {
+    pub(super) fn cte(&self, table: &str) -> Option<&[String]> {
+        self.ctes
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(table))
+            .map(|(_, cols)| cols.as_slice())
+    }
+
+    pub fn cte_columns(&self, source: &Source) -> Option<&[String]> {
+        if source.schema.is_some() {
+            return None;
+        }
+        self.cte(&source.table)
+    }
+    pub fn at(sql: &str, caret: usize) -> Option<Self> {
+        let mut tokens = lex(sql);
+        let current = tokens.iter().find(|t| t.start < caret && caret <= t.end());
+        let mut prefix = String::new();
+        let mut range = caret..caret;
+        let mut quoted = false;
+        if let Some(t) = current {
+            match t.kind {
+                Kind::Comment if caret < t.end() || !t.closed || !t.text.starts_with("/*") => {
+                    return None;
+                }
+                Kind::String if caret < t.end() || !t.closed => return None,
+                Kind::Word | Kind::Identifier | Kind::Variable => {
+                    quoted = t.kind == Kind::Identifier;
+                    let raw = &sql[t.start..caret];
+                    prefix = if quoted {
+                        let contents = &raw[1..];
+                        let contents = if t.closed && caret == t.end() {
+                            &contents[..contents.len() - 1]
+                        } else {
+                            contents
+                        };
+                        contents.replace("``", "`")
+                    } else {
+                        raw.into()
+                    };
+                    range = t.start..if t.closed { t.end() } else { caret };
+                }
+                Kind::Number => return None,
+                _ => {}
+            }
+        }
+        if quoted && range.end == caret && current.is_some_and(|t| !t.closed) && caret < sql.len() {
+            tokens.retain(|t| t.start < range.start);
+            tokens.extend(lex(&sql[caret..]).into_iter().map(|mut t| {
+                t.start += caret;
+                t
+            }));
+        }
+        let start = tokens
+            .iter()
+            .rfind(|t| t.text == ";" && t.end() <= range.start)
+            .map_or(0, |t| t.end());
+        let statement: Vec<_> = tokens
+            .iter()
+            .copied()
+            .skip_while(|t| t.start < start)
+            .take_while(|t| t.text != ";")
+            .filter(|t| t.kind != Kind::Comment)
+            .collect();
+        let before = statement.partition_point(|t| t.end() <= range.start);
+        let mut idx = before;
+        let mut qualifiers = Vec::new();
+        while idx >= 2 && statement[idx - 1].text == "." {
+            let Some(name) = statement[idx - 2].name() else {
+                break;
+            };
+            qualifiers.push(name);
+            idx -= 2;
+        }
+        let position = if prefix.starts_with('@') {
+            Position::Variable
+        } else if idx > 0 && statement[idx - 1].is("USE") {
+            Position::Schema
+        } else if idx > 0 && statement[idx - 1].is("CALL") {
+            Position::Procedure
+        } else if idx > 0
+            && in_words(
+                statement[idx - 1].text,
+                "FROM JOIN UPDATE INTO STRAIGHT_JOIN TABLE",
+            )
+        {
+            Position::Relation
+        } else {
+            Position::Expression
+        };
+        let after = sql[range.end..].trim_start();
+        Some(Self {
+            range: range.clone(),
+            prefix,
+            position,
+            qualifier: qualifiers.first().cloned(),
+            owner: qualifiers.get(1).cloned(),
+            schema: last_use(&sql[..start]),
+            sources: relations(&statement, caret),
+            ctes: common_tables(&statement),
+            variables: tokens
+                .iter()
+                .filter(|t| t.kind == Kind::Variable && t.end() <= range.start)
+                .map(|t| t.text.to_owned())
+                .collect(),
+            next_paren: after.starts_with('('),
+            next_dot: after.starts_with('.'),
+            quoted,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub label: String,
+    pub kind: &'static str,
+    pub insert: String,
+    pub back: usize,
+}
+
+pub struct Choices<'a> {
+    pub context: &'a Context,
+    entries: Vec<Choice>,
+    counts: std::collections::HashMap<&'static str, usize>,
+}
+impl<'a> Choices<'a> {
+    pub fn new(context: &'a Context) -> Self {
+        Self {
+            context,
+            entries: Vec::new(),
+            counts: Default::default(),
+        }
+    }
+
+    fn matches(&self, label: &str) -> bool {
+        let prefix = &self.context.prefix;
+        prefix.is_empty()
+            || label.get(..prefix.len()).is_some_and(|s| {
+                s.eq_ignore_ascii_case(prefix) || s.to_lowercase() == prefix.to_lowercase()
+            })
+    }
+
+    pub fn identifier(&mut self, name: &str, kind: &'static str, qualified: Option<&str>) {
+        if !self.matches(name) {
+            return;
+        }
+        let count = self.counts.entry(kind).or_default();
+        if *count >= 50 && !name.eq_ignore_ascii_case(&self.context.prefix) {
+            return;
+        }
+        *count += 1;
+        let mut insert = identifier(name);
+        if let Some(schema) = qualified {
+            insert = format!("{}.{insert}", identifier(schema));
+        }
+        let label = qualified.map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"));
+        let mut back = 0;
+        if (kind == "Alias" || (kind == "Schema" && self.context.position != Position::Schema))
+            && !self.context.next_dot
+        {
+            insert.push('.');
+        }
+        if matches!(kind, "Function" | "Procedure") && !self.context.next_paren {
+            insert.push_str("()");
+            back = 1;
+        }
+        self.entries.push(Choice {
+            label,
+            kind,
+            insert,
+            back,
+        });
+    }
+
+    pub fn finish(mut self) -> Vec<Choice> {
+        let context = self.context;
+        if context.position == Position::Relation && context.qualifier.is_none() {
+            for (name, _) in &context.ctes {
+                self.identifier(name, "CTE", None);
+            }
+        }
+        if context.position == Position::Expression {
+            for source in &context.sources {
+                let alias = source.alias.as_deref().unwrap_or(&source.table);
+                if context.qualifier.is_none() && source.alias.is_some() {
+                    self.identifier(alias, "Alias", None);
+                }
+                if context.owner.is_none()
+                    && context
+                        .qualifier
+                        .as_deref()
+                        .is_none_or(|q| alias.eq_ignore_ascii_case(q))
+                    && let Some(columns) = context.cte_columns(source)
+                {
+                    for col in columns {
+                        self.identifier(
+                            col,
+                            "Column",
+                            (context.qualifier.is_none() && context.sources.len() > 1)
+                                .then_some(alias),
+                        );
+                    }
+                }
+            }
+        }
+        self.entries.sort_by_key(|item| item.label.to_lowercase());
+        if !self.context.quoted && self.context.qualifier.is_none() {
+            if self.context.position == Position::Variable {
+                for name in &context.variables {
+                    if self.matches(name) {
+                        self.entries.push(Choice {
+                            label: name.clone(),
+                            kind: "Variable",
+                            insert: name.clone(),
+                            back: 0,
+                        });
+                    }
+                }
+                for name in [
+                    "@@session.sql_mode",
+                    "@@global.sql_mode",
+                    "@@version",
+                    "@@autocommit",
+                    "@@character_set_connection",
+                    "@@collation_connection",
+                    "@@transaction_isolation",
+                ] {
+                    if self.matches(name) {
+                        self.entries.push(Choice {
+                            label: name.into(),
+                            kind: "Variable",
+                            insert: name.into(),
+                            back: 0,
+                        });
+                    }
+                }
+            } else if self.context.position == Position::Expression {
+                for (words, kind) in [
+                    (KEYWORDS, "Keyword"),
+                    (FUNCTIONS, "Built-in"),
+                    (TYPES, "Type"),
+                ] {
+                    for name in words.split_ascii_whitespace() {
+                        if !self.matches(name) {
+                            continue;
+                        }
+                        let call = kind == "Built-in" && !self.context.next_paren;
+                        self.entries.push(Choice {
+                            label: name.into(),
+                            kind,
+                            insert: if call {
+                                format!("{name}()")
+                            } else {
+                                name.into()
+                            },
+                            back: usize::from(call),
+                        });
+                    }
+                }
+                for (name, before, after) in [
+                    ("SELECT … FROM", "SELECT ", "\nFROM "),
+                    ("INSERT INTO …", "INSERT INTO ", " ()\nVALUES ();"),
+                    ("UPDATE … SET", "UPDATE ", "\nSET \nWHERE "),
+                ] {
+                    if self.matches(name) {
+                        self.entries.push(Choice {
+                            label: name.into(),
+                            kind: "Snippet",
+                            insert: format!("{before}{after}"),
+                            back: after.chars().count(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.entries.sort_by_key(|entry| {
+            let priority = match entry.kind {
+                "Column" | "Alias" | "Variable" => 0,
+                "Keyword" | "Built-in" | "Snippet" | "Type" => 1,
+                "Schema" if self.context.position == Position::Relation => 3,
+                _ => 2,
+            };
+            (
+                !entry.label.eq_ignore_ascii_case(&self.context.prefix),
+                priority,
+            )
+        });
+        self.entries
+            .retain(|entry| seen.insert(entry.insert.clone()));
+        self.entries.truncate(50);
+        self.entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cte_columns_and_nested_aliases_follow_the_cursor() {
+        let sql = "WITH totals(region, amount) AS (SELECT code, SUM(cost) FROM sales GROUP BY code) SELECT t.am FROM totals t";
+        let ctx = Context::at(sql, sql.find("t.am").unwrap() + 4).unwrap();
+        assert_eq!(ctx.sources.len(), 1);
+        assert!(
+            Choices::new(&ctx)
+                .finish()
+                .iter()
+                .any(|item| item.insert == "`amount`")
+        );
+        let sql = "SELECT (SELECT i.id FROM hidden i), i. FROM visible i";
+        let ctx = Context::at(sql, sql.rfind("i.").unwrap() + 2).unwrap();
+        assert_eq!(
+            ctx.sources
+                .iter()
+                .map(|s| s.table.as_str())
+                .collect::<Vec<_>>(),
+            ["visible"]
+        );
+    }
+
+    #[test]
+    fn completing_unfinished_quoted_names_preserves_following_sql() {
+        let sql = "SELECT a.`fi FROM t AS a";
+        let caret = sql.find("fi").unwrap() + 2;
+        let ctx = Context::at(sql, caret).unwrap();
+        assert_eq!(&sql[ctx.range.clone()], "`fi");
+        assert_eq!(ctx.sources[0].table, "t");
+        let mut choices = Choices::new(&ctx);
+        choices.identifier("first name", "Column", None);
+        let mut result = sql.to_owned();
+        result.replace_range(ctx.range.clone(), &choices.finish()[0].insert);
+        assert_eq!(result, "SELECT a.`first name` FROM t AS a");
+    }
+}

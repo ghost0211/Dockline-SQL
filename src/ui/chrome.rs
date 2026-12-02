@@ -1,0 +1,318 @@
+use super::{
+    Action,
+    locale::tr,
+    menu::View,
+    style::{palette, rgb},
+};
+use eframe::egui::*;
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Sidebar,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+pub(super) fn layout(ui: &mut Ui, sidebar: bool, actions: &mut Vec<Action>) -> (Ui, bool) {
+    let bounds = ui.available_rect_before_wrap();
+    ui.set_min_size(bounds.size());
+    let compact = bounds.width() < 620.0;
+    let button_width = if compact { 36.0 } else { 45.0 };
+    let control_left = bounds.right() - button_width * 3.0;
+    let (maximized, fullscreen) = ui.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.maximized.unwrap_or(false),
+            viewport.fullscreen.unwrap_or(false),
+        )
+    });
+    let enlarged = maximized || fullscreen;
+    for (index, (glyph, label)) in [
+        (Glyph::Minimize, tr("Minimize window")),
+        if enlarged {
+            (Glyph::Restore, tr("Restore window"))
+        } else {
+            (Glyph::Maximize, tr("Maximize window"))
+        },
+        (Glyph::Close, tr("Close window")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rect = Rect::from_min_size(
+            pos2(control_left + button_width * index as f32, bounds.top()),
+            vec2(button_width, bounds.height()),
+        );
+        if control(
+            ui,
+            ui.id().with(("window control", index)),
+            rect,
+            glyph,
+            label,
+        )
+        .clicked()
+        {
+            match glyph {
+                Glyph::Minimize => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+                Glyph::Restore if fullscreen => ui
+                    .ctx()
+                    .send_viewport_cmd(ViewportCommand::Fullscreen(false)),
+                Glyph::Maximize | Glyph::Restore => ui
+                    .ctx()
+                    .send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                Glyph::Close => actions.push(Action::Exit),
+                Glyph::Sidebar => unreachable!(),
+            }
+        }
+    }
+
+    let sidebar_rect = Rect::from_min_size(
+        bounds.min + vec2(2.0, 2.0),
+        vec2(button_width - 4.0, bounds.height() - 4.0),
+    );
+    let label = if sidebar {
+        tr("Hide connections sidebar")
+    } else {
+        tr("Show connections sidebar")
+    };
+    if control(
+        ui,
+        ui.id().with("sidebar toggle"),
+        sidebar_rect,
+        Glyph::Sidebar,
+        label,
+    )
+    .clicked()
+    {
+        actions.push(Action::View(View::Sidebar));
+    }
+
+    let left = Rect::from_min_max(
+        pos2(bounds.left() + button_width + 3.0, bounds.top()),
+        pos2(control_left, bounds.bottom()),
+    );
+    let mut menu = ui.new_child(UiBuilder::new().id_salt("title menus").max_rect(left));
+    menu.set_clip_rect(menu.clip_rect().intersect(left));
+    (menu, compact)
+}
+
+pub(super) fn drag_area(ui: &mut Ui) {
+    let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if !area.is_positive() {
+        return;
+    }
+    let (fullscreen, maximized) = ui.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.fullscreen.unwrap_or(false),
+            viewport.maximized.unwrap_or(false),
+        )
+    });
+    if fullscreen {
+        return;
+    }
+    let response = ui.interact(area, ui.id().with("title drag"), Sense::click_and_drag());
+    let click_id = response.id.with("last click");
+    if response.drag_started_by(PointerButton::Primary) {
+        ui.data_mut(|data| data.remove::<(f64, Pos2)>(click_id));
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    } else if response.clicked_by(PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let time = ui.input(|input| input.time);
+        let double_clicked = ui.data_mut(|data| {
+            let previous = data.remove_temp::<(f64, Pos2)>(click_id);
+            if previous.is_some_and(|(last, point)| time - last < 0.3 && pos.distance(point) < 6.0)
+            {
+                true
+            } else {
+                data.insert_temp(click_id, (time, pos));
+                false
+            }
+        });
+        if double_clicked {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+    }
+}
+
+fn control(ui: &Ui, id: Id, rect: Rect, glyph: Glyph, label: &str) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let painter = ui.painter();
+    let colors = palette();
+    let pressed = response.is_pointer_button_down_on();
+    let window_close = matches!(glyph, Glyph::Close);
+    let mut foreground = if ui.input(|input| input.focused) {
+        colors.ink
+    } else {
+        colors.muted
+    };
+    if response.hovered() || pressed {
+        let background = if window_close {
+            foreground = Color32::WHITE;
+            rgb(if pressed { 0xA71B27 } else { 0xC42632 })
+        } else if pressed {
+            colors.selection
+        } else {
+            colors.soft
+        };
+        painter.rect_filled(
+            rect,
+            if matches!(glyph, Glyph::Sidebar) {
+                5
+            } else {
+                0
+            },
+            background,
+        );
+    }
+    if response.has_focus() && !pressed {
+        painter.rect_stroke(
+            rect.shrink(3.0),
+            4,
+            Stroke::new(1.0_f32, colors.accent),
+            StrokeKind::Inside,
+        );
+    }
+    paint_glyph(painter, rect.center(), glyph, foreground);
+    response.on_hover_text(label)
+}
+
+fn paint_glyph(painter: &Painter, center: Pos2, glyph: Glyph, color: Color32) {
+    let stroke = Stroke::new(1.25_f32, color);
+    let p = |x, y| center + vec2(x, y);
+    match glyph {
+        Glyph::Sidebar => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(13.0, 10.5)),
+                2,
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(-2.1, -5.0), p(-2.1, 5.0)], stroke);
+        }
+        Glyph::Minimize => {
+            painter.line_segment([p(-4.8, 0.0), p(4.8, 0.0)], stroke);
+        }
+        Glyph::Maximize => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(9.5, 9.5)),
+                1,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        Glyph::Restore => {
+            painter.add(Shape::line(
+                vec![
+                    p(-2.8, -2.7),
+                    p(-2.8, -4.8),
+                    p(4.8, -4.8),
+                    p(4.8, 2.7),
+                    p(2.7, 2.7),
+                ],
+                stroke,
+            ));
+            painter.rect_stroke(
+                Rect::from_min_max(p(-4.8, -2.7), p(2.7, 4.8)),
+                1,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        Glyph::Close => {
+            painter.line_segment([p(-4.5, -4.5), p(4.5, 4.5)], stroke);
+            painter.line_segment([p(-4.5, 4.5), p(4.5, -4.5)], stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn title_buttons_and_blank_space_route_to_window_actions() {
+    let ctx = Context::default();
+    let mut time = 0.0;
+    let mut render = |events, maximized: bool, fullscreen: bool| {
+        time += 0.08;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 460.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.maximized = Some(maximized);
+        viewport.fullscreen = Some(fullscreen);
+        let mut actions = Vec::new();
+        let output = ctx.run(input, |ctx| {
+            TopBottomPanel::top("chrome test")
+                .exact_height(36.0)
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    let (mut menu, _) = layout(ui, true, &mut actions);
+                    menu.spacing_mut().interact_size.y = 36.0;
+                    MenuBar::new().ui(&mut menu, |ui| {
+                        ui.menu_button("File", |_| ());
+                        drag_area(ui);
+                    });
+                });
+        });
+        (
+            output.viewport_output[&ViewportId::ROOT].commands.clone(),
+            actions,
+        )
+    };
+    let event = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    render(vec![], false, false);
+    for (x, maximized, fullscreen, command) in [
+        (687.5, false, false, ViewportCommand::Minimized(true)),
+        (732.5, false, false, ViewportCommand::Maximized(true)),
+        (732.5, true, false, ViewportCommand::Maximized(false)),
+        (732.5, true, true, ViewportCommand::Fullscreen(false)),
+    ] {
+        let pos = pos2(x, 18.0);
+        render(
+            vec![Event::PointerMoved(pos), event(pos, true)],
+            maximized,
+            fullscreen,
+        );
+        let (commands, _) = render(vec![event(pos, false)], maximized, fullscreen);
+        assert!(commands.contains(&command), "{commands:?}");
+    }
+    let close = pos2(777.5, 18.0);
+    render(
+        vec![Event::PointerMoved(close), event(close, true)],
+        false,
+        false,
+    );
+    let (_, actions) = render(vec![event(close, false)], false, false);
+    assert!(matches!(actions.as_slice(), [Action::Exit]));
+
+    let blank = pos2(460.0, 18.0);
+    render(
+        vec![Event::PointerMoved(blank), event(blank, true)],
+        false,
+        false,
+    );
+    render(vec![event(blank, false)], false, false);
+    render(vec![event(blank, true)], false, false);
+    let (commands, _) = render(vec![event(blank, false)], false, false);
+    assert!(commands.contains(&ViewportCommand::Maximized(true)));
+
+    render(vec![event(blank, true)], false, false);
+    let (commands, _) = render(
+        vec![Event::PointerMoved(blank + vec2(32.0, 0.0))],
+        false,
+        false,
+    );
+    assert!(commands.contains(&ViewportCommand::StartDrag));
+}
