@@ -2,25 +2,28 @@
 
 Dockline SQL 是用 Rust 和 egui 构建的 Windows 桌面 MySQL 客户端。日常工作流包括保存连接、浏览数据库、编写 SQL 和导出结果。
 
-## 启动
+## 安装与构建
 
-双击 `dist\Dockline-SQL-0.4.1.exe` 启动 Windows 版。从源码构建需要 Rust MSVC 工具链和 Visual Studio C++ Build Tools。
+从 [GitHub Releases](https://github.com/ghost0211/Dockline-SQL/releases) 下载最新 Windows 安装包 `Dockline-SQL-Setup-<version>.exe` 安装到本机，支持开始菜单、桌面快捷方式、`.sql` 文件关联、平滑覆盖升级、系统卸载入口以及应用内检查更新（**Help → Check for updates…**）。
+
+发布新版本由 GitHub Actions CI（`.github/workflows/release.yml`）自动编译、打包安装程序并生成 `SHA256SUMS.txt` 发布到 GitHub Releases。推送 `v<version>` 标签即可触发自动发版；本地仅需运行检查与测试：
 
 ```powershell
-cargo build --release --locked --bin dockline-sql
-.\target\release\dockline-sql.exe
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
 ## 使用
 
-1. 选择 **New connection**，填写主机、端口和账号。**Encryption** 默认使用 **TLS · Verify identity**，验证证书的签发方和连接地址。使用私有 CA 时，可在表单选择公司提供的 CA 证书。
-2. 用 **Test connection** 检查连接，随后选择 **Save & connect**。新建连接默认勾选 **Remember password**。应用将密码存入 Windows 凭据管理器。如果凭据管理器不可用，则使用当前 Windows 用户的 DPAPI 加密后保存到 `%LOCALAPPDATA%\DocklineSQL\credentials`。`%LOCALAPPDATA%\DocklineSQL\connections.json` 保存连接信息和凭据引用。
-3. 展开左侧 schema，会看到 **Tables**、**Views**、**Stored Procedures**、**Functions**、**Triggers** 和 **Events**。展开分类时加载当前账号可见的对象。右击任一对象并选 **View source** 打开带行号和语法高亮的创建 SQL。右键分类可单独刷新。表和视图的右键菜单还可以生成 `SELECT` 草稿。
-4. 在 SQL 编辑器中按 **Ctrl+Enter**。有选区时执行选中内容，其余情况执行整页。不同连接有各自的 SQL 会话，同一连接的查询标签页共享事务、临时表和 `USE` 切换的数据库。
-5. 在 **Results** 单击左上角的 `#` 全选已载入的单元格。点击列名选中整列，按住 **Ctrl** 单击其他列名可增选或取消选中该列。按 **Ctrl+C** 将选中的列按结果集中的顺序复制。单击可选中单元格，拖动或 **Shift+单击** 选择区域。双击或右击单元格可查看详情。
-6. 拖动编辑器和结果区之间的分隔条调整高度。每个查询标签页保留自己的分隔位置。**Export CSV** 导出当前结果集已载入的行，**History** 默认保留当前应用运行期间最近 60 条执行记录。
+1. 选择 **New connection**，填写主机、端口和账号。**Encryption** 默认使用 **TLS · Verify identity**，验证证书的签发方和连接地址。使用私有 CA 时，可在表单选择公司提供的 CA 证书。支持设置环境标签（开发/预发/生产）、只读保护，以及通过系统 OpenSSH 建立 **SSH tunnel**。
+2. 用 **Test connection** 检查连接，随后选择 **Save & connect**。新建连接默认勾选 **Remember password**。应用将密码存入 Windows 凭据管理器。如果凭据管理器不可用，则使用当前 Windows 用户的 DPAPI 加密后保存到 `%LOCALAPPDATA%\DocklineSQL\credentials`。`%LOCALAPPDATA%\DocklineSQL\connections.json` 保存连接信息和凭据引用，`workspace.json` 自动保存打开的标签页、未保存草稿、窗口尺寸和查询历史。
+3. 展开左侧 schema，会看到 **Tables**、**Views**、**Stored Procedures**、**Functions**、**Triggers** 和 **Events** 以及已加载对象数量。表和视图节点支持直接在侧栏展开列清单，单击对象可查看列、数据预览（支持 `WHERE`、`ORDER BY` 分页与单表内联增删改）、索引、外键、触发器、表信息和建表源码。
+4. 在 SQL 编辑器中按 **Ctrl+Enter** 执行选中内容或光标所在单条语句，按 **Ctrl+Shift+Enter** 执行整页脚本，按 **Ctrl+E** 执行 `EXPLAIN`。工具栏提供当前连接与活跃 Schema 快速切换、服务端行数上限开关，以及事务开启时的 `Commit` / `Rollback` 控制。
+5. 在 **Results** 单击左上角的 `#` 全选，单击行号选中整行，点击列名选中整列（**Ctrl+单击** 多选，双击列名或右键可排序，拖动表头右缘可调整列宽，支持结果内筛选和方向键导航）。右键支持复制为 TSV、SQL `INSERT`、SQL `IN (...)`、JSON 或 Markdown，双击单元格或按 **Enter** 可打开支持 JSON 格式化的详情视图。
+6. 拖动编辑器和结果区之间的分隔条调整高度。**Export…** 支持按 CSV、JSON、SQL `INSERT` 或 Markdown 导出当前已加载行，或直接从 MySQL 流式导出全量查询结果。**History** 支持关键字筛选、复制和载入当前标签页。
 
-**Ctrl+T** 新建查询，**Ctrl+O** 打开最多 4 MiB 的 UTF-8 `.sql` 文件，**Ctrl+S** 保存，**Ctrl+Shift+S** 另存为，**Ctrl+W** 关闭标签页。
+**Ctrl+T** 新建查询，**Ctrl+Tab** / **Ctrl+Shift+Tab** 切换标签，**Ctrl+O** 打开最多 4 MiB 的 UTF-8 `.sql` 文件，**Ctrl+S** 保存，**Ctrl+Shift+S** 另存为，**Ctrl+W** 关闭标签页，**Ctrl+F** / **Ctrl+H** 打开内嵌查找与替换条，**Ctrl+/** 切换行注释。
 
 ## 菜单与设置
 
@@ -53,7 +56,7 @@ Windows 的顶部菜单与窗口控件位于同一行。点击左端图标可切
 
 查询与库表浏览在后台处理。数据预览默认读取 200 行。每次执行最多保留 32 个结果集，每个结果集默认保留最多 2,000 行，并按总内存和单个值大小限制保留的数据。界面会标记省略的行及截断值。取消查询需要账号能够读取 `performance_schema.session_account_connect_attrs` 中本账号的连接属性。
 
-当前版本聚焦连接、查询和库表检查。ER 建模、SSH 隧道、备份恢复和 Workbench 连接导入尚未实现。
+当前版本聚焦连接治理、SQL 编写、库表检查、单表内联编辑、SSH 隧道与多格式流式导出。ER 建模、全库备份恢复和 Workbench 连接导入尚未实现。
 
 ## 验证
 

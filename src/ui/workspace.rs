@@ -13,91 +13,196 @@ use std::{
     time::Duration,
 };
 
-pub fn footer(ctx: &Context, app: &App) {
+pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
     TopBottomPanel::bottom("app status")
-        .exact_height(29.0)
-        .frame(frame(palette().surface, 15, 0))
+        .exact_height(26.0)
+        .frame(frame(palette().canvas, 12, 0))
         .show(ctx, |ui| {
-            ui.add_space(5.0);
+            let panel_rect = ui.max_rect();
+            ui.painter().hline(
+                panel_rect.x_range(),
+                panel_rect.top() + 0.5,
+                Stroke::new(1.0_f32, palette().border),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let active = app.active_tab().and_then(|tab| tab.profile.as_ref());
-                let session = active.and_then(|id| app.sessions.get(id));
+                let active_id = app.active;
+                let active_profile_id = app.active_tab().and_then(|tab| tab.profile.clone());
+                let profile_env = active_profile_id
+                    .as_deref()
+                    .and_then(|id| app.get_profile(id))
+                    .map(|p| p.environment);
+                let session = active_profile_id
+                    .as_deref()
+                    .and_then(|id| app.sessions.get(id));
                 let info = session.and_then(|session| session.info.as_ref());
-                dot(
-                    ui,
-                    if info.is_some() {
-                        palette().accent
-                    } else {
-                        palette().muted
-                    },
-                );
+                let default_schema = session.and_then(|s| s.default_schema.as_deref());
+                let dot_color = if info.is_some() {
+                    profile_env.and_then(env_color).unwrap_or(palette().accent)
+                } else {
+                    palette().muted
+                };
+                dot(ui, dot_color);
                 let state = if let Some(info) = info {
-                    msg!(
-                        "MySQL {}  ·  Session {}",
-                        "MySQL {}  ·  会话 {}",
-                        info.version,
-                        info.id
-                    )
+                    if let Some(schema) = default_schema {
+                        msg!(
+                            "MySQL {} · #{} · {}",
+                            "MySQL {} · #{} · {}",
+                            info.version,
+                            info.id,
+                            schema
+                        )
+                    } else {
+                        msg!("MySQL {} · #{}", "MySQL {} · #{}", info.version, info.id)
+                    }
                 } else if session.is_some() {
                     tr("Connecting…").into()
                 } else {
                     tr("No active session").into()
                 };
-                ui.label(text(state, 12.0, palette().muted));
+                ui.label(text(state, 11.5, palette().muted));
+
+                if let Some(release) = &app.available_update {
+                    ui.separator();
+                    let label = msg!(
+                        "Update {}",
+                        "有新版本 {}",
+                        release.tag
+                    );
+                    if pill(ui, &label, palette().soft, palette().accent)
+                        .on_hover_text(tr("Click to download and install the update"))
+                        .clicked()
+                    {
+                        actions.push(Action::CheckUpdates);
+                    }
+                }
+
                 if let Some(job) = &app.lookup
-                    && job.tab == app.active
-                    && active == Some(&job.profile)
+                    && job.tab == active_id
+                    && active_profile_id.as_deref() == Some(job.profile.as_str())
                 {
                     ui.separator();
                     ui.add(
                         Label::new(text(
                             msg!("Looking up {}…", "正在查找 {}…", job.name),
-                            12.0,
+                            11.5,
                             palette().muted,
                         ))
                         .truncate(),
                     );
                 } else if let Some((message, is_error)) = &app.notice {
                     ui.separator();
-                    ui.add(
-                        Label::new(text(
-                            message.as_str(),
-                            12.0,
-                            if *is_error {
-                                palette().error
-                            } else {
-                                palette().muted
-                            },
-                        ))
-                        .truncate(),
-                    )
-                    .on_hover_text(message);
+                    let notice_max = (ui.available_width() * 0.45).max(120.0);
+                    ui.allocate_ui(vec2(notice_max, 18.0), |ui| {
+                        ui.add(
+                            Label::new(text(
+                                message.as_str(),
+                                11.5,
+                                if *is_error {
+                                    palette().error
+                                } else {
+                                    palette().muted
+                                },
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(message);
+                    });
                 }
+
+                let syntax_check = app.settings.editor.syntax_check;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == active_id) {
+                        match &mut tab.content {
+                            Content::Query(query) => {
+                                let (line, column) = editor::cursor(ctx, active_id, &query.sql);
+                                ui.label(text(
+                                    msg!("Ln {line}, Col {column}", "行 {line}, 列 {column}"),
+                                    11.5,
+                                    palette().muted,
+                                ));
+                                let sel_count = query
+                                    .selections
+                                    .get(&query.selected_output)
+                                    .map_or(0, grid::Selection::count);
+                                if sel_count > 0 {
+                                    let stats = query
+                                        .report
+                                        .as_ref()
+                                        .and_then(|r| r.outputs.get(query.selected_output))
+                                        .and_then(|o| match o {
+                                            db::Output::Grid(g) => query
+                                                .selections
+                                                .get(&query.selected_output)
+                                                .and_then(|s| s.numeric_stats(g)),
+                                            _ => None,
+                                        });
+                                    ui.separator();
+                                    let summary = if let Some(st) = stats {
+                                        msg!(
+                                            "{sel_count} sel ({} num) · Sum {:.4} · Avg {:.4} · Min {:.4} · Max {:.4}",
+                                            "已选 {sel_count} 格 ({} 数值) · 和 {:.4} · 均 {:.4} · 最小 {:.4} · 最大 {:.4}",
+                                            st.count,
+                                            st.sum,
+                                            st.avg,
+                                            st.min,
+                                            st.max
+                                        )
+                                        .replace(".0000", "")
+                                    } else {
+                                        msg!(
+                                            "{sel_count} selected · Ctrl+C",
+                                            "已选 {sel_count} 格 · Ctrl+C"
+                                        )
+                                    };
+                                    ui.label(text(summary, 11.5, palette().accent));
+                                }
+                                ui.separator();
+                                editor::status(ui, active_id, query, syntax_check);
+                            }
+                            Content::Object(inspector) => {
+                                let sel_count = inspector
+                                    .selections
+                                    .get(&inspector.kind)
+                                    .map_or(0, grid::Selection::count);
+                                if sel_count > 0 {
+                                    ui.label(text(
+                                        msg!(
+                                            "{sel_count} selected · Ctrl+C",
+                                            "已选 {sel_count} 格 · Ctrl+C"
+                                        ),
+                                        11.5,
+                                        palette().accent,
+                                    ));
+                                }
+                                if let Some(Load::Ready(g)) = inspector.results.get(&inspector.kind)
+                                    && inspector.kind != db::Inspection::Definition
+                                {
+                                    if sel_count > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.label(text(grid::row_summary(g), 11.5, palette().muted));
+                                }
+                            }
+                        }
+                    }
+                });
             });
         });
 }
 
 pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
     CentralPanel::default()
-        .frame(frame(palette().canvas, 14, 13))
+        .frame(frame(palette().surface, 0, 0))
         .show(ctx, |ui| {
             tabs(ui, app, actions);
-            ui.add_space(7.0);
             let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == app.active) else {
-                CentralPanel::default()
-                    .frame(
-                        frame(palette().surface, 12, 12)
-                            .stroke(Stroke::new(1.0_f32, palette().border))
-                            .corner_radius(8),
-                    )
-                    .show_inside(ui, |ui| {
-                        empty(
-                            ui,
-                            Icon::Query,
-                            tr("No open query tabs"),
-                            tr("Open a SQL file or create a new query."),
-                        );
-                    });
+                empty(
+                    ui,
+                    Icon::Query,
+                    tr("No open query tabs"),
+                    tr("Open a SQL file or create a new query."),
+                );
                 return;
             };
             let session = tab.profile.as_deref().and_then(|id| app.sessions.get(id));
@@ -113,78 +218,283 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         active: tab.profile.as_deref(),
                         settings: &app.settings,
                     };
-                    query_view(ui, tab.id, query, connections, &app.history, focus, actions);
+                    query_view(
+                        ui,
+                        tab.id,
+                        query,
+                        connections,
+                        &app.history,
+                        &mut app.history_filter,
+                        focus,
+                        actions,
+                    );
                 }
                 Content::Object(inspector) => {
-                    inspector_view(ui, tab.id, inspector, session, actions, &app.settings)
+                    let read_only = tab
+                        .profile
+                        .as_deref()
+                        .and_then(|id| app.profiles.iter().find(|p| p.id == id))
+                        .is_some_and(|p| p.read_only);
+                    inspector_view(
+                        ui,
+                        tab.id,
+                        inspector,
+                        session,
+                        read_only,
+                        actions,
+                        &app.settings,
+                    )
                 }
             }
         });
 }
 
 fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
-    ScrollArea::horizontal()
-        .id_salt("work tabs")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                for tab in &app.tabs {
-                    ui.push_id(tab.id, |ui| {
-                        let selected = tab.id == app.active;
-                        let dirty = matches!(&tab.content, Content::Query(query) if query.dirty);
-                        let symbol = match &tab.content {
-                            Content::Query(_) => Icon::Query,
-                            Content::Object(inspector) => object_icon(inspector.object.kind),
-                        };
-                        let title = if dirty {
-                            format!("{}  •", tab.name)
-                        } else {
-                            tab.name.clone()
-                        };
-                        frame(
-                            if selected {
-                                palette().surface
+    let tab_bar_height = 31.0;
+    let (bar_rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), tab_bar_height), Sense::hover());
+    let painter = ui.painter_at(bar_rect);
+    painter.rect_filled(bar_rect, 0, palette().canvas);
+    painter.hline(
+        bar_rect.x_range(),
+        bar_rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+
+    let mut bar_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("tab strip")
+            .max_rect(bar_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    bar_ui.set_clip_rect(bar_ui.clip_rect().intersect(bar_rect));
+    bar_ui.spacing_mut().item_spacing.x = 0.0;
+
+    let plus_w = 30.0;
+    let scroll_w = (bar_rect.width() - plus_w).max(80.0);
+    bar_ui.allocate_ui(vec2(scroll_w, tab_bar_height), |ui| {
+        ScrollArea::horizontal()
+            .id_salt("work tabs")
+            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (idx, tab) in app.tabs.iter().enumerate() {
+                        ui.push_id(tab.id, |ui| {
+                            let selected = tab.id == app.active;
+                            let dirty =
+                                matches!(&tab.content, Content::Query(query) if query.dirty);
+                            let symbol = match &tab.content {
+                                Content::Query(_) => Icon::Query,
+                                Content::Object(inspector) => object_icon(inspector.object.kind),
+                            };
+                            let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
+                            let online = tab
+                                .profile
+                                .as_deref()
+                                .and_then(|id| app.sessions.get(id))
+                                .is_some_and(|s| s.info.is_some());
+                            let accent_bar = profile
+                                .and_then(|p| env_color(p.environment))
+                                .unwrap_or(palette().accent);
+
+                            let title = if dirty {
+                                format!("{} •", tab.name)
                             } else {
-                                palette().canvas
-                            },
-                            4,
-                            1,
-                        )
-                        .corner_radius(6)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if selected {
-                                palette().border
+                                tab.name.clone()
+                            };
+                            let display: String = title.chars().take(26).collect();
+                            let display = if display.len() < title.len() {
+                                format!("{display}…")
                             } else {
-                                Color32::TRANSPARENT
-                            },
-                        ))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                let display: String = title.chars().take(32).collect();
-                                let display = if display.len() < title.len() {
-                                    format!("{display}…")
+                                display
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                display,
+                                FontId::proportional(12.5),
+                                if selected {
+                                    palette().ink
                                 } else {
-                                    display
-                                };
-                                let open = button(ui, Some(symbol), &display, ButtonKind::Ghost);
-                                if open.on_hover_text(&tab.name).clicked() {
-                                    actions.push(Action::Activate(tab.id));
+                                    palette().muted
+                                },
+                            );
+                            let tab_w = (galley.size().x + 56.0).clamp(92.0, 220.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(tab_w, tab_bar_height), Sense::click());
+                            let close_rect = Rect::from_center_size(
+                                pos2(rect.right() - 14.0, rect.center().y),
+                                vec2(18.0, 18.0),
+                            );
+                            let pointer = ui.input(|i| i.pointer.hover_pos());
+                            let close_hovered =
+                                pointer.is_some_and(|p| close_rect.contains(p)) && resp.hovered();
+
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter_at(rect);
+                                if selected {
+                                    p.rect_filled(rect, 0, palette().surface);
+                                    p.rect_filled(
+                                        Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
+                                        0,
+                                        accent_bar,
+                                    );
+                                } else if resp.hovered() {
+                                    p.rect_filled(
+                                        rect.shrink2(vec2(0.0, 1.0)),
+                                        0,
+                                        palette().nav_panel,
+                                    );
                                 }
-                                if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
-                                    .on_hover_text(tr("Close tab"))
+                                p.vline(
+                                    rect.right() - 0.5,
+                                    rect.y_range(),
+                                    Stroke::new(1.0_f32, palette().border),
+                                );
+                                if !selected {
+                                    p.hline(
+                                        rect.x_range(),
+                                        rect.bottom() - 0.5,
+                                        Stroke::new(1.0_f32, palette().border),
+                                    );
+                                }
+                                let dot_col = if online { accent_bar } else { palette().border };
+                                p.circle_filled(
+                                    pos2(rect.left() + 10.0, rect.center().y),
+                                    2.8,
+                                    dot_col,
+                                );
+                                symbol.paint(
+                                    &p,
+                                    pos2(rect.left() + 23.0, rect.center().y),
+                                    12.5,
+                                    if selected {
+                                        palette().accent
+                                    } else {
+                                        palette().muted
+                                    },
+                                );
+                                let text_clip = Rect::from_min_max(
+                                    pos2(rect.left() + 33.0, rect.top()),
+                                    pos2(close_rect.left() - 2.0, rect.bottom()),
+                                );
+                                p.with_clip_rect(text_clip.intersect(ui.clip_rect()))
+                                    .galley(
+                                        pos2(
+                                            rect.left() + 33.0,
+                                            rect.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        if selected {
+                                            palette().ink
+                                        } else {
+                                            palette().muted
+                                        },
+                                    );
+                                if selected || resp.hovered() {
+                                    if close_hovered {
+                                        p.rect_filled(close_rect, 4, palette().soft);
+                                    }
+                                    Icon::Close.paint(
+                                        &p,
+                                        close_rect.center(),
+                                        9.5,
+                                        if close_hovered {
+                                            palette().ink
+                                        } else {
+                                            palette().muted
+                                        },
+                                    );
+                                }
+                            }
+
+                            let tooltip = match profile {
+                                Some(p) => format!("{} · {}", tab.name, p.name),
+                                None => tab.name.clone(),
+                            };
+                            let resp = resp
+                                .on_hover_text(tooltip)
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.middle_clicked()
+                                || (resp.clicked()
+                                    && resp
+                                        .interact_pointer_pos()
+                                        .is_some_and(|p| close_rect.contains(p)))
+                            {
+                                actions.push(Action::Close(tab.id));
+                            } else if resp.clicked() {
+                                actions.push(Action::Activate(tab.id));
+                            }
+                            let is_query = matches!(tab.content, Content::Query(_));
+                            let has_others = app.tabs.len() > 1;
+                            let has_right = idx + 1 < app.tabs.len();
+                            context_menu(&resp, |ui| {
+                                if ui.button(tr("New query")).clicked() {
+                                    actions.push(Action::NewQuery);
+                                    ui.close();
+                                }
+                                if is_query && ui.button(tr("Duplicate tab")).clicked() {
+                                    actions.push(Action::DuplicateTab(tab.id));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(tr("Close tab")).clicked() {
+                                    actions.push(Action::Close(tab.id));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(has_others, Button::new(tr("Close other tabs")))
                                     .clicked()
                                 {
-                                    actions.push(Action::Close(tab.id));
+                                    actions.push(Action::CloseOtherTabs(tab.id));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        has_right,
+                                        Button::new(tr("Close tabs to the right")),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(Action::CloseTabsRight(tab.id));
+                                    ui.close();
+                                }
+                                if ui.button(tr("Close all tabs")).clicked() {
+                                    actions.push(Action::CloseAllTabs);
+                                    ui.close();
                                 }
                             });
                         });
-                    });
-                }
+                    }
+                });
             });
-        });
+    });
+
+    let (plus_rect, plus_resp) =
+        bar_ui.allocate_exact_size(vec2(plus_w, tab_bar_height), Sense::click());
+    if bar_ui.is_rect_visible(plus_rect) {
+        let p = bar_ui.painter_at(plus_rect);
+        if plus_resp.hovered() {
+            p.rect_filled(plus_rect.shrink(3.0), 4, palette().soft);
+        }
+        Icon::Plus.paint(
+            &p,
+            plus_rect.center(),
+            12.0,
+            if plus_resp.hovered() {
+                palette().accent
+            } else {
+                palette().muted
+            },
+        );
+    }
+    if plus_resp
+        .on_hover_text(tr("New query (Ctrl+T)"))
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        actions.push(Action::NewQuery);
+    }
 }
 
 struct Connections<'a> {
@@ -194,12 +504,14 @@ struct Connections<'a> {
     settings: &'a Preferences,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_view(
     ui: &mut Ui,
     tab: u64,
     query: &mut Query,
     connections: Connections<'_>,
     history: &VecDeque<History>,
+    history_filter: &mut String,
     focus: bool,
     actions: &mut Vec<Action>,
 ) {
@@ -213,121 +525,259 @@ fn query_view(
     if connections.settings.editor.syntax_check {
         query.assist.poll(&ctx, &query.sql);
     }
-    let (line, column) = editor::cursor(&ctx, tab, &query.sql);
     let possible =
         info.is_some() && running.is_none() && !cancelling && !query.sql.trim().is_empty();
 
-    frame(palette().surface, 11, 5)
-        .corner_radius(6)
-        .stroke(Stroke::new(1.0_f32, palette().border))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let run = ui
-                    .add_enabled_ui(possible, |ui| {
-                        button(ui, Some(Icon::Play), tr("Run SQL"), ButtonKind::Primary)
-                    })
+    let toolbar_resp = frame(palette().surface, 10, 4).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let run = ui
+                .add_enabled_ui(possible, |ui| {
+                    button(ui, Some(Icon::Play), tr("Run"), ButtonKind::Primary)
+                })
+                .inner;
+            if run
+                .on_hover_text(tr("Ctrl+Enter · Run selection or statement at cursor"))
+                .clicked()
+            {
+                actions.push(Action::Run);
+            }
+            if ui
+                .add_enabled_ui(possible, |ui| {
+                    button(ui, None, tr("Run all"), ButtonKind::Outline)
+                })
+                .inner
+                .on_hover_text(tr("Ctrl+Shift+Enter · Run entire tab"))
+                .clicked()
+            {
+                actions.push(Action::RunAll);
+            }
+            if ui
+                .add_enabled_ui(possible, |ui| {
+                    button(ui, None, "EXPLAIN", ButtonKind::Ghost)
+                })
+                .inner
+                .on_hover_text(tr("Ctrl+E · Explain current statement"))
+                .clicked()
+            {
+                actions.push(Action::Explain);
+            }
+            if (running.is_some() || cancelling)
+                && let Some(id) = connections.active
+            {
+                let stop = ui
+                    .add_enabled_ui(
+                        !cancelling && info.is_some_and(db::SessionInfo::can_cancel),
+                        |ui| {
+                            button(
+                                ui,
+                                Some(Icon::Stop),
+                                if cancelling {
+                                    tr("Cancelling…")
+                                } else {
+                                    tr("Cancel query")
+                                },
+                                ButtonKind::Outline,
+                            )
+                        },
+                    )
                     .inner;
-                if run
-                    .on_hover_text(tr("Ctrl+Enter · Run the selection, or the whole tab"))
+                if stop
+                    .on_hover_text(if info.is_some_and(db::SessionInfo::can_cancel) {
+                        tr("Cancel the running SQL statement")
+                    } else {
+                        tr("This server does not expose session attributes to this account")
+                    })
                     .clicked()
                 {
-                    actions.push(Action::Run);
+                    actions.push(Action::Cancel(id.into()));
                 }
-                if (running.is_some() || cancelling)
-                    && let Some(id) = connections.active
-                {
-                    let stop = ui
-                        .add_enabled_ui(
-                            !cancelling && info.is_some_and(db::SessionInfo::can_cancel),
-                            |ui| {
-                                button(
-                                    ui,
-                                    Some(Icon::Stop),
-                                    if cancelling {
-                                        tr("Cancelling…")
-                                    } else {
-                                        tr("Cancel query")
-                                    },
-                                    ButtonKind::Outline,
-                                )
-                            },
-                        )
-                        .inner;
-                    if stop
-                        .on_hover_text(if info.is_some_and(db::SessionInfo::can_cancel) {
-                            tr("Cancel the running SQL statement")
-                        } else {
-                            tr("This server does not expose session attributes to this account")
-                        })
-                        .clicked()
-                    {
-                        actions.push(Action::Cancel(id.into()));
-                    }
-                }
+            }
+            if let (Some(id), Some(s)) = (connections.active, session)
+                && s.in_transaction
+            {
                 ui.separator();
-                if button(ui, None, tr("Format"), ButtonKind::Ghost)
-                    .on_hover_text(tr("Ctrl+Shift+F · Format selection or entire tab"))
+                pill(ui, "TX", palette().warn_bg, palette().warn)
+                    .on_hover_text(tr("Uncommitted transaction open on this session"));
+                if ui
+                    .add_enabled_ui(running.is_none() && !cancelling, |ui| {
+                        button(ui, None, tr("Commit"), ButtonKind::Outline)
+                    })
+                    .inner
                     .clicked()
                 {
-                    editor::format(&ctx, tab, query);
+                    actions.push(Action::Commit(id.into()));
                 }
-                let save = button(ui, Some(Icon::Save), tr("Save SQL"), ButtonKind::Ghost);
-                if save.on_hover_text(tr("Ctrl+S · Save SQL file")).clicked() {
-                    actions.push(Action::SaveFile(false));
+                if ui
+                    .add_enabled_ui(running.is_none() && !cancelling, |ui| {
+                        button(ui, None, tr("Rollback"), ButtonKind::Ghost)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(Action::Rollback(id.into()));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let profile = connections
-                        .profiles
-                        .iter()
-                        .find(|profile| Some(profile.id.as_str()) == connections.active);
-                    let name = profile.map_or(tr("Select connection"), |p| p.name.as_str());
-                    let name: String = name.chars().take(28).collect();
-                    ui.add_enabled_ui(running != Some(tab), |ui| {
-                        ComboBox::from_id_salt(("query connection", tab))
-                            .width(139.0)
-                            .selected_text(text(name, 13.0, palette().ink))
-                            .show_ui(ui, |ui| {
-                                if connections.profiles.is_empty()
-                                    && ui.button(tr("Add MySQL connection…")).clicked()
+            }
+            ui.separator();
+            if button(ui, Some(Icon::Format), tr("Format"), ButtonKind::Ghost)
+                .on_hover_text(tr("Ctrl+Shift+F · Format selection or entire tab"))
+                .clicked()
+            {
+                editor::format(&ctx, tab, query, &connections.settings.editor);
+            }
+            if button(ui, Some(Icon::Save), tr("Save SQL"), ButtonKind::Ghost)
+                .on_hover_text(tr("Ctrl+S · Save SQL file"))
+                .clicked()
+            {
+                actions.push(Action::SaveFile(false));
+            }
+            if button(ui, Some(Icon::Search), "", ButtonKind::Ghost)
+                .on_hover_text(tr("Find & replace (Ctrl+F / Ctrl+H)"))
+                .clicked()
+            {
+                actions.push(Action::Find);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Active Connection selector
+                let profile = connections
+                    .profiles
+                    .iter()
+                    .find(|profile| Some(profile.id.as_str()) == connections.active);
+                let name = profile.map_or(tr("Select connection"), |p| p.name.as_str());
+                let name: String = name.chars().take(24).collect();
+                ui.add_enabled_ui(running != Some(tab), |ui| {
+                    ComboBox::from_id_salt(("query connection", tab))
+                        .width(150.0)
+                        .selected_text(text(name, 12.5, palette().ink))
+                        .show_ui(ui, |ui| {
+                            if connections.profiles.is_empty()
+                                && ui.button(tr("Add MySQL connection…")).clicked()
+                            {
+                                actions.push(Action::ConnectionForm);
+                                ui.close();
+                            }
+                            for profile in connections.profiles {
+                                let online = connections
+                                    .sessions
+                                    .get(&profile.id)
+                                    .is_some_and(|s| s.info.is_some());
+                                let label = if online {
+                                    profile.name.clone()
+                                } else {
+                                    msg!("{} (offline)", "{}（离线）", profile.name)
+                                };
+                                if ui
+                                    .selectable_label(
+                                        connections.active == Some(profile.id.as_str()),
+                                        label,
+                                    )
+                                    .clicked()
                                 {
-                                    actions.push(Action::ConnectionForm);
+                                    actions.push(Action::Bind(profile.id.clone()));
                                     ui.close();
                                 }
-                                for profile in connections.profiles {
-                                    let online = connections
-                                        .sessions
-                                        .get(&profile.id)
-                                        .is_some_and(|s| s.info.is_some());
-                                    let label = if online {
-                                        profile.name.clone()
-                                    } else {
-                                        msg!("{} (offline)", "{}（离线）", profile.name)
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            connections.active == Some(profile.id.as_str()),
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(Action::Bind(profile.id.clone()));
-                                        ui.close();
+                            }
+                        });
+                });
+                dot(
+                    ui,
+                    if info.is_some() {
+                        profile
+                            .and_then(|p| env_color(p.environment))
+                            .unwrap_or(palette().accent)
+                    } else {
+                        palette().muted
+                    },
+                );
+
+                // Active Schema selector
+                if let (Some(profile_id), Some(session)) = (connections.active, session)
+                    && info.is_some()
+                {
+                    let schemas = match &session.schemas {
+                        Load::Ready(list) => list.as_slice(),
+                        _ => &[],
+                    };
+                    let current_schema =
+                        session.default_schema.as_deref().unwrap_or(tr("No schema"));
+                    let schema_display: String = current_schema.chars().take(20).collect();
+                    ui.add_enabled_ui(
+                        running.is_none() && !cancelling && !schemas.is_empty(),
+                        |ui| {
+                            ComboBox::from_id_salt(("query schema", tab))
+                                .width(132.0)
+                                .selected_text(text(schema_display, 12.5, palette().ink))
+                                .show_ui(ui, |ui| {
+                                    for schema in schemas {
+                                        if !connections.settings.system_schemas
+                                            && matches!(
+                                                schema.as_str(),
+                                                "information_schema"
+                                                    | "mysql"
+                                                    | "performance_schema"
+                                                    | "sys"
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                session.default_schema.as_deref()
+                                                    == Some(schema.as_str()),
+                                                schema,
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::UseSchema(
+                                                profile_id.to_owned(),
+                                                schema.clone(),
+                                            ));
+                                            ui.close();
+                                        }
                                     }
-                                }
-                            });
-                    });
-                    dot(
-                        ui,
-                        if info.is_some() {
-                            palette().accent
-                        } else {
-                            palette().muted
+                                });
                         },
                     );
-                });
+                    icon(ui, Icon::Database, 13.0, palette().muted);
+                }
+
+                // Auto-limit indicator pill
+                let limit_label = if connections.settings.results.auto_limit {
+                    msg!(
+                        "Limit {}",
+                        "上限 {}",
+                        connections.settings.results.query_rows
+                    )
+                } else {
+                    tr("No limit").to_owned()
+                };
+                if pill(
+                    ui,
+                    &limit_label,
+                    if connections.settings.results.auto_limit {
+                        palette().soft
+                    } else {
+                        palette().canvas
+                    },
+                    if connections.settings.results.auto_limit {
+                        palette().accent
+                    } else {
+                        palette().muted
+                    },
+                )
+                .on_hover_text(tr("Toggle server-side row limit for SELECT queries"))
+                .clicked()
+                {
+                    actions.push(Action::ToggleAutoLimit);
+                }
             });
         });
-    ui.add_space(7.0);
+    });
+    ui.painter().hline(
+        toolbar_resp.response.rect.x_range(),
+        toolbar_resp.response.rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
 
     let (editor_rect, result_rect) = query_split(
         ui,
@@ -335,15 +785,12 @@ fn query_view(
         &mut query.result_fraction,
         connections.settings.results.default_height,
     );
+
     let mut results = clipped_pane(ui, (tab, "results"), result_rect);
     CentralPanel::default()
-        .frame(
-            frame(palette().surface, 0, 0)
-                .stroke(Stroke::new(1.0_f32, palette().border))
-                .corner_radius(7),
-        )
+        .frame(frame(palette().surface, 0, 0))
         .show_inside(&mut results, |ui| {
-            frame(palette().surface, 11, 5).show(ui, |ui| {
+            let header_resp = frame(palette().canvas, 10, 3).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if pane_tab(ui, tr("Results"), !query.history).clicked() {
                         query.history = false;
@@ -351,21 +798,49 @@ fn query_view(
                     if pane_tab(ui, tr("History"), query.history).clicked() {
                         query.history = true;
                     }
+                    if !query.history
+                        && let Some(report) = &query.report
+                        && (report.outputs.len() > 1 || report.omitted_sets != 0)
+                    {
+                        ui.separator();
+                        for (index, output) in report.outputs.iter().enumerate() {
+                            let title = format!(
+                                "{} {}",
+                                if matches!(output, db::Output::Grid(_)) {
+                                    tr("Result")
+                                } else {
+                                    tr("Status")
+                                },
+                                index + 1
+                            );
+                            if pane_tab(ui, &title, query.selected_output == index).clicked() {
+                                query.selected_output = index;
+                            }
+                        }
+                        if report.omitted_sets > 0 {
+                            ui.label(text(
+                                msg!("+{} omitted", "+{} 已省略", report.omitted_sets),
+                                11.5,
+                                palette().muted,
+                            ));
+                        }
+                    }
                     if !query.history {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let has_rows = matches!(
-                                query
-                                    .report
-                                    .as_ref()
-                                    .and_then(|report| report.outputs.get(query.selected_output)),
-                                Some(db::Output::Grid(_))
-                            );
+                            let active_grid = query
+                                .report
+                                .as_ref()
+                                .and_then(|report| report.outputs.get(query.selected_output))
+                                .and_then(|output| match output {
+                                    db::Output::Grid(g) => Some(g),
+                                    _ => None,
+                                });
                             if running != Some(tab)
-                                && has_rows
+                                && active_grid.is_some()
                                 && button(
                                     ui,
                                     Some(Icon::Export),
-                                    tr("Export CSV…"),
+                                    tr("Export…"),
                                     ButtonKind::Outline,
                                 )
                                 .clicked()
@@ -375,15 +850,64 @@ fn query_view(
                             if let Some(report) = &query.report
                                 && running != Some(tab)
                             {
-                                ui.label(text(elapsed(report.elapsed), 12.0, palette().muted));
+                                ui.label(text(elapsed(report.elapsed), 11.5, palette().muted));
+                                if let Some(g) = active_grid {
+                                    ui.separator();
+                                    let sel =
+                                        query.selections.entry(query.selected_output).or_default();
+                                    let visible = sel.visible_rows(g.rows.len());
+                                    let summary = if !sel.filter.trim().is_empty() {
+                                        msg!("{} / {} rows", "{} / {} 行", visible, g.rows.len())
+                                    } else {
+                                        grid::row_summary(g)
+                                    };
+                                    ui.label(text(summary, 11.5, palette().muted));
+                                    ui.separator();
+                                    frame(palette().surface, 6, 1)
+                                        .corner_radius(4)
+                                        .stroke(Stroke::new(1.0_f32, palette().border))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                if !sel.filter.is_empty()
+                                                    && ui
+                                                        .add(
+                                                            Button::new(text(
+                                                                "×",
+                                                                12.0,
+                                                                palette().muted,
+                                                            ))
+                                                            .frame(false)
+                                                            .min_size(vec2(14.0, 14.0)),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    sel.filter.clear();
+                                                }
+                                                ui.add(
+                                                    TextEdit::singleline(&mut sel.filter)
+                                                        .frame(false)
+                                                        .hint_text(text(
+                                                            tr("Filter rows…"),
+                                                            11.5,
+                                                            palette().muted,
+                                                        ))
+                                                        .desired_width(115.0),
+                                                );
+                                            });
+                                        });
+                                }
                             }
                         });
                     }
                 });
             });
-            ui.separator();
+            ui.painter().hline(
+                header_resp.response.rect.x_range(),
+                header_resp.response.rect.bottom() - 0.5,
+                Stroke::new(1.0_f32, palette().border),
+            );
             if query.history {
-                history_view(ui, history, connections.profiles, actions);
+                history_view(ui, history, history_filter, connections.profiles, actions);
             } else if running == Some(tab) {
                 ui.add_space(15.0);
                 ui.horizontal(|ui| {
@@ -391,13 +915,13 @@ fn query_view(
                     ui.spinner();
                     ui.label(tr("Waiting for MySQL…"));
                 });
-            } else if let Some(report) = &query.report {
+            } else if query.report.is_some() {
+                let busy = running.is_some() || cancelling;
                 output_view(
                     ui,
                     tab,
-                    report,
-                    &mut query.selected_output,
-                    &mut query.selections,
+                    query,
+                    info.is_some() && !busy,
                     actions,
                     &connections.settings.results,
                 );
@@ -417,27 +941,8 @@ fn query_view(
 
     let mut editor_pane = clipped_pane(ui, (tab, "editor"), editor_rect);
     CentralPanel::default()
-        .frame(
-            frame(palette().surface, 0, 0)
-                .stroke(Stroke::new(1.0_f32, palette().border))
-                .corner_radius(7),
-        )
+        .frame(frame(palette().surface, 0, 0))
         .show_inside(&mut editor_pane, |ui| {
-            TopBottomPanel::bottom("editor status")
-                .exact_height(28.0)
-                .frame(frame(palette().surface, 11, 0))
-                .show_inside(ui, |ui| {
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        ui.label(text(
-                            msg!("Ln {line}, Col {column}", "第 {line} 行，第 {column} 列"),
-                            12.0,
-                            palette().muted,
-                        ));
-                        ui.separator();
-                        editor::status(ui, tab, query, connections.settings.editor.syntax_check);
-                    });
-                });
             editor::show(
                 ui,
                 tab,
@@ -452,9 +957,9 @@ fn query_view(
 
 fn query_split(ui: &mut Ui, tab: u64, saved: &mut Option<f32>, default: u8) -> (Rect, Rect) {
     let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-    let gap = 9.0_f32.min(bounds.height());
+    let gap = 6.0_f32.min(bounds.height());
     let usable = (bounds.height() - gap).max(1.0);
-    let min = 130.0_f32.min(usable * 0.5);
+    let min = 110.0_f32.min(usable * 0.5);
     let max = usable - min;
     let mut height = (saved.unwrap_or(f32::from(default) / 100.0) * usable).clamp(min, max);
     let handle = Rect::from_min_size(
@@ -474,15 +979,28 @@ fn query_split(ui: &mut Ui, tab: u64, saved: &mut Option<f32>, default: u8) -> (
     }
     let result_top = bounds.bottom() - height;
     let editor_bottom = result_top - gap;
-    ui.painter().hline(
+    let mid_y = editor_bottom + gap * 0.5;
+    let painter = ui.painter();
+    painter.rect_filled(handle, 0, palette().canvas);
+    painter.hline(
+        bounds.x_range(),
+        editor_bottom + 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+    painter.hline(
+        bounds.x_range(),
+        result_top - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+    painter.hline(
         Rangef::new(bounds.center().x - 15.0, bounds.center().x + 15.0),
-        editor_bottom + gap * 0.5,
+        mid_y,
         Stroke::new(
             2.0_f32,
             if response.hovered() || response.dragged() {
                 palette().accent
             } else {
-                palette().border
+                palette().muted
             },
         ),
     );
@@ -501,7 +1019,7 @@ fn clipped_pane(ui: &mut Ui, id: impl std::hash::Hash, rect: Rect) -> Ui {
 fn pane_tab(ui: &mut Ui, name: &str, selected: bool) -> Response {
     let label = text(
         name,
-        13.0,
+        12.5,
         if selected {
             palette().accent
         } else {
@@ -516,13 +1034,14 @@ fn pane_tab(ui: &mut Ui, name: &str, selected: bool) -> Response {
                 Color32::TRANSPARENT
             })
             .stroke(Stroke::NONE)
-            .corner_radius(5),
+            .corner_radius(4),
     )
 }
 
 fn history_view(
     ui: &mut Ui,
     history: &VecDeque<History>,
+    history_filter: &mut String,
     profiles: &[Profile],
     actions: &mut Vec<Action>,
 ) {
@@ -535,21 +1054,48 @@ fn history_view(
         );
         return;
     }
+    let bar = frame(palette().canvas, 10, 4).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Search, 13.0, palette().muted);
+            ui.add(
+                TextEdit::singleline(history_filter)
+                    .hint_text(tr("Filter query history…"))
+                    .desired_width(240.0),
+            );
+            if !history_filter.is_empty()
+                && button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                    .on_hover_text(tr("Clear filter"))
+                    .clicked()
+            {
+                history_filter.clear();
+            }
+        });
+    });
+    ui.painter().hline(
+        bar.response.rect.x_range(),
+        bar.response.rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+    let needle = history_filter.trim().to_lowercase();
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let mut visible = 0usize;
             for (index, row) in history.iter().enumerate() {
+                if !needle.is_empty()
+                    && !row.sql.to_lowercase().contains(&needle)
+                    && !row.connection.to_lowercase().contains(&needle)
+                {
+                    continue;
+                }
+                let bg = if visible.is_multiple_of(2) {
+                    palette().surface
+                } else {
+                    palette().stripe
+                };
+                visible += 1;
                 ui.push_id(index, |ui| {
-                    frame(
-                        if index % 2 == 0 {
-                            palette().surface
-                        } else {
-                            palette().canvas
-                        },
-                        12,
-                        5,
-                    )
-                    .show(ui, |ui| {
+                    frame(bg, 12, 4).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             dot(
                                 ui,
@@ -564,20 +1110,22 @@ fn history_view(
                                 .lines()
                                 .find(|line| !line.trim().is_empty())
                                 .unwrap_or(tr("SQL query"));
-                            let width = (ui.available_width() - 248.0).max(110.0);
+                            let width = (ui.available_width() - 310.0).max(110.0);
                             ui.add_sized(
-                                [width, 25.0],
-                                Label::new(text(label, 13.0, palette().ink).monospace()).truncate(),
-                            );
+                                [width, 22.0],
+                                Label::new(text(label, 12.5, palette().ink).monospace()).truncate(),
+                            )
+                            .on_hover_text(&row.sql);
                             ui.add_sized(
-                                [100.0, 25.0],
-                                Label::new(text(&row.connection, 12.0, palette().muted)).truncate(),
+                                [95.0, 22.0],
+                                Label::new(text(&row.connection, 11.5, palette().muted)).truncate(),
                             );
-                            ui.label(text(elapsed(row.elapsed), 12.0, palette().muted));
+                            ui.label(text(elapsed(row.elapsed), 11.5, palette().muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if row.reopen
                                     && profiles.iter().any(|p| p.id == row.profile_id)
                                     && button(ui, Some(Icon::Open), tr("Open"), ButtonKind::Ghost)
+                                        .on_hover_text(tr("Open in a new tab"))
                                         .clicked()
                                 {
                                     actions.push(Action::QueryWith(
@@ -585,10 +1133,31 @@ fn history_view(
                                         row.sql.clone(),
                                     ));
                                 }
+                                if row.reopen
+                                    && button(ui, None, tr("Insert"), ButtonKind::Ghost)
+                                        .on_hover_text(tr("Load into current tab"))
+                                        .clicked()
+                                {
+                                    actions.push(Action::InsertSql(row.sql.clone()));
+                                }
+                                if button(ui, Some(Icon::Copy), "", ButtonKind::Ghost)
+                                    .on_hover_text(tr("Copy"))
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(row.sql.clone());
+                                }
                             });
                         });
                     });
                 });
+            }
+            if visible == 0 {
+                empty(
+                    ui,
+                    Icon::Search,
+                    tr("No matching history"),
+                    tr("Try a different search keyword."),
+                );
             }
         });
 }
@@ -596,76 +1165,338 @@ fn history_view(
 fn output_view(
     ui: &mut Ui,
     tab: u64,
-    report: &db::RunReport,
-    selected: &mut usize,
-    selections: &mut HashMap<usize, grid::Selection>,
+    query: &mut Query,
+    can_query: bool,
     actions: &mut Vec<Action>,
     settings: &Results,
 ) {
+    let Some(report) = &query.report else {
+        return;
+    };
+    let selected = query.selected_output;
     if let Some(error) = &report.failure {
-        frame(palette().error_bg, 12, 7).show(ui, |ui| {
-            ui.add_sized(
-                [ui.available_width(), 22.0],
-                Label::new(text(&error.message, 13.0, palette().error)).truncate(),
-            )
-            .on_hover_text(&error.message);
+        let resp = frame(palette().error_bg, 12, 7).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let text_width = (ui.available_width() - 36.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            Label::new(text(&error.message, 12.5, palette().error))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    if button(ui, Some(Icon::Copy), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("Copy error"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(error.message.clone());
+                    }
+                });
+            });
         });
+        ui.painter().hline(
+            resp.response.rect.x_range(),
+            resp.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, palette().border),
+        );
     }
-    if report.outputs.len() > 1 || report.omitted_sets != 0 {
-        frame(palette().canvas, 10, 3).show(ui, |ui| {
-            ScrollArea::horizontal()
-                .id_salt(("output tabs", tab))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (index, output) in report.outputs.iter().enumerate() {
-                            let title = format!(
-                                "{} {}",
-                                if matches!(output, db::Output::Grid(_)) {
-                                    tr("Result")
-                                } else {
-                                    tr("Status")
-                                },
-                                index + 1
-                            );
-                            if pane_tab(ui, &title, *selected == index).clicked() {
-                                *selected = index;
+    match report.outputs.get(selected) {
+        Some(db::Output::Grid(grid)) => {
+            let selection = query.selections.entry(selected).or_default();
+            selection.ensure_view(grid);
+            let server_paging = report
+                .server_page
+                .filter(|_| selected == 0 && query.last_executed_sql.is_some());
+            let paging = match server_paging {
+                Some((page, page_size)) => grid::GridPaging {
+                    row_offset: page.saturating_mul(page_size),
+                    server_paged: true,
+                },
+                None => grid::GridPaging::default(),
+            };
+
+            let bar_height = 30.0;
+            TopBottomPanel::bottom(Id::new((tab, selected, "result pagination")))
+                .exact_height(bar_height)
+                .frame(frame(palette().canvas, 10, 2))
+                .show_inside(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().hline(
+                        r.x_range(),
+                        r.top() + 0.5,
+                        Stroke::new(1.0_f32, palette().border),
+                    );
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if let Some((page, page_size)) = server_paging {
+                            let can_prev = can_query && page > 0;
+                            let can_next = can_query && grid.more_rows;
+                            let total_pages = query
+                                .total_row_count
+                                .map(|total| (total as usize).div_ceil(page_size.max(1)).max(1));
+
+                            if ui
+                                .add_enabled_ui(can_prev, |ui| {
+                                    button(ui, None, "|<", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("First page"))
+                                .clicked()
+                            {
+                                actions.push(Action::QueryPage {
+                                    tab,
+                                    page: 0,
+                                    page_size,
+                                });
                             }
-                        }
-                        if report.omitted_sets > 0 {
+                            if ui
+                                .add_enabled_ui(can_prev, |ui| {
+                                    button(ui, None, "<", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("Previous page"))
+                                .clicked()
+                            {
+                                actions.push(Action::QueryPage {
+                                    tab,
+                                    page: page.saturating_sub(1),
+                                    page_size,
+                                });
+                            }
+                            let page_label = match total_pages {
+                                Some(tp) => msg!("Page {} / {}", "第 {} / {} 页", page + 1, tp),
+                                None => msg!("Page {}", "第 {} 页", page + 1),
+                            };
+                            ui.label(text(page_label, 12.0, palette().ink));
+                            if ui
+                                .add_enabled_ui(can_next, |ui| {
+                                    button(ui, None, ">", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("Next page"))
+                                .clicked()
+                            {
+                                actions.push(Action::QueryPage {
+                                    tab,
+                                    page: page + 1,
+                                    page_size,
+                                });
+                            }
+                            if let Some(tp) = total_pages {
+                                let can_last = can_query && page + 1 < tp;
+                                if ui
+                                    .add_enabled_ui(can_last, |ui| {
+                                        button(ui, None, ">|", ButtonKind::Ghost)
+                                    })
+                                    .inner
+                                    .on_hover_text(tr("Last page"))
+                                    .clicked()
+                                {
+                                    actions.push(Action::QueryPage {
+                                        tab,
+                                        page: tp.saturating_sub(1),
+                                        page_size,
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            let jump_resp = ui.add(
+                                TextEdit::singleline(&mut query.page_jump)
+                                    .hint_text(tr("Go"))
+                                    .desired_width(38.0),
+                            );
+                            if jump_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                && can_query
+                                && let Ok(target) = query.page_jump.trim().parse::<usize>()
+                                && target >= 1
+                            {
+                                let max_p = total_pages.unwrap_or(usize::MAX);
+                                let target_idx = target.min(max_p).saturating_sub(1);
+                                query.page_jump.clear();
+                                actions.push(Action::QueryPage {
+                                    tab,
+                                    page: target_idx,
+                                    page_size,
+                                });
+                            }
+                            ui.separator();
+                            ui.label(text(tr("Per page"), 11.5, palette().muted));
+                            let mut chosen = page_size;
+                            ComboBox::from_id_salt(("server page size", tab, selected))
+                                .width(66.0)
+                                .selected_text(format!("{chosen}"))
+                                .show_ui(ui, |ui| {
+                                    for sz in [50usize, 100, 200, 500, 1000] {
+                                        ui.selectable_value(&mut chosen, sz, format!("{sz}"));
+                                    }
+                                });
+                            if chosen != page_size && can_query {
+                                actions.push(Action::QueryPage {
+                                    tab,
+                                    page: 0,
+                                    page_size: chosen,
+                                });
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if query.counting_rows {
+                                    ui.spinner();
+                                    ui.label(text(tr("Counting…"), 11.5, palette().muted));
+                                } else if grid.more_rows && query.total_row_count.is_none() {
+                                    if ui
+                                        .add_enabled_ui(can_query, |ui| {
+                                            button(ui, None, tr("Count total"), ButtonKind::Ghost)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(Action::CountQueryRows(tab));
+                                    }
+                                    ui.separator();
+                                }
+                                let range_text = if grid.rows.is_empty() {
+                                    tr("0 rows").to_owned()
+                                } else {
+                                    let start = page * page_size + 1;
+                                    let end = page * page_size + grid.rows.len();
+                                    if let Some(total) = query.total_row_count {
+                                        msg!(
+                                            "Rows {start}–{end} of {total}",
+                                            "第 {start}–{end} 行 · 共 {total} 行"
+                                        )
+                                    } else if grid.more_rows {
+                                        msg!(
+                                            "Rows {start}–{end} (more available)",
+                                            "第 {start}–{end} 行（还有更多）"
+                                        )
+                                    } else {
+                                        msg!("Rows {start}–{end}", "第 {start}–{end} 行")
+                                    }
+                                };
+                                ui.label(text(range_text, 11.5, palette().muted));
+                            });
+                        } else {
+                            let total_visible = selection.visible_rows(grid.rows.len());
+                            let (page, total_pages, start, end) =
+                                selection.client_page_bounds(total_visible, settings.page_size);
+                            let can_prev = page > 0;
+                            let can_next = page + 1 < total_pages;
+
+                            if ui
+                                .add_enabled_ui(can_prev, |ui| {
+                                    button(ui, None, "|<", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("First page"))
+                                .clicked()
+                            {
+                                selection.set_page(0);
+                            }
+                            if ui
+                                .add_enabled_ui(can_prev, |ui| {
+                                    button(ui, None, "<", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("Previous page"))
+                                .clicked()
+                            {
+                                selection.set_page(page.saturating_sub(1));
+                            }
                             ui.label(text(
-                                msg!(
-                                    "{} more result sets omitted",
-                                    "已省略另外 {} 个结果集",
-                                    report.omitted_sets
-                                ),
+                                msg!("Page {} / {}", "第 {} / {} 页", page + 1, total_pages),
                                 12.0,
-                                palette().muted,
+                                palette().ink,
                             ));
+                            if ui
+                                .add_enabled_ui(can_next, |ui| {
+                                    button(ui, None, ">", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("Next page"))
+                                .clicked()
+                            {
+                                selection.set_page(page + 1);
+                            }
+                            if ui
+                                .add_enabled_ui(can_next, |ui| {
+                                    button(ui, None, ">|", ButtonKind::Ghost)
+                                })
+                                .inner
+                                .on_hover_text(tr("Last page"))
+                                .clicked()
+                            {
+                                selection.set_page(total_pages.saturating_sub(1));
+                            }
+                            ui.separator();
+                            ui.label(text(tr("Per page"), 11.5, palette().muted));
+                            let current_sz = selection.effective_page_size(settings.page_size);
+                            let mut chosen = current_sz;
+                            let selected_label = if chosen == 0 {
+                                tr("All").to_owned()
+                            } else {
+                                format!("{chosen}")
+                            };
+                            ComboBox::from_id_salt(("client page size", tab, selected))
+                                .width(66.0)
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for sz in [50usize, 100, 200, 500, 1000] {
+                                        ui.selectable_value(&mut chosen, sz, format!("{sz}"));
+                                    }
+                                    ui.selectable_value(&mut chosen, 0, tr("All"));
+                                });
+                            if chosen != current_sz {
+                                selection.page_size = Some(chosen);
+                                selection.set_page(0);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let range_text = if total_visible == 0 {
+                                    tr("0 rows").to_owned()
+                                } else {
+                                    msg!(
+                                        "Rows {}–{} of {total_visible}",
+                                        "第 {}–{} 行 · 共 {total_visible} 行",
+                                        start + 1,
+                                        end
+                                    )
+                                };
+                                ui.label(text(range_text, 11.5, palette().muted));
+                            });
                         }
                     });
                 });
-        });
-    }
-    match report.outputs.get(*selected) {
-        Some(db::Output::Grid(grid)) => grid::show(
-            ui,
-            (tab, *selected),
-            grid,
-            selections.entry(*selected).or_default(),
-            actions,
-            settings,
-        ),
+
+            CentralPanel::default()
+                .frame(frame(palette().surface, 0, 0))
+                .show_inside(ui, |ui| {
+                    grid::show(
+                        ui,
+                        (tab, selected),
+                        grid,
+                        selection,
+                        paging,
+                        actions,
+                        settings,
+                    );
+                });
+        }
         Some(db::Output::Status {
             affected,
             warnings,
             insert_id,
             info,
         }) => {
-            frame(palette().surface, 15, 13).show(ui, |ui| {
+            frame(palette().surface, 16, 14).show(ui, |ui| {
                 ui.label(
                     text(
                         msg!("{affected} rows affected", "影响 {affected} 行"),
-                        16.0,
+                        15.0,
                         palette().ink,
                     )
                     .strong(),
@@ -673,19 +1504,19 @@ fn output_view(
                 if *warnings > 0 {
                     ui.label(text(
                         msg!("{warnings} server warnings", "服务器返回 {warnings} 条警告"),
-                        13.0,
-                        palette().muted,
+                        12.5,
+                        palette().warn,
                     ));
                 }
                 if let Some(id) = insert_id {
                     ui.label(text(
                         msg!("Last insert ID · {id}", "最后插入的 ID · {id}"),
-                        13.0,
+                        12.5,
                         palette().muted,
                     ));
                 }
                 if !info.is_empty() {
-                    ui.label(text(info, 13.0, palette().muted));
+                    ui.label(text(info, 12.5, palette().muted));
                 }
             });
         }
@@ -693,87 +1524,243 @@ fn output_view(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspector_view(
     ui: &mut Ui,
     tab: u64,
     inspector: &mut Inspector,
     session: Option<&Session>,
+    read_only: bool,
     actions: &mut Vec<Action>,
     settings: &Preferences,
 ) {
     let online = session.is_some_and(|s| s.info.is_some());
+    let busy = session.is_some_and(|s| s.running.is_some() || s.cancelling);
     let object = &inspector.object;
     let symbol = object_icon(object.kind);
-    frame(palette().surface, 15, 11)
-        .corner_radius(7)
-        .stroke(Stroke::new(1.0_f32, palette().border))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icon(ui, symbol, 23.0, palette().accent);
-                ui.add(
-                    Label::new(
-                        text(
-                            format!("{}.{}", object.schema, object.name),
-                            19.0,
-                            palette().ink,
-                        )
-                        .strong(),
+    let header_resp = frame(palette().canvas, 12, 5).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            icon(ui, symbol, 16.0, palette().accent);
+            ui.add(
+                Label::new(
+                    text(
+                        format!("{}.{}", object.schema, object.name),
+                        14.0,
+                        palette().ink,
                     )
-                    .truncate(),
+                    .strong(),
                 )
-                .on_hover_text(format!(
-                    "{} {}",
-                    tr(object.kind.keyword()),
-                    object.qualified()
-                ));
-            });
-            ui.add_space(7.0);
-            ui.horizontal(|ui| {
-                for (kind, name) in [
-                    (db::Inspection::Columns, tr("Columns")),
-                    (db::Inspection::Data, tr("Data preview")),
-                    (db::Inspection::Definition, tr("Definition")),
-                ] {
-                    if kind.supported_by(object.kind)
-                        && pane_tab(ui, name, inspector.kind == kind).clicked()
-                    {
-                        actions.push(Action::Inspect(kind, false));
-                    }
+                .truncate(),
+            )
+            .on_hover_text(format!(
+                "{} {}",
+                tr(object.kind.keyword()),
+                object.qualified()
+            ));
+            ui.separator();
+            for (kind, name) in [
+                (db::Inspection::Columns, tr("Columns")),
+                (db::Inspection::Data, tr("Data preview")),
+                (db::Inspection::Indexes, tr("Indexes")),
+                (db::Inspection::ForeignKeys, tr("Foreign keys")),
+                (db::Inspection::Triggers, tr("Triggers")),
+                (db::Inspection::Stats, tr("Info")),
+                (db::Inspection::Definition, tr("Definition")),
+            ] {
+                if kind.supported_by(object.kind)
+                    && pane_tab(ui, name, inspector.kind == kind).clicked()
+                {
+                    actions.push(Action::Inspect(kind, false));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_export =
-                        matches!(inspector.results.get(&inspector.kind), Some(Load::Ready(_)))
-                            && inspector.kind != db::Inspection::Definition;
-                    if can_export
-                        && button(
-                            ui,
-                            Some(Icon::Export),
-                            tr("Export CSV…"),
-                            ButtonKind::Outline,
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::Export);
-                    }
-                    if ui
-                        .add_enabled_ui(online, |ui| {
-                            button(ui, Some(Icon::Refresh), tr("Refresh"), ButtonKind::Ghost)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(Action::Inspect(inspector.kind, true));
-                    }
-                });
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_export =
+                    matches!(inspector.results.get(&inspector.kind), Some(Load::Ready(_)))
+                        && inspector.kind != db::Inspection::Definition;
+                if can_export
+                    && button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Outline).clicked()
+                {
+                    actions.push(Action::Export);
+                }
+                if inspector.kind == db::Inspection::Definition
+                    && let Some(Load::Ready(grid)) = inspector.results.get(&inspector.kind)
+                    && let Some(definition) = object.kind.definition(grid)
+                    && button(
+                        ui,
+                        Some(Icon::Copy),
+                        tr("Copy definition"),
+                        ButtonKind::Outline,
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(definition.text().to_owned());
+                }
+                if ui
+                    .add_enabled_ui(online, |ui| {
+                        button(ui, Some(Icon::Refresh), tr("Refresh"), ButtonKind::Ghost)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(Action::Inspect(inspector.kind, true));
+                }
             });
         });
-    ui.add_space(7.0);
+    });
+    ui.painter().hline(
+        header_resp.response.rect.x_range(),
+        header_resp.response.rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+
+    let editable_table = inspector.kind == db::Inspection::Data
+        && object.kind == db::ObjectKind::Table
+        && online
+        && !read_only;
+
+    if inspector.kind == db::Inspection::Data {
+        let data_bar = frame(palette().surface, 10, 4).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(text("WHERE", 11.5, palette().muted).monospace());
+                let filter_resp = ui.add(
+                    TextEdit::singleline(&mut inspector.data_filter)
+                        .hint_text(tr("e.g. id > 100"))
+                        .desired_width(180.0),
+                );
+                ui.label(text("ORDER BY", 11.5, palette().muted).monospace());
+                let order_resp = ui.add(
+                    TextEdit::singleline(&mut inspector.data_order)
+                        .hint_text(tr("e.g. id DESC"))
+                        .desired_width(130.0),
+                );
+                let enter = (filter_resp.lost_focus() || order_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                if (button(ui, None, tr("Apply"), ButtonKind::Outline).clicked() || enter) && online
+                {
+                    inspector.data_page = 0;
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+                if (!inspector.data_filter.is_empty() || !inspector.data_order.is_empty())
+                    && button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("Clear filter"))
+                        .clicked()
+                {
+                    inspector.data_filter.clear();
+                    inspector.data_order.clear();
+                    inspector.data_page = 0;
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+
+                ui.separator();
+                let page_size = inspector
+                    .data_page_size
+                    .unwrap_or(settings.results.preview_rows);
+                let loaded_rows = match inspector.results.get(&db::Inspection::Data) {
+                    Some(Load::Ready(g)) => g.rows.len(),
+                    _ => 0,
+                };
+                let can_prev = online && inspector.data_page > 0;
+                let can_next = online && loaded_rows >= page_size;
+                if ui
+                    .add_enabled_ui(can_prev, |ui| button(ui, None, "|<", ButtonKind::Ghost))
+                    .inner
+                    .on_hover_text(tr("First page"))
+                    .clicked()
+                {
+                    inspector.data_page = 0;
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+                if ui
+                    .add_enabled_ui(can_prev, |ui| {
+                        button(ui, None, tr("Prev"), ButtonKind::Ghost)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    inspector.data_page = inspector.data_page.saturating_sub(1);
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+                ui.label(text(
+                    msg!("Page {}", "第 {} 页", inspector.data_page + 1),
+                    11.5,
+                    palette().muted,
+                ));
+                if ui
+                    .add_enabled_ui(can_next, |ui| {
+                        button(ui, None, tr("Next"), ButtonKind::Ghost)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    inspector.data_page += 1;
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+                let mut chosen = page_size;
+                ComboBox::from_id_salt(("preview page size", tab))
+                    .width(66.0)
+                    .selected_text(format!("{chosen}"))
+                    .show_ui(ui, |ui| {
+                        for sz in [50usize, 100, 200, 500, 1000] {
+                            ui.selectable_value(&mut chosen, sz, format!("{sz}"));
+                        }
+                    });
+                if chosen != page_size && online {
+                    inspector.data_page_size = Some(chosen);
+                    inspector.data_page = 0;
+                    inspector.edits.clear();
+                    actions.push(Action::Inspect(db::Inspection::Data, true));
+                }
+
+                if editable_table
+                    && let Some(Load::Ready(_)) = inspector.results.get(&db::Inspection::Data)
+                {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !inspector.edits.is_empty() {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    button(
+                                        ui,
+                                        None,
+                                        &msg!(
+                                            "Apply ({})",
+                                            "提交 ({})",
+                                            inspector.edits.change_count()
+                                        ),
+                                        ButtonKind::Primary,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                actions.push(Action::ReviewTableEdits);
+                            }
+                            if button(ui, None, tr("Discard"), ButtonKind::Ghost).clicked() {
+                                inspector.edits.clear();
+                            }
+                        }
+                        if button(ui, Some(Icon::Plus), tr("Add row"), ButtonKind::Outline)
+                            .clicked()
+                        {
+                            actions.push(Action::AddTableRow);
+                        }
+                    });
+                }
+            });
+        });
+        ui.painter().hline(
+            data_bar.response.rect.x_range(),
+            data_bar.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, palette().border),
+        );
+    }
+
     CentralPanel::default()
-        .frame(
-            frame(palette().surface, 0, 0)
-                .corner_radius(7)
-                .stroke(Stroke::new(1.0_f32, palette().border)),
-        )
+        .frame(frame(palette().surface, 0, 0))
         .show_inside(ui, |ui| match inspector.results.get(&inspector.kind) {
             Some(Load::Ready(grid)) if inspector.kind == db::Inspection::Definition => {
                 let Some(definition) = object.kind.definition(grid) else {
@@ -785,34 +1772,37 @@ fn inspector_view(
                     );
                     return;
                 };
-                let sql = definition.text();
-                frame(palette().surface, 12, 6).show(ui, |ui| {
-                    if button(
-                        ui,
-                        Some(Icon::Copy),
-                        tr("Copy definition"),
-                        ButtonKind::Outline,
-                    )
-                    .clicked()
-                    {
-                        ui.ctx().copy_text(sql.to_owned());
-                    }
-                    if matches!(definition, db::Cell::Truncated(_)) {
+                if matches!(definition, db::Cell::Truncated(_)) {
+                    frame(palette().warn_bg, 12, 4).show(ui, |ui| {
                         ui.label(text(
                             tr("The server definition exceeded the display limit."),
-                            13.0,
-                            palette().muted,
+                            12.0,
+                            palette().warn,
                         ));
-                    }
-                });
-                editor::show_definition(ui, tab, sql, &settings.editor);
+                    });
+                }
+                editor::show_definition(ui, tab, definition.text(), &settings.editor);
             }
             Some(Load::Ready(grid)) => {
-                grid::show(
+                let page_size = inspector
+                    .data_page_size
+                    .unwrap_or(settings.results.preview_rows);
+                let paging = if inspector.kind == db::Inspection::Data {
+                    grid::GridPaging {
+                        row_offset: inspector.data_page.saturating_mul(page_size),
+                        server_paged: true,
+                    }
+                } else {
+                    grid::GridPaging::default()
+                };
+                grid::show_with_edits(
                     ui,
                     (tab, inspector.kind),
                     grid,
                     inspector.selections.entry(inspector.kind).or_default(),
+                    paging,
+                    editable_table.then_some(&inspector.edits),
+                    editable_table,
                     actions,
                     &settings.results,
                 );
@@ -827,7 +1817,7 @@ fn inspector_view(
             }
             Some(Load::Error(error)) => {
                 frame(palette().surface, 15, 12).show(ui, |ui| {
-                    ui.label(text(error, 14.0, palette().error));
+                    ui.label(text(error, 13.5, palette().error));
                 });
             }
             None => empty(
@@ -861,15 +1851,18 @@ mod tests {
         db::RunReport {
             outputs: vec![db::Output::Grid(db::Grid {
                 columns: vec!["Sample".into()],
+                column_meta: Vec::new(),
                 rows: (0..rows)
                     .map(|_| vec![db::Cell::Text("value".into())])
                     .collect(),
                 total_rows: rows,
                 truncated_cells: false,
+                more_rows: false,
             })],
             failure: None,
             elapsed: Duration::ZERO,
             omitted_sets: 0,
+            server_page: None,
         }
     }
 
@@ -893,6 +1886,7 @@ mod tests {
         settings.editor.syntax_check = false;
         let mut query = Query {
             sql: "SELECT 1;".into(),
+            last_executed_sql: None,
             path: None,
             dirty: false,
             report: Some(report(2_000)),
@@ -901,6 +1895,11 @@ mod tests {
             result_fraction: None,
             assist: Box::default(),
             selections: HashMap::new(),
+            server_page: 0,
+            server_page_size: None,
+            total_row_count: None,
+            counting_rows: false,
+            page_jump: String::new(),
         };
         let pointer = |pos, pressed| Event::PointerButton {
             pos,
@@ -917,6 +1916,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
+                        let mut history_filter = String::new();
                         query_view(
                             ui,
                             1,
@@ -928,6 +1928,7 @@ mod tests {
                                 settings: &settings,
                             },
                             &VecDeque::new(),
+                            &mut history_filter,
                             false,
                             &mut vec![],
                         );

@@ -2,7 +2,7 @@ use super::locale::tr;
 use super::{Load, Session, request_objects};
 use crate::{
     db::{Browse, ObjectKind},
-    sql::completion::{Choice, Choices, Context, Position},
+    sql::completion::{Choice, ChoiceKind, Choices, Context, Position},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -59,9 +59,10 @@ struct Catalog<'a> {
 impl Catalog<'_> {
     fn columns(&mut self, schema: &str, table: &str, qualify: Option<&str>) {
         match self.session.columns.get(&(schema.into(), table.into())) {
-            Some(Load::Ready(names)) => {
-                for name in names {
-                    self.choices.identifier(name, tr("Column"), qualify);
+            Some(Load::Ready(columns)) => {
+                for col in columns {
+                    self.choices
+                        .identifier(&col.name, ChoiceKind::Column, qualify);
                 }
             }
             Some(Load::Error(error)) => self.matches.status = Some(error.clone()),
@@ -84,15 +85,15 @@ impl Catalog<'_> {
             .and_then(|g| g.objects.as_ref());
         match data {
             Some(Load::Ready(objects)) => {
-                let label = match kind {
-                    ObjectKind::Function => tr("Function"),
-                    ObjectKind::Procedure => tr("Procedure"),
-                    ObjectKind::View => tr("View"),
-                    _ => tr("Table"),
+                let kind = match kind {
+                    ObjectKind::Function => ChoiceKind::Function,
+                    ObjectKind::Procedure => ChoiceKind::Procedure,
+                    ObjectKind::View => ChoiceKind::View,
+                    _ => ChoiceKind::Table,
                 };
                 for object in objects {
                     self.choices
-                        .identifier(&object.name, label, qualify.then_some(schema));
+                        .identifier(&object.name, kind, qualify.then_some(schema));
                 }
             }
             Some(Load::Loading) => self.matches.status = Some(tr("Loading names…").into()),
@@ -164,7 +165,7 @@ pub(super) fn complete(context: &Context, session: Option<&Session>) -> Matches 
         }
     } else if context.position != Position::Variable {
         for schema in schemas {
-            catalog.choices.identifier(schema, tr("Schema"), None);
+            catalog.choices.identifier(schema, ChoiceKind::Schema, None);
         }
         if context.position == Position::Schema {
             catalog.matches.items = catalog.choices.finish();

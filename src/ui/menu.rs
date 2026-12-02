@@ -59,18 +59,31 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         }
     });
     let (height, fill, padding) = if cfg!(windows) {
-        (
-            36.0,
-            palette().surface.lerp_to_gamma(palette().soft, 0.45),
-            0,
-        )
+        (34.0, palette().canvas, 0)
     } else {
-        (33.0, palette().surface, 17)
+        (32.0, palette().canvas, 14)
+    };
+    #[cfg(windows)]
+    let title_hint = {
+        let profile = tab
+            .and_then(|t| t.profile.as_deref())
+            .and_then(|id| app.get_profile(id));
+        match (profile, session.and_then(|s| s.default_schema.as_deref())) {
+            (Some(p), Some(schema)) => format!("Dockline SQL  ·  {} / {}", p.name, schema),
+            (Some(p), None) => format!("Dockline SQL  ·  {}", p.name),
+            (None, _) => "Dockline SQL".to_owned(),
+        }
     };
     TopBottomPanel::top("application menu")
         .exact_height(height)
-        .frame(frame(fill, padding, 0))
+        .frame(frame(fill, padding, 0).stroke(Stroke::NONE))
         .show(ctx, |ui| {
+            let panel_rect = ui.max_rect();
+            ui.painter().hline(
+                panel_rect.x_range(),
+                panel_rect.bottom() - 0.5,
+                Stroke::new(1.0_f32, palette().border),
+            );
             #[cfg(windows)]
             let (mut menu, compact) = chrome::layout(ui, app.settings.sidebar, actions);
             #[cfg(windows)]
@@ -126,7 +139,7 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                         item(
                             ui,
                             actions,
-                            tr("Export CSV…"),
+                            tr("Export results…"),
                             "",
                             can_export,
                             Action::Export,
@@ -169,6 +182,22 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             "Ctrl+F",
                             enabled,
                             Action::Find,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Replace in SQL…"),
+                            "Ctrl+H",
+                            enabled,
+                            Action::Replace,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Toggle line comment"),
+                            "Ctrl+/",
+                            enabled,
+                            Action::EditSql(editor::Command::ToggleComment),
                         );
                         item(
                             ui,
@@ -262,10 +291,26 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                         item(
                             ui,
                             actions,
-                            tr("Execute SQL"),
+                            tr("Run current statement"),
                             "Ctrl+Enter",
                             can_run,
                             Action::Run,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Run entire script"),
+                            "Ctrl+Shift+Enter",
+                            can_run,
+                            Action::RunAll,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("EXPLAIN statement"),
+                            "Ctrl+E",
+                            can_run,
+                            Action::Explain,
                         );
                         if let Some(profile) = tab.and_then(|t| t.profile.clone()) {
                             let can_stop = session.is_some_and(|s| {
@@ -279,7 +324,24 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 tr("Cancel query"),
                                 "",
                                 can_stop,
-                                Action::Cancel(profile),
+                                Action::Cancel(profile.clone()),
+                            );
+                            ui.separator();
+                            item(
+                                ui,
+                                actions,
+                                tr("Commit transaction"),
+                                "",
+                                connected && !busy,
+                                Action::Commit(profile.clone()),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Rollback transaction"),
+                                "",
+                                connected && !busy,
+                                Action::Rollback(profile),
                             );
                         }
                     });
@@ -343,6 +405,39 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             item(
                                 ui,
                                 actions,
+                                tr("Active sessions (PROCESSLIST)"),
+                                "",
+                                connected && !busy,
+                                Action::RunDiagnostic(
+                                    profile.clone(),
+                                    "SHOW FULL PROCESSLIST;".into(),
+                                ),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Server variables"),
+                                "",
+                                connected && !busy,
+                                Action::RunDiagnostic(
+                                    profile.clone(),
+                                    "SHOW GLOBAL VARIABLES;".into(),
+                                ),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Server status"),
+                                "",
+                                connected && !busy,
+                                Action::RunDiagnostic(
+                                    profile.clone(),
+                                    "SHOW GLOBAL STATUS;".into(),
+                                ),
+                            );
+                            item(
+                                ui,
+                                actions,
                                 tr("Disconnect"),
                                 "",
                                 connected && !busy,
@@ -398,9 +493,26 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             true,
                             Action::Shortcuts,
                         );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
+                            tr("Check for updates…"),
+                            "",
+                            true,
+                            Action::CheckUpdates,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("About Dockline SQL"),
+                            "",
+                            true,
+                            Action::About,
+                        );
                     });
                     #[cfg(windows)]
-                    chrome::drag_area(ui);
+                    chrome::drag_area(ui, &title_hint);
                 });
         });
 }

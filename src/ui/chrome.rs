@@ -15,6 +15,61 @@ enum Glyph {
     Close,
 }
 
+pub(super) fn resize_handles(ctx: &Context) {
+    let (maximized, fullscreen, focused) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (
+            viewport.maximized.unwrap_or(false),
+            viewport.fullscreen.unwrap_or(false),
+            input.focused,
+        )
+    });
+    if maximized || fullscreen || !focused || ctx.is_using_pointer() {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let rect = ctx.content_rect();
+    let edge = 5.0;
+    let corner = 12.0;
+    let left = pos.x <= rect.left() + edge;
+    let right = pos.x >= rect.right() - edge;
+    let top = pos.y <= rect.top() + 4.0;
+    let bottom = pos.y >= rect.bottom() - edge;
+    let near_left = pos.x <= rect.left() + corner;
+    let near_right = pos.x >= rect.right() - corner;
+    let near_top = pos.y <= rect.top() + corner;
+    let near_bottom = pos.y >= rect.bottom() - corner;
+
+    let direction = if (top && near_left) || (left && near_top) {
+        Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+    } else if (top && near_right) || (right && near_top) {
+        Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+    } else if (bottom && near_left) || (left && near_bottom) {
+        Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+    } else if (bottom && near_right) || (right && near_bottom) {
+        Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+    } else if top {
+        Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+    } else if bottom {
+        Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+    } else if left {
+        Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+    } else if right {
+        Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+    } else {
+        None
+    };
+
+    if let Some((dir, cursor)) = direction {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
 pub(super) fn layout(ui: &mut Ui, sidebar: bool, actions: &mut Vec<Action>) -> (Ui, bool) {
     let bounds = ui.available_rect_before_wrap();
     ui.set_min_size(bounds.size());
@@ -98,10 +153,19 @@ pub(super) fn layout(ui: &mut Ui, sidebar: bool, actions: &mut Vec<Action>) -> (
     (menu, compact)
 }
 
-pub(super) fn drag_area(ui: &mut Ui) {
+pub(super) fn drag_area(ui: &mut Ui, title: &str) {
     let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
     if !area.is_positive() {
         return;
+    }
+    if area.width() > 140.0 && !title.is_empty() {
+        ui.painter_at(area).text(
+            pos2(area.right() - 12.0, area.center().y),
+            Align2::RIGHT_CENTER,
+            title,
+            FontId::proportional(11.5),
+            palette().muted,
+        );
     }
     let (fullscreen, maximized) = ui.input(|input| {
         let viewport = input.viewport();
@@ -257,7 +321,7 @@ fn title_buttons_and_blank_space_route_to_window_actions() {
                     menu.spacing_mut().interact_size.y = 36.0;
                     MenuBar::new().ui(&mut menu, |ui| {
                         ui.menu_button("File", |_| ());
-                        drag_area(ui);
+                        drag_area(ui, "Dockline SQL");
                     });
                 });
         });
@@ -315,4 +379,24 @@ fn title_buttons_and_blank_space_route_to_window_actions() {
         false,
     );
     assert!(commands.contains(&ViewportCommand::StartDrag));
+    render(vec![event(blank + vec2(32.0, 0.0), false)], false, false);
+
+    let corner = pos2(798.0, 458.0);
+    let mut resize_input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 460.0))),
+        focused: true,
+        events: vec![Event::PointerMoved(corner), event(corner, true)],
+        ..Default::default()
+    };
+    let viewport = resize_input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    viewport.maximized = Some(false);
+    viewport.fullscreen = Some(false);
+    let output = ctx.run(resize_input, |ctx| {
+        resize_handles(ctx);
+    });
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::BeginResize(ResizeDirection::SouthEast))
+    );
 }

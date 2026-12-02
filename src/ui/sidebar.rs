@@ -5,10 +5,16 @@ use eframe::egui::*;
 
 pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
     SidePanel::left("connections")
-        .default_width(250.0)
-        .width_range(210.0..=390.0)
-        .frame(frame(palette().nav, 13, 15))
+        .default_width(256.0)
+        .width_range(210.0..=400.0)
+        .frame(frame(palette().nav, 10, 10))
         .show(ctx, |ui| {
+            let panel_rect = ui.max_rect();
+            ui.painter().vline(
+                panel_rect.right() - 0.5,
+                panel_rect.y_range(),
+                Stroke::new(1.0_f32, palette().border),
+            );
             ui.horizontal(|ui| {
                 ui.label(text(tr("CONNECTIONS"), 11.0, palette().nav_muted).strong());
                 if !app.profiles.is_empty() {
@@ -19,29 +25,41 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         {
                             actions.push(Action::ConnectionForm);
                         }
+                        if !app.sessions.is_empty()
+                            && button(ui, Some(Icon::CollapseAll), "", ButtonKind::Nav)
+                                .on_hover_text(tr("Collapse all connections"))
+                                .clicked()
+                        {
+                            actions.push(Action::CollapseAll(None));
+                        }
                     });
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             if app.profiles.is_empty() {
-                frame(palette().nav_panel, 13, 14)
-                    .corner_radius(8)
-                    .stroke(Stroke::new(1.0_f32, palette().nav_line))
+                frame(palette().surface, 12, 12)
+                    .corner_radius(6)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        icon(ui, Icon::Database, 19.0, palette().bright);
-                        ui.add_space(3.0);
+                        icon(ui, Icon::Database, 18.0, palette().accent);
+                        ui.add_space(4.0);
                         ui.label(
-                            text(tr("No saved connections"), 14.0, palette().nav_text).strong(),
+                            text(tr("No saved connections"), 13.5, palette().nav_text).strong(),
                         );
                         ui.label(text(
                             tr("Add a MySQL server to browse schemas and run SQL."),
-                            13.0,
+                            12.5,
                             palette().nav_muted,
                         ));
-                        ui.add_space(7.0);
-                        if button(ui, Some(Icon::Plus), tr("New connection"), ButtonKind::Nav)
-                            .clicked()
+                        ui.add_space(8.0);
+                        if button(
+                            ui,
+                            Some(Icon::Plus),
+                            tr("New connection"),
+                            ButtonKind::Primary,
+                        )
+                        .clicked()
                         {
                             actions.push(Action::ConnectionForm);
                         }
@@ -49,12 +67,13 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                 return;
             }
 
-            frame(palette().nav_panel, 9, 1)
-                .corner_radius(6)
-                .stroke(Stroke::new(1.0_f32, palette().nav_line))
+            frame(palette().surface, 7, 2)
+                .corner_radius(5)
+                .stroke(Stroke::new(1.0_f32, palette().border))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        icon(ui, Icon::Search, 15.0, palette().nav_muted);
+                        icon(ui, Icon::Search, 13.5, palette().nav_muted);
+                        let clear_w = if app.filter.is_empty() { 0.0 } else { 22.0 };
                         ui.add(
                             TextEdit::singleline(&mut app.filter)
                                 .frame(false)
@@ -64,35 +83,44 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     12.0,
                                     palette().nav_muted,
                                 ))
-                                .desired_width(ui.available_width()),
+                                .desired_width((ui.available_width() - clear_w).max(40.0)),
                         );
+                        if !app.filter.is_empty()
+                            && ui
+                                .add(
+                                    Button::new(text("×", 13.0, palette().nav_muted))
+                                        .frame(false)
+                                        .min_size(vec2(18.0, 18.0)),
+                                )
+                                .on_hover_text(tr("Clear filter"))
+                                .clicked()
+                        {
+                            app.filter.clear();
+                        }
                     });
                 });
-            ui.add_space(9.0);
+            ui.add_space(7.0);
             let filter = app.filter.trim().to_lowercase();
             let active = app.active_tab().and_then(|tab| tab.profile.as_deref());
-            let active_query = app
-                .active_tab()
-                .is_some_and(|tab| matches!(tab.content, super::Content::Query(_)));
             ScrollArea::vertical()
                 .id_salt("connection tree")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for profile in &app.profiles {
                         let id = &profile.id;
                         let session = app.sessions.get(id);
                         let connected = session.and_then(|s| s.info.as_ref()).is_some();
                         let busy = session.is_some_and(|s| s.running.is_some() || s.cancelling);
+                        let collapsed = app.collapsed_connections.contains(id);
                         ui.push_id(id, |ui| {
                             ui.horizontal(|ui| {
-                                let width = ui.available_width()
-                                    - ICON_BUTTON_WIDTH
-                                    - ui.spacing().item_spacing.x;
-                                let size = vec2(width.max(90.0), 47.0);
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let width = ui.available_width() - ICON_BUTTON_WIDTH - 3.0;
+                                let size = vec2(width.max(90.0), 42.0);
                                 let (rect, click) = ui.allocate_exact_size(size, Sense::click());
-                                let color = if connected {
-                                    palette().bright
+                                let status_color = if connected {
+                                    env_color(profile.environment).unwrap_or(palette().success)
                                 } else {
                                     palette().nav_muted
                                 };
@@ -100,45 +128,88 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                 let fill = if click.hovered() || focused {
                                     palette().nav_panel
                                 } else {
-                                    palette().nav
+                                    Color32::TRANSPARENT
                                 };
                                 let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 6, fill);
-                                if focused {
+                                if fill != Color32::TRANSPARENT {
+                                    painter.rect_filled(rect, 5, fill);
+                                }
+                                if let Some(env_col) = env_color(profile.environment) {
                                     painter.rect_filled(
                                         Rect::from_min_size(
-                                            rect.min + vec2(0.0, 8.0),
-                                            vec2(2.0, rect.height() - 16.0),
+                                            rect.min + vec2(0.0, 5.0),
+                                            vec2(3.0, rect.height() - 10.0),
                                         ),
                                         1,
-                                        palette().bright,
+                                        env_col,
+                                    );
+                                } else if focused {
+                                    painter.rect_filled(
+                                        Rect::from_min_size(
+                                            rect.min + vec2(0.0, 6.0),
+                                            vec2(2.5, rect.height() - 12.0),
+                                        ),
+                                        1,
+                                        palette().accent,
+                                    );
+                                }
+                                let arrow_x = rect.left() + 12.0;
+                                if session.is_some() {
+                                    let arrow_bg = Rect::from_center_size(
+                                        pos2(arrow_x, rect.center().y),
+                                        vec2(16.0, 16.0),
+                                    );
+                                    if click.hovered() {
+                                        painter.rect_filled(arrow_bg, 3, palette().canvas);
+                                    }
+                                    tree_arrow(!collapsed).paint(
+                                        &painter,
+                                        pos2(arrow_x, rect.center().y),
+                                        10.5,
+                                        if click.hovered() {
+                                            palette().ink
+                                        } else {
+                                            palette().nav_muted
+                                        },
+                                    );
+                                } else {
+                                    painter.circle_filled(
+                                        pos2(arrow_x, rect.center().y),
+                                        2.6,
+                                        palette().nav_line,
                                     );
                                 }
                                 Icon::Server.paint(
                                     &painter,
-                                    pos2(rect.left() + 15.0, rect.center().y),
-                                    15.0,
-                                    color,
+                                    pos2(rect.left() + 28.0, rect.center().y),
+                                    14.0,
+                                    status_color,
                                 );
-                                let text_x = rect.left() + 30.0;
+                                let text_x = rect.left() + 41.0;
                                 let clip = Rect::from_min_max(
                                     pos2(text_x, rect.top()),
-                                    pos2(rect.right() - 8.0, rect.bottom()),
+                                    pos2(rect.right() - 6.0, rect.bottom()),
                                 );
                                 let painter =
                                     painter.with_clip_rect(clip.intersect(ui.clip_rect()));
+                                let title = if profile.read_only {
+                                    format!("{} [RO]", profile.name)
+                                } else {
+                                    profile.name.clone()
+                                };
                                 painter.text(
-                                    pos2(text_x, rect.top() + 7.0),
+                                    pos2(text_x, rect.top() + 6.0),
                                     Align2::LEFT_TOP,
-                                    &profile.name,
-                                    FontId::proportional(14.0),
+                                    &title,
+                                    FontId::proportional(13.0),
                                     palette().nav_text,
                                 );
+                                let subtitle = format!("{}:{}", profile.host, profile.port);
                                 painter.text(
-                                    pos2(text_x, rect.top() + 25.0),
+                                    pos2(text_x, rect.top() + 23.0),
                                     Align2::LEFT_TOP,
-                                    format!("{}:{}", profile.host, profile.port),
-                                    FontId::proportional(12.0),
+                                    subtitle,
+                                    FontId::proportional(11.5),
                                     palette().nav_muted,
                                 );
                                 click.widget_info(|| {
@@ -156,29 +227,45 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                         ),
                                     )
                                 });
-                                if click.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                let tip = if session.is_none() {
+                                    tr("Click to connect")
+                                } else if collapsed {
+                                    tr("Click to expand")
+                                } else {
+                                    tr("Click to collapse")
+                                };
+                                let click = click
+                                    .on_hover_text(tip)
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if click.clicked() {
                                     if session.is_none() {
                                         actions.push(Action::Connect(id.clone()));
-                                    } else if connected {
-                                        if active_query {
-                                            actions.push(Action::Bind(id.clone()));
-                                        } else {
-                                            actions
-                                                .push(Action::QueryWith(id.clone(), String::new()));
-                                        }
+                                    } else {
+                                        actions.push(Action::ToggleConnectionFold(id.clone()));
                                     }
                                 }
-                                let label = if session.is_some() && !connected {
-                                    tr("Connecting…")
-                                } else {
-                                    tr("Connection actions")
-                                };
-                                let menu = button(ui, Some(Icon::More), "", ButtonKind::Nav)
-                                    .on_hover_text(label);
-                                Popup::menu(&menu).show(|ui| {
+                                let draw_conn_menu = |ui: &mut Ui, actions: &mut Vec<Action>| {
                                     let mut clicked = false;
+                                    if session.is_some() {
+                                        let fold_label = if collapsed {
+                                            tr("Expand")
+                                        } else {
+                                            tr("Collapse")
+                                        };
+                                        if ui.button(fold_label).clicked() {
+                                            actions.push(Action::ToggleConnectionFold(id.clone()));
+                                            clicked = true;
+                                        }
+                                        if !collapsed
+                                            && ui.button(tr("Collapse all schemas")).clicked()
+                                        {
+                                            actions.push(Action::CollapseAll(Some(id.clone())));
+                                            clicked = true;
+                                        }
+                                        ui.separator();
+                                    }
                                     if connected {
-                                        if ui.button(tr("New query on this connection")).clicked() {
+                                        if ui.button(tr("New query")).clicked() {
                                             actions
                                                 .push(Action::QueryWith(id.clone(), String::new()));
                                             clicked = true;
@@ -187,6 +274,30 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                             actions.push(Action::Refresh(id.clone()));
                                             clicked = true;
                                         }
+                                        ui.separator();
+                                        if ui.button(tr("Active sessions (PROCESSLIST)")).clicked()
+                                        {
+                                            actions.push(Action::RunDiagnostic(
+                                                id.clone(),
+                                                "SHOW FULL PROCESSLIST;".into(),
+                                            ));
+                                            clicked = true;
+                                        }
+                                        if ui.button(tr("Server variables")).clicked() {
+                                            actions.push(Action::RunDiagnostic(
+                                                id.clone(),
+                                                "SHOW GLOBAL VARIABLES;".into(),
+                                            ));
+                                            clicked = true;
+                                        }
+                                        if ui.button(tr("Server status")).clicked() {
+                                            actions.push(Action::RunDiagnostic(
+                                                id.clone(),
+                                                "SHOW GLOBAL STATUS;".into(),
+                                            ));
+                                            clicked = true;
+                                        }
+                                        ui.separator();
                                         if ui
                                             .add_enabled(!busy, Button::new(tr("Disconnect")))
                                             .clicked()
@@ -210,12 +321,27 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                         actions.push(Action::Edit(id.clone()));
                                         clicked = true;
                                     }
+                                    if ui.button(tr("Duplicate connection")).clicked() {
+                                        actions.push(Action::DuplicateConnection(id.clone()));
+                                        clicked = true;
+                                    }
                                     if clicked {
                                         ui.close();
                                     }
-                                });
+                                };
+                                context_menu(&click, |ui| draw_conn_menu(ui, actions));
+                                let label = if session.is_some() && !connected {
+                                    tr("Connecting…")
+                                } else {
+                                    tr("Connection actions")
+                                };
+                                let menu = button(ui, Some(Icon::More), "", ButtonKind::Nav)
+                                    .on_hover_text(label);
+                                popup_menu(&menu, |ui| draw_conn_menu(ui, actions));
                             });
-                            if let Some(session) = session {
+                            if let Some(session) = session
+                                && !collapsed
+                            {
                                 match &session.schemas {
                                     Load::Loading => loading(
                                         ui,
@@ -224,15 +350,15 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                         } else {
                                             tr("Connecting…")
                                         },
-                                        15.0,
+                                        18.0,
                                     ),
                                     Load::Error(error) => {
-                                        ui.label(text(error, 12.0, palette().nav_muted));
+                                        ui.label(text(error, 12.0, palette().error));
                                         if button(
                                             ui,
                                             Some(Icon::Refresh),
                                             tr("Retry"),
-                                            ButtonKind::Nav,
+                                            ButtonKind::Outline,
                                         )
                                         .clicked()
                                         {
@@ -256,18 +382,20 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                             session,
                                             (filter.as_str(), app.settings.system_schemas),
                                             selected,
+                                            &app.settings.results,
                                             actions,
                                         );
                                     }
                                 }
                             }
-                            ui.add_space(7.0);
+                            ui.add_space(4.0);
                         });
                     }
                 });
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schema_tree(
     ui: &mut Ui,
     id: &str,
@@ -275,6 +403,7 @@ fn schema_tree(
     session: &Session,
     filter: (&str, bool),
     selected: Option<&db::SchemaObject>,
+    results: &crate::preferences::Results,
     actions: &mut Vec<Action>,
 ) {
     let (filter, show_system) = filter;
@@ -303,23 +432,43 @@ fn schema_tree(
         }
         ui.push_id(schema, |ui| {
             let opened = session.expanded.contains(schema) || !schema_matches;
+            let is_default = session.default_schema.as_deref() == Some(schema.as_str());
             let row = tree_item(
                 ui,
-                6.0,
+                8.0,
                 Some(tree_arrow(opened)),
                 Icon::Database,
                 schema,
-                false,
+                None,
+                is_default,
+                is_default,
             );
             if row.clicked() {
                 actions.push(Action::Schema(id.into(), schema.clone()));
             }
-            row.context_menu(|ui| {
+            context_menu(&row, |ui| {
+                if ui.button(tr("Set as active schema")).clicked() {
+                    actions.push(Action::UseSchema(id.into(), schema.clone()));
+                    ui.close();
+                }
                 if ui.button(tr("Use schema in a new query")).clicked() {
                     actions.push(Action::QueryWith(
                         id.into(),
                         format!("USE {};\n", db::identifier(schema)),
                     ));
+                    ui.close();
+                }
+                if ui.button(tr("Edit database…")).clicked() {
+                    actions.push(Action::EditSchema(id.into(), schema.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("Refresh schemas")).clicked() {
+                    actions.push(Action::Refresh(id.into()));
+                    ui.close();
+                }
+                if ui.button(tr("Copy qualified name")).clicked() {
+                    ui.ctx().copy_text(db::identifier(schema));
                     ui.close();
                 }
             });
@@ -334,18 +483,40 @@ fn schema_tree(
                 }
                 ui.push_id(kind, |ui| {
                     let opened = group.is_some_and(|group| group.expanded) || !schema_matches;
+                    let count = match group.and_then(|g| g.objects.as_ref()) {
+                        Some(Load::Ready(objects)) => Some(objects.len()),
+                        _ => None,
+                    };
                     let row = tree_item(
                         ui,
                         22.0,
                         Some(tree_arrow(opened)),
                         Icon::Folder,
                         tr(kind.category()),
+                        count,
+                        false,
                         false,
                     );
                     if row.clicked() {
                         actions.push(Action::ToggleCategory(id.into(), schema.clone(), kind));
                     }
-                    row.context_menu(|ui| {
+                    context_menu(&row, |ui| {
+                        let create_label = match kind {
+                            db::ObjectKind::Table => tr("New table…"),
+                            db::ObjectKind::View => tr("New view…"),
+                            db::ObjectKind::Procedure => tr("New procedure…"),
+                            db::ObjectKind::Function => tr("New function…"),
+                            db::ObjectKind::Trigger => tr("New trigger…"),
+                            db::ObjectKind::Event => tr("New event…"),
+                        };
+                        if ui.button(create_label).clicked() {
+                            actions.push(Action::CreateObjectTemplate(
+                                id.into(),
+                                schema.clone(),
+                                kind,
+                            ));
+                            ui.close();
+                        }
                         if ui.button(tr("Refresh category")).clicked() {
                             actions.push(Action::RefreshCategory(id.into(), schema.clone(), kind));
                             ui.close();
@@ -356,7 +527,7 @@ fn schema_tree(
                     }
                     match group.and_then(|group| group.objects.as_ref()) {
                         Some(Load::Ready(objects)) if objects.is_empty() => {
-                            loading_label(ui, tr("No visible objects"), 47.0)
+                            loading_label(ui, tr("No visible objects"), 44.0)
                         }
                         Some(Load::Ready(objects)) => {
                             for object in objects
@@ -364,12 +535,20 @@ fn schema_tree(
                                 .filter(|object| schema_matches || matches_filter(&object.name))
                             {
                                 ui.push_id(&object.name, |ui| {
-                                    object_row(ui, id, object, selected == Some(object), actions)
+                                    object_row(
+                                        ui,
+                                        id,
+                                        session,
+                                        object,
+                                        selected == Some(object),
+                                        results,
+                                        actions,
+                                    )
                                 });
                             }
                         }
-                        Some(Load::Error(error)) => loading_label(ui, error, 47.0),
-                        Some(Load::Loading) | None => loading(ui, tr("Loading…"), 47.0),
+                        Some(Load::Error(error)) => loading_label(ui, error, 44.0),
+                        Some(Load::Loading) | None => loading(ui, tr("Loading…"), 44.0),
                     }
                 });
             }
@@ -384,22 +563,108 @@ fn tree_arrow(open: bool) -> Icon {
 fn object_row(
     ui: &mut Ui,
     id: &str,
+    session: &Session,
     object: &db::SchemaObject,
     selected: bool,
+    results: &crate::preferences::Results,
     actions: &mut Vec<Action>,
 ) {
-    let row = tree_item(
-        ui,
-        49.0,
-        None,
-        object_icon(object.kind),
-        &object.name,
-        selected,
-    );
-    if row.clicked() {
+    let expandable = object.kind.has_rows();
+    let expanded = expandable
+        && session
+            .expanded_tables
+            .contains(&(object.schema.clone(), object.name.clone()));
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let arrow_rect = expandable.then(|| {
+        Rect::from_min_size(
+            pos2(rect.left() + 34.0, rect.top()),
+            vec2(16.0, rect.height()),
+        )
+    });
+    let arrow_clicked = arrow_rect.is_some_and(|r| {
+        response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|p| r.contains(p))
+    });
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        if response.hovered() || selected {
+            painter.rect_filled(rect, 4, palette().nav_panel);
+        }
+        let y = rect.center().y;
+        if expandable {
+            tree_arrow(expanded).paint(
+                &painter,
+                pos2(rect.left() + 41.0, y),
+                9.0,
+                palette().nav_muted,
+            );
+        }
+        let icon_x = rect.left() + 55.0;
+        object_icon(object.kind).paint(
+            &painter,
+            pos2(icon_x, y),
+            13.0,
+            if selected {
+                palette().accent
+            } else {
+                palette().nav_muted
+            },
+        );
+        let text_clip = Rect::from_min_max(
+            pos2(icon_x + 11.0, rect.top()),
+            pos2(rect.right() - 4.0, rect.bottom()),
+        );
+        painter
+            .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+            .text(
+                pos2(icon_x + 11.0, y),
+                Align2::LEFT_CENTER,
+                &object.name,
+                FontId::proportional(12.5),
+                if selected {
+                    palette().accent
+                } else {
+                    palette().nav_text
+                },
+            );
+    }
+    let response = response
+        .on_hover_text(&object.name)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if arrow_clicked {
+        actions.push(Action::ToggleTableExpand(
+            id.into(),
+            object.schema.clone(),
+            object.name.clone(),
+        ));
+    } else if response.clicked() {
         actions.push(Action::OpenObject(id.into(), object.clone()));
     }
-    row.context_menu(|ui| {
+    context_menu(&response, |ui| {
+        let edit_label = match object.kind {
+            db::ObjectKind::Table => tr("Edit table…"),
+            db::ObjectKind::View => tr("Edit view"),
+            db::ObjectKind::Procedure => tr("Edit procedure"),
+            db::ObjectKind::Function => tr("Edit function"),
+            db::ObjectKind::Trigger => tr("Edit trigger"),
+            db::ObjectKind::Event => tr("Edit event"),
+        };
+        if ui.button(edit_label).clicked() {
+            actions.push(Action::EditObject(id.into(), object.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if object.kind.has_rows() && ui.button(tr("Preview data")).clicked() {
+            actions.push(Action::OpenDataPreview(id.into(), object.clone()));
+            ui.close();
+        }
+        if object.kind.has_rows() && ui.button(tr("View columns")).clicked() {
+            actions.push(Action::OpenObject(id.into(), object.clone()));
+            ui.close();
+        }
         if ui.button(tr("View source")).clicked() {
             actions.push(Action::OpenDefinition(id.into(), object.clone()));
             ui.close();
@@ -410,27 +675,126 @@ fn object_row(
                 format!(
                     "SELECT *\nFROM {}\nLIMIT {};\n",
                     object.qualified(),
-                    db::PREVIEW_LIMIT
+                    results.preview_rows
                 ),
             ));
             ui.close();
         }
+        ui.separator();
         if ui.button(tr("Copy qualified name")).clicked() {
             ui.ctx().copy_text(object.qualified());
             ui.close();
         }
     });
+
+    if expanded {
+        match session
+            .columns
+            .get(&(object.schema.clone(), object.name.clone()))
+        {
+            Some(Load::Ready(cols)) if cols.is_empty() => {
+                loading_label(ui, tr("No columns"), 62.0);
+            }
+            Some(Load::Ready(cols)) => {
+                for col in cols {
+                    let (col_rect, col_resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::click());
+                    let mut display = col.name.clone();
+                    if results.show_column_types && !col.column_type.is_empty() {
+                        display.push_str("  ");
+                        display.push_str(&col.column_type);
+                    }
+                    if results.show_column_comments && !col.comment.is_empty() {
+                        display.push_str("  · ");
+                        display.push_str(&col.comment);
+                    }
+                    if ui.is_rect_visible(col_rect) {
+                        let painter = ui.painter_at(col_rect);
+                        if col_resp.hovered() {
+                            painter.rect_filled(col_rect, 3, palette().nav_panel);
+                        }
+                        Icon::Column.paint(
+                            &painter,
+                            pos2(col_rect.left() + 67.0, col_rect.center().y),
+                            11.0,
+                            if col.is_primary_key {
+                                palette().accent
+                            } else {
+                                palette().nav_muted
+                            },
+                        );
+                        painter
+                            .with_clip_rect(
+                                Rect::from_min_max(
+                                    pos2(col_rect.left() + 77.0, col_rect.top()),
+                                    pos2(col_rect.right() - 4.0, col_rect.bottom()),
+                                )
+                                .intersect(ui.clip_rect()),
+                            )
+                            .text(
+                                pos2(col_rect.left() + 77.0, col_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &display,
+                                FontId::monospace(11.5),
+                                palette().nav_muted,
+                            );
+                    }
+                    let mut tip = col.name.clone();
+                    if !col.column_type.is_empty() {
+                        tip.push_str(&format!(" ({})", col.column_type));
+                    }
+                    if col.is_primary_key {
+                        tip.push_str(" · PK");
+                    }
+                    if !col.comment.is_empty() {
+                        tip.push('\n');
+                        tip.push_str(&col.comment);
+                    }
+                    tip.push('\n');
+                    tip.push_str(tr("Click to copy column name"));
+                    let col_resp = col_resp
+                        .on_hover_text(tip)
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if col_resp.clicked() {
+                        ui.ctx().copy_text(db::identifier(&col.name));
+                    }
+                    context_menu(&col_resp, |ui| {
+                        if object.kind == db::ObjectKind::Table
+                            && ui.button(tr("Edit table…")).clicked()
+                        {
+                            actions.push(Action::EditObject(id.into(), object.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr("Copy column name")).clicked() {
+                            ui.ctx().copy_text(db::identifier(&col.name));
+                            ui.close();
+                        }
+                        if !col.comment.is_empty() && ui.button(tr("Copy column comment")).clicked()
+                        {
+                            ui.ctx().copy_text(col.comment.clone());
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            Some(Load::Error(error)) => loading_label(ui, error, 62.0),
+            Some(Load::Loading) | None => loading(ui, tr("Loading columns…"), 62.0),
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tree_item(
     ui: &mut Ui,
     indent: f32,
     arrow: Option<Icon>,
     symbol: Icon,
     name: &str,
+    count: Option<usize>,
     selected: bool,
+    emphasized: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
@@ -441,28 +805,68 @@ fn tree_item(
         if let Some(arrow) = arrow {
             arrow.paint(
                 &painter,
-                pos2(rect.left() + indent + 5.0, y),
-                10.0,
+                pos2(rect.left() + indent + 4.0, y),
+                9.5,
                 palette().nav_muted,
             );
         }
-        let offset = indent + if arrow.is_some() { 19.0 } else { 8.0 };
+        let offset = indent + if arrow.is_some() { 18.0 } else { 7.0 };
         symbol.paint(
             &painter,
             pos2(rect.left() + offset, y),
-            14.0,
-            if selected {
-                palette().bright
+            13.0,
+            if selected || emphasized {
+                palette().accent
             } else {
                 palette().nav_muted
             },
         );
-        painter.text(
-            pos2(rect.left() + offset + 13.0, y),
+        let right_reserve = if let Some(n) = count {
+            let label = n.to_string();
+            let galley = painter.layout_no_wrap(
+                label,
+                FontId::monospace(10.5),
+                if n == 0 {
+                    palette().nav_muted
+                } else {
+                    palette().ink
+                },
+            );
+            let w = galley.size().x + 8.0;
+            let pill = Rect::from_min_size(pos2(rect.right() - w - 4.0, y - 7.5), vec2(w, 15.0));
+            painter.rect_filled(pill, 4, palette().canvas);
+            painter.galley(
+                pos2(
+                    pill.center().x - galley.size().x * 0.5,
+                    pill.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                palette().nav_muted,
+            );
+            w + 8.0
+        } else {
+            6.0
+        };
+        let clip = Rect::from_min_max(
+            pos2(rect.left() + offset + 12.0, rect.top()),
+            pos2(
+                (rect.right() - right_reserve).max(rect.left() + offset + 12.0),
+                rect.bottom(),
+            ),
+        );
+        let text_color = if count == Some(0) {
+            palette().nav_muted
+        } else if emphasized {
+            palette().accent
+        } else {
+            palette().nav_text
+        };
+        painter.with_clip_rect(clip.intersect(ui.clip_rect())).text(
+            pos2(rect.left() + offset + 12.0, y),
             Align2::LEFT_CENTER,
             name,
-            FontId::proportional(13.0),
-            palette().nav_text,
+            FontId::proportional(12.5),
+            text_color,
         );
     }
     response
@@ -473,14 +877,250 @@ fn tree_item(
 fn loading(ui: &mut Ui, label: &str, indent: f32) {
     ui.horizontal(|ui| {
         ui.add_space(indent);
-        ui.add(Spinner::new().size(13.0).color(palette().nav_muted));
-        ui.label(text(label, 12.0, palette().nav_muted));
+        ui.add(Spinner::new().size(12.0).color(palette().nav_muted));
+        ui.label(text(label, 11.5, palette().nav_muted));
     });
 }
 
 fn loading_label(ui: &mut Ui, label: &str, indent: f32) {
     ui.horizontal(|ui| {
         ui.add_space(indent);
-        ui.add(Label::new(text(label, 12.0, palette().nav_muted)).wrap());
+        ui.add(Label::new(text(label, 11.5, palette().nav_muted)).wrap());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::Profile;
+    use std::collections::{HashMap, HashSet};
+
+    fn has_text(shape: &Shape, needle: &str) -> bool {
+        match shape {
+            Shape::Text(t) => t.galley.text() == needle,
+            Shape::Vec(list) => list.iter().any(|s| has_text(s, needle)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn clicking_connected_server_toggles_collapse_and_expand() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        let profile = Profile {
+            id: "srv-1".into(),
+            name: "Local MySQL".into(),
+            ..Profile::default()
+        };
+        app.profiles = vec![profile];
+        app.sessions.insert(
+            "srv-1".into(),
+            Session {
+                default_schema: Some("shop".into()),
+                columns: HashMap::new(),
+                expanded_tables: HashSet::new(),
+                workers: db::Workers::dummy(ctx.clone()),
+                info: Some(db::SessionInfo {
+                    version: "8.0.36".into(),
+                    id: 1,
+                    cancel_token: None,
+                }),
+                running: None,
+                cancelling: false,
+                in_transaction: false,
+                schemas: Load::Ready(vec!["shop".into()]),
+                expanded: HashSet::new(),
+                groups: HashMap::new(),
+            },
+        );
+
+        let render = |app: &mut App, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, app, &mut actions);
+                },
+            );
+            for act in actions {
+                app.action(&ctx, act);
+            }
+            output
+        };
+
+        let initial = render(&mut app, vec![]);
+        assert!(
+            initial.shapes.iter().any(|s| has_text(&s.shape, "shop")),
+            "connected schema should be visible initially"
+        );
+
+        let click_pos = pos2(80.0, 92.0);
+        let btn = |pressed| Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(&mut app, vec![Event::PointerMoved(click_pos), btn(true)]);
+        render(&mut app, vec![btn(false)]);
+        assert!(app.collapsed_connections.contains("srv-1"));
+
+        let after_fold = render(&mut app, vec![]);
+        assert!(
+            !after_fold.shapes.iter().any(|s| has_text(&s.shape, "shop")),
+            "schema should be hidden when connection is collapsed"
+        );
+
+        render(&mut app, vec![Event::PointerMoved(click_pos), btn(true)]);
+        render(&mut app, vec![btn(false)]);
+        assert!(!app.collapsed_connections.contains("srv-1"));
+
+        let after_unfold = render(&mut app, vec![]);
+        assert!(
+            after_unfold
+                .shapes
+                .iter()
+                .any(|s| has_text(&s.shape, "shop")),
+            "schema should reappear when connection is expanded again"
+        );
+    }
+
+    #[test]
+    fn connection_context_menu_does_not_wrap_narrowly_and_uses_short_new_query_label() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.settings.language = crate::preferences::Language::English;
+        crate::ui::locale::set(crate::preferences::Language::English);
+        app.profiles = vec![Profile {
+            id: "srv-1".into(),
+            name: "Local MySQL".into(),
+            ..Profile::default()
+        }];
+
+        let render = |app: &mut App, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, app, &mut actions);
+                },
+            );
+            for act in actions {
+                app.action(&ctx, act);
+            }
+            output
+        };
+
+        // First open context menu while disconnected (smaller menu)
+        let pos = pos2(180.0, 92.0);
+        render(&mut app, vec![]);
+        render(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        render(&mut app, vec![]);
+        render(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        render(&mut app, vec![]);
+
+        // Now connect and open context menu again with longer items
+        app.sessions.insert(
+            "srv-1".into(),
+            Session {
+                default_schema: None,
+                columns: HashMap::new(),
+                expanded_tables: HashSet::new(),
+                workers: db::Workers::dummy(ctx.clone()),
+                info: Some(db::SessionInfo {
+                    version: "8.0.36".into(),
+                    id: 1,
+                    cancel_token: None,
+                }),
+                running: None,
+                cancelling: false,
+                in_transaction: false,
+                schemas: Load::Ready(vec!["shop".into()]),
+                expanded: HashSet::new(),
+                groups: HashMap::new(),
+            },
+        );
+        render(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let opened = render(&mut app, vec![]);
+        assert!(
+            opened
+                .shapes
+                .iter()
+                .any(|s| has_text(&s.shape, "New query")),
+            "connected context menu should show short 'New query' label"
+        );
+        fn find_galley_rows(shape: &Shape, needle: &str) -> Option<usize> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == needle => Some(t.galley.rows.len()),
+                Shape::Vec(list) => list.iter().find_map(|s| find_galley_rows(s, needle)),
+                _ => None,
+            }
+        }
+        let rows = opened
+            .shapes
+            .iter()
+            .find_map(|s| find_galley_rows(&s.shape, "Active sessions (PROCESSLIST)"))
+            .expect("Active sessions menu item should be visible");
+        assert_eq!(
+            rows, 1,
+            "context menu item must stay on a single line without wrapping"
+        );
+    }
 }

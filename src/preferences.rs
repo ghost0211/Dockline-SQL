@@ -68,26 +68,51 @@ impl Accent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NullStyle {
+    #[default]
+    Badge,
+    Text,
+    Empty,
+}
+
+impl NullStyle {
+    pub const ALL: [Self; 3] = [Self::Badge, Self::Text, Self::Empty];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Badge => "NULL badge",
+            Self::Text => "Muted NULL text",
+            Self::Empty => "Blank cell",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Editor {
     pub font_size: u8,
+    pub tab_size: u8,
     pub line_numbers: bool,
     pub wrap: bool,
     pub completion: bool,
     pub syntax_check: bool,
     pub syntax_colors: bool,
+    pub format_uppercase: bool,
 }
 
 impl Default for Editor {
     fn default() -> Self {
         Self {
             font_size: 15,
+            tab_size: 4,
             line_numbers: true,
             wrap: false,
             completion: true,
             syntax_check: true,
             syntax_colors: true,
+            format_uppercase: true,
         }
     }
 }
@@ -95,14 +120,20 @@ impl Default for Editor {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Results {
+    pub page_size: usize,
     pub query_rows: usize,
     pub preview_rows: usize,
+    pub auto_limit: bool,
+    pub show_column_types: bool,
+    pub show_column_comments: bool,
     pub stripes: bool,
     pub copy_headers: bool,
     pub font_size: u8,
     pub row_height: u8,
     pub column_lines: bool,
     pub default_height: u8,
+    pub null_style: NullStyle,
+    pub default_export: db::ExportFormat,
     pub csv_bom: bool,
     pub csv_null_literal: bool,
 }
@@ -110,14 +141,20 @@ pub struct Results {
 impl Default for Results {
     fn default() -> Self {
         Self {
+            page_size: db::DEFAULT_PAGE_SIZE,
             query_rows: db::ROW_LIMIT,
             preview_rows: db::PREVIEW_LIMIT,
+            auto_limit: true,
+            show_column_types: true,
+            show_column_comments: true,
             stripes: true,
             copy_headers: false,
             font_size: 13,
             row_height: 29,
             column_lines: true,
             default_height: 44,
+            null_style: NullStyle::Badge,
+            default_export: db::ExportFormat::Csv,
             csv_bom: false,
             csv_null_literal: false,
         }
@@ -131,6 +168,8 @@ pub struct Preferences {
     pub results: Results,
     pub zoom: u8,
     pub sidebar: bool,
+    pub restore_workspace: bool,
+    pub confirm_close_dirty: bool,
     pub remember_password: bool,
     pub language: Language,
     pub theme: Theme,
@@ -139,6 +178,10 @@ pub struct Preferences {
     pub system_schemas: bool,
     pub history_limit: usize,
     pub default_tls: TlsMode,
+    pub query_timeout_secs: u16,
+    pub confirm_dangerous_sql: bool,
+    pub confirm_production_writes: bool,
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for Preferences {
@@ -148,6 +191,8 @@ impl Default for Preferences {
             results: Results::default(),
             zoom: 100,
             sidebar: true,
+            restore_workspace: true,
+            confirm_close_dirty: true,
             remember_password: true,
             language: Language::default(),
             theme: Theme::default(),
@@ -156,6 +201,10 @@ impl Default for Preferences {
             system_schemas: true,
             history_limit: 60,
             default_tls: TlsMode::VerifyIdentity,
+            query_timeout_secs: 300,
+            confirm_dangerous_sql: true,
+            confirm_production_writes: true,
+            check_updates_on_startup: true,
         }
     }
 }
@@ -163,8 +212,10 @@ impl Default for Preferences {
 impl Preferences {
     pub fn normalize(&mut self) {
         self.editor.font_size = self.editor.font_size.clamp(10, 28);
-        self.results.query_rows = self.results.query_rows.clamp(1, 10_000);
-        self.results.preview_rows = self.results.preview_rows.clamp(1, 5_000);
+        self.editor.tab_size = self.editor.tab_size.clamp(2, 8);
+        self.results.page_size = self.results.page_size.clamp(10, 5_000);
+        self.results.query_rows = self.results.query_rows.clamp(1, 50_000);
+        self.results.preview_rows = self.results.preview_rows.clamp(10, 5_000);
         self.results.font_size = self.results.font_size.clamp(10, 24);
         self.results.row_height = self
             .results
@@ -173,6 +224,7 @@ impl Preferences {
         self.results.default_height = self.results.default_height.clamp(25, 75);
         self.history_limit = self.history_limit.min(500);
         self.zoom = self.zoom.clamp(75, 175);
+        self.query_timeout_secs = self.query_timeout_secs.clamp(5, 3600);
     }
 
     pub fn load() -> Result<Self, String> {
@@ -212,4 +264,14 @@ fn previous_settings_keep_their_values_when_new_options_are_added() {
     assert_eq!(saved.language, defaults.language);
     assert_eq!(saved.theme, defaults.theme);
     assert_eq!(saved.results.row_height, defaults.results.row_height);
+    assert_eq!(saved.results.page_size, defaults.results.page_size);
+    assert_eq!(
+        saved.results.show_column_types,
+        defaults.results.show_column_types
+    );
+    assert_eq!(
+        saved.results.show_column_comments,
+        defaults.results.show_column_comments
+    );
+    assert_eq!(saved.query_timeout_secs, defaults.query_timeout_secs);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "dockline-sql"
-version = "0.4.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A desktop MySQL client"
@@ -16,7 +16,7 @@ sqlparser = "0.62"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
 [profile.release]
 lto = "thin"

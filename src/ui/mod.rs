@@ -3,25 +3,29 @@ use locale::{msg, tr};
 mod chrome;
 mod dialog;
 mod editor;
+mod edits;
 mod grid;
 mod locale;
 mod menu;
 mod sidebar;
 mod style;
 mod suggestions;
+mod table_editor;
 mod workspace;
 
 use crate::{
     db,
     preferences::{Language, Preferences, Theme as ThemeSetting},
     profiles::{self, Profile},
+    session_store, updater,
 };
 use eframe::egui::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::Write,
     path::PathBuf,
+    sync::mpsc,
+    time::Duration,
 };
 
 const SQL_FILE_LIMIT: u64 = 4 * 1024 * 1024;
@@ -43,11 +47,13 @@ impl<T> From<Result<T, db::Failure>> for Load<T> {
 
 struct Session {
     default_schema: Option<String>,
-    columns: HashMap<(String, String), Load<Vec<String>>>,
+    columns: HashMap<(String, String), Load<Vec<db::ColumnInfo>>>,
+    expanded_tables: HashSet<(String, String)>,
     workers: db::Workers,
     info: Option<db::SessionInfo>,
     running: Option<u64>,
     cancelling: bool,
+    in_transaction: bool,
     schemas: Load<Vec<String>>,
     expanded: HashSet<String>,
     groups: HashMap<String, HashMap<db::ObjectKind, ObjectGroup>>,
@@ -63,12 +69,18 @@ struct Query {
     selections: HashMap<usize, grid::Selection>,
     assist: Box<editor::Assist>,
     sql: String,
+    last_executed_sql: Option<String>,
     path: Option<PathBuf>,
     dirty: bool,
     report: Option<db::RunReport>,
     selected_output: usize,
     history: bool,
     result_fraction: Option<f32>,
+    server_page: usize,
+    server_page_size: Option<usize>,
+    total_row_count: Option<u64>,
+    counting_rows: bool,
+    page_jump: String,
 }
 
 struct Inspector {
@@ -76,6 +88,11 @@ struct Inspector {
     object: db::SchemaObject,
     kind: db::Inspection,
     results: HashMap<db::Inspection, Load<db::Grid>>,
+    data_filter: String,
+    data_order: String,
+    data_page: usize,
+    data_page_size: Option<usize>,
+    edits: edits::TableEdits,
 }
 
 enum Content {
@@ -97,6 +114,7 @@ struct History {
     elapsed: std::time::Duration,
     error: bool,
     reopen: bool,
+    timestamp: u64,
 }
 
 enum Dialog {
@@ -109,16 +127,51 @@ enum Dialog {
         error: Option<String>,
         page: dialog::SettingsPage,
     },
-    Find {
-        term: String,
-        match_case: bool,
-        missed: bool,
-        focus: bool,
-    },
     Shortcuts,
+    About,
+    Update(Box<dialog::UpdateDialog>),
+    EditSchema {
+        state: table_editor::SchemaEditState,
+        error: Option<String>,
+    },
+    EditTable {
+        state: Box<table_editor::TableEditState>,
+        error: Option<String>,
+    },
     Cell {
         label: String,
         value: String,
+        pretty: bool,
+    },
+    EditCell {
+        tab: u64,
+        row: usize,
+        col: usize,
+        column_name: String,
+        value: String,
+        is_null: bool,
+    },
+    InsertRow {
+        tab: u64,
+        columns: Vec<String>,
+        values: Vec<(bool, String)>,
+    },
+    ReviewEdits {
+        tab: u64,
+        profile: String,
+        sql: String,
+    },
+    ConfirmSql {
+        tab: u64,
+        profile_id: String,
+        connection_name: String,
+        reason: &'static str,
+        sql: String,
+    },
+    Export {
+        format: db::ExportFormat,
+        full_query: bool,
+        can_stream: bool,
     },
     ChooseObject {
         profile: String,
@@ -130,37 +183,71 @@ enum Dialog {
 enum Action {
     ConnectionForm,
     Edit(String),
+    DuplicateConnection(String),
+    RunDiagnostic(String, String),
     Connect(String),
     Disconnect(String),
     Remove(String),
     Refresh(String),
+    ToggleConnectionFold(String),
+    CollapseAll(Option<String>),
+    ToggleTableExpand(String, String, String),
+    UseSchema(String, String),
     Schema(String, String),
     ToggleCategory(String, String, db::ObjectKind),
     RefreshCategory(String, String, db::ObjectKind),
     Metadata(String, suggestions::Need),
     OpenObject(String, db::SchemaObject),
+    OpenDataPreview(String, db::SchemaObject),
     OpenDefinition(String, db::SchemaObject),
+    EditSchema(String, String),
+    EditObject(String, db::SchemaObject),
+    CreateObjectTemplate(String, String, db::ObjectKind),
     LookupDefinition(u64, db::ObjectLookup),
     Inspect(db::Inspection, bool),
     NewQuery,
+    DuplicateTab(u64),
+    CloseOtherTabs(u64),
+    CloseTabsRight(u64),
+    CloseAllTabs,
+    SwitchTab(isize),
+    ToggleAutoLimit,
+    QueryPage {
+        tab: u64,
+        page: usize,
+        page_size: usize,
+    },
+    CountQueryRows(u64),
     EditSql(editor::Command),
     View(menu::View),
     Settings,
     Language(Language),
     Theme(ThemeSetting),
     Find,
+    Replace,
     Shortcuts,
+    CheckUpdates,
+    About,
     Exit,
     QueryWith(String, String),
+    InsertSql(String),
     OpenFile,
     SaveFile(bool),
     Activate(u64),
     Close(u64),
     Bind(String),
     Run,
+    RunAll,
+    Explain,
+    Commit(String),
+    Rollback(String),
     Cancel(String),
     Export,
     Cell(String, String),
+    EditCell(usize, usize),
+    ToggleDeleteRow(usize),
+    AddTableRow,
+    ReviewTableEdits,
 }
 
 pub struct App {
@@ -168,21 +255,26 @@ pub struct App {
     profiles: Vec<Profile>,
     profile_read_failed: bool,
     sessions: HashMap<String, Session>,
+    collapsed_connections: HashSet<String>,
     tabs: Vec<Tab>,
     active: u64,
     next: u64,
     preferred: Option<String>,
     filter: String,
+    history_filter: String,
     notice: Option<(String, bool)>,
     history: VecDeque<History>,
     last_sql: HashMap<String, String>,
+    last_window_size: Option<(f32, f32)>,
     dialog: Option<Dialog>,
     allow_exit: bool,
     focus_editor: Option<u64>,
-    last_find: String,
-    find_match_case: bool,
     next_lookup: u64,
     lookup: Option<PendingLookup>,
+    about_icon: Option<TextureHandle>,
+    startup_update_rx: Option<mpsc::Receiver<Result<updater::CheckStatus, String>>>,
+    available_update: Option<updater::ReleaseInfo>,
+    pending_table_refresh: Option<(String, String, String)>,
 }
 
 struct PendingLookup {
@@ -193,6 +285,16 @@ struct PendingLookup {
 }
 
 impl App {
+    pub fn new_with_files(ctx: &Context, files: Vec<PathBuf>) -> Self {
+        let mut app = Self::new(ctx);
+        for path in files {
+            if path.is_file() {
+                app.open_sql_path(path);
+            }
+        }
+        app
+    }
+
     pub fn new(ctx: &Context) -> Self {
         style::setup(ctx);
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
@@ -228,36 +330,176 @@ impl App {
             profiles,
             notice,
             sessions: HashMap::new(),
+            collapsed_connections: HashSet::new(),
             tabs: Vec::new(),
             active: 0,
             next: 1,
             filter: String::new(),
+            history_filter: String::new(),
             history: VecDeque::new(),
             last_sql: HashMap::new(),
+            last_window_size: None,
             dialog: None,
             allow_exit: false,
             focus_editor: None,
-            last_find: String::new(),
-            find_match_case: false,
             next_lookup: 0,
             lookup: None,
+            about_icon: None,
+            startup_update_rx: None,
+            available_update: None,
+            pending_table_refresh: None,
         };
-        app.new_query(
-            "SELECT VERSION() AS mysql_version;\n".into(),
-            app.preferred.clone(),
-            None,
-        );
+        if cfg!(not(test)) && app.settings.check_updates_on_startup {
+            app.startup_update_rx = Some(updater::check_latest_async(ctx.clone()));
+        }
+        let saved = session_store::load();
+        for item in saved.history.into_iter().take(app.settings.history_limit) {
+            app.history.push_back(History {
+                profile_id: item.profile_id,
+                connection: item.connection,
+                sql: item.sql,
+                elapsed: std::time::Duration::from_millis(item.elapsed_ms),
+                error: item.error,
+                reopen: item.reopen,
+                timestamp: item.timestamp,
+            });
+        }
+        if app.settings.restore_workspace && !saved.tabs.is_empty() {
+            let valid_profiles: HashSet<&str> =
+                app.profiles.iter().map(|p| p.id.as_str()).collect();
+            for tab in saved.tabs {
+                let id = app.next;
+                app.next += 1;
+                let profile = tab
+                    .profile
+                    .filter(|p| valid_profiles.contains(p.as_str()))
+                    .or_else(|| app.preferred.clone());
+                let name = if tab.name.is_empty() {
+                    msg!("Query {id}", "查询 {id}")
+                } else {
+                    tab.name
+                };
+                app.tabs.push(Tab {
+                    id,
+                    name,
+                    profile,
+                    content: Content::Query(Query {
+                        selections: HashMap::new(),
+                        assist: Box::default(),
+                        sql: tab.sql,
+                        last_executed_sql: None,
+                        path: tab.path,
+                        dirty: tab.dirty,
+                        report: None,
+                        selected_output: 0,
+                        history: false,
+                        result_fraction: tab.result_fraction,
+                        server_page: 0,
+                        server_page_size: None,
+                        total_row_count: None,
+                        counting_rows: false,
+                        page_jump: String::new(),
+                    }),
+                });
+            }
+            app.active = app
+                .tabs
+                .get(saved.active_index.min(app.tabs.len().saturating_sub(1)))
+                .map_or(0, |t| t.id);
+        } else {
+            app.new_query(
+                "SELECT VERSION() AS mysql_version;\n".into(),
+                app.preferred.clone(),
+                None,
+            );
+        }
         app.focus_editor = None;
         app
     }
 
-    fn new_query(&mut self, sql: String, profile: Option<String>, path: Option<PathBuf>) {
+    fn about_icon_texture(&mut self, ctx: &Context) -> TextureHandle {
+        self.about_icon
+            .get_or_insert_with(|| {
+                let image = ColorImage::from_rgba_unmultiplied([64, 64], crate::APP_ICON_RGBA);
+                ctx.load_texture("dockline-about-icon", image, TextureOptions::LINEAR)
+            })
+            .clone()
+    }
+
+    fn start_update_check(&mut self, ctx: &Context, interactive: bool) {
+        if interactive {
+            if let Some(release) = self.available_update.clone() {
+                self.dialog = Some(Dialog::Update(Box::new(dialog::UpdateDialog::Available(
+                    release,
+                ))));
+            } else {
+                self.dialog = Some(Dialog::Update(Box::new(dialog::UpdateDialog::Checking(
+                    updater::check_latest_async(ctx.clone()),
+                ))));
+            }
+        } else {
+            self.startup_update_rx = Some(updater::check_latest_async(ctx.clone()));
+        }
+    }
+
+    fn save_workspace(&self) {
+        let mut saved_tabs = Vec::new();
+        let mut active_index = 0usize;
+        for tab in &self.tabs {
+            if let Content::Query(q) = &tab.content {
+                if tab.id == self.active {
+                    active_index = saved_tabs.len();
+                }
+                saved_tabs.push(session_store::SavedTab {
+                    name: tab.name.clone(),
+                    profile: tab.profile.clone(),
+                    sql: q.sql.clone(),
+                    path: q.path.clone(),
+                    dirty: q.dirty,
+                    result_fraction: q.result_fraction,
+                });
+            }
+        }
+        let history = self
+            .history
+            .iter()
+            .map(|h| session_store::SavedHistory {
+                profile_id: h.profile_id.clone(),
+                connection: h.connection.clone(),
+                sql: h.sql.clone(),
+                elapsed_ms: h.elapsed.as_millis() as u64,
+                error: h.error,
+                reopen: h.reopen,
+                timestamp: h.timestamp,
+            })
+            .collect();
+        let (window_width, window_height) = self
+            .last_window_size
+            .map_or((None, None), |(w, h)| (Some(w), Some(h)));
+        let _ = session_store::save(session_store::WorkspaceState {
+            tabs: saved_tabs,
+            active_index,
+            history,
+            window_width,
+            window_height,
+        });
+    }
+
+    fn new_query_titled(
+        &mut self,
+        title: Option<String>,
+        sql: String,
+        profile: Option<String>,
+        path: Option<PathBuf>,
+    ) {
         let id = self.next;
         self.next += 1;
-        let name = path.as_ref().and_then(|path| path.file_name()).map_or_else(
-            || msg!("Query {id}", "查询 {id}"),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = title.unwrap_or_else(|| {
+            path.as_ref().and_then(|path| path.file_name()).map_or_else(
+                || msg!("Query {id}", "查询 {id}"),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        });
         self.tabs.push(Tab {
             id,
             name,
@@ -266,16 +508,26 @@ impl App {
                 selections: HashMap::new(),
                 assist: Box::default(),
                 sql,
+                last_executed_sql: None,
                 path,
                 dirty: false,
                 report: None,
                 selected_output: 0,
                 history: false,
                 result_fraction: None,
+                server_page: 0,
+                server_page_size: None,
+                total_row_count: None,
+                counting_rows: false,
+                page_jump: String::new(),
             }),
         });
         self.active = id;
         self.focus_editor = Some(id);
+    }
+
+    fn new_query(&mut self, sql: String, profile: Option<String>, path: Option<PathBuf>) {
+        self.new_query_titled(None, sql, profile, path);
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -363,15 +615,19 @@ impl App {
             tab.profile = Some(id.clone());
         }
         self.preferred = Some(id.clone());
+        self.collapsed_connections.remove(&id);
+        let timeout = Duration::from_secs(u64::from(self.settings.query_timeout_secs));
         self.sessions.insert(
             id,
             Session {
                 default_schema: (!profile.database.is_empty()).then(|| profile.database.clone()),
                 columns: HashMap::new(),
-                workers: db::Workers::new(&profile, password, ctx.clone()),
+                expanded_tables: HashSet::new(),
+                workers: db::Workers::new(&profile, password, timeout, ctx.clone()),
                 info: None,
                 running: None,
                 cancelling: false,
+                in_transaction: false,
                 schemas: Load::Loading,
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
@@ -492,6 +748,18 @@ impl App {
     }
 
     fn process_events(&mut self) {
+        if let Some(rx) = &self.startup_update_rx {
+            match rx.try_recv() {
+                Ok(Ok(updater::CheckStatus::Available(release))) => {
+                    self.available_update = Some(release);
+                    self.startup_update_rx = None;
+                }
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.startup_update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let events: Vec<_> = self
             .sessions
             .iter()
@@ -518,8 +786,122 @@ impl App {
                     table,
                     result,
                 } => {
-                    if let Some(slot) = session.columns.get_mut(&(schema, table)) {
-                        *slot = result.into();
+                    let loaded = match result {
+                        Ok(cols) => {
+                            let clone = cols.clone();
+                            if let Some(slot) =
+                                session.columns.get_mut(&(schema.clone(), table.clone()))
+                            {
+                                *slot = Load::Ready(cols);
+                            } else {
+                                session
+                                    .columns
+                                    .insert((schema.clone(), table.clone()), Load::Ready(cols));
+                            }
+                            Some(clone)
+                        }
+                        Err(err) => {
+                            if let Some(slot) =
+                                session.columns.get_mut(&(schema.clone(), table.clone()))
+                            {
+                                *slot = Load::Error(err.message);
+                            }
+                            None
+                        }
+                    };
+                    if let Some(cols) = loaded {
+                        self.patch_open_grids_with_columns(&id, &schema, &table, &cols);
+                    }
+                }
+                db::Event::SchemaMetadata { schema, result } => match result {
+                    Ok(meta) => {
+                        self.dialog = Some(Dialog::EditSchema {
+                            state: table_editor::SchemaEditState::from_meta(id.clone(), meta),
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        self.notice(
+                            msg!(
+                                "Could not load database {schema}: {}",
+                                "无法加载数据库 {schema} 信息：{}",
+                                error.message
+                            ),
+                            true,
+                        );
+                    }
+                },
+                db::Event::TableStructure {
+                    schema,
+                    table,
+                    result,
+                } => match result {
+                    Ok(structure) => {
+                        self.dialog = Some(Dialog::EditTable {
+                            state: Box::new(table_editor::TableEditState::from_structure(
+                                id.clone(),
+                                structure,
+                            )),
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        self.notice(
+                            msg!(
+                                "Could not load table {schema}.{table}: {}",
+                                "无法加载表 {schema}.{table} 结构：{}",
+                                error.message
+                            ),
+                            true,
+                        );
+                    }
+                },
+                db::Event::EditObjectDdl { object, result } => match result {
+                    Ok(ddl) => {
+                        let title = msg!(
+                            "Edit {} · {}",
+                            "编辑{} · {}",
+                            tr(object.kind.keyword()),
+                            object.name
+                        );
+                        self.new_query_titled(Some(title), ddl, Some(id.clone()), None);
+                    }
+                    Err(error) => {
+                        self.notice(
+                            msg!(
+                                "Could not load definition for {}: {}",
+                                "无法加载 {} 的定义：{}",
+                                object.name,
+                                error.message
+                            ),
+                            true,
+                        );
+                    }
+                },
+                db::Event::RowCounted { tab, result } => {
+                    if let Some(Tab {
+                        content: Content::Query(query),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        query.counting_rows = false;
+                        match result {
+                            Ok(total) => query.total_row_count = Some(total),
+                            Err(error) => {
+                                let disconnect = error.disconnected;
+                                self.notice(
+                                    msg!(
+                                        "Could not count rows: {}",
+                                        "统计总行数失败：{}",
+                                        error.message
+                                    ),
+                                    true,
+                                );
+                                if disconnect {
+                                    self.disconnect(&id);
+                                }
+                            }
+                        }
                     }
                 }
                 db::Event::Connected(Ok(info)) => {
@@ -552,6 +934,26 @@ impl App {
                         true,
                     );
                 }
+                db::Event::Reconnected(info) => {
+                    session.info = Some(info);
+                    self.notice(msg!("Reconnected to {name}", "已自动重连 {name}"), false);
+                }
+                db::Event::Exported(Ok((rows, path))) => {
+                    self.notice(
+                        msg!(
+                            "Exported {rows} rows to {}",
+                            "已导出 {rows} 行到 {}",
+                            path.display()
+                        ),
+                        false,
+                    );
+                }
+                db::Event::Exported(Err(error)) => {
+                    self.notice(
+                        msg!("Could not export results: {error}", "无法导出结果：{error}"),
+                        true,
+                    );
+                }
                 db::Event::Schemas(result) => {
                     session.schemas = result.into();
                     if let Load::Ready(schemas) = &session.schemas {
@@ -578,12 +980,18 @@ impl App {
                     }
                 }
                 db::Event::Inspected { tab, kind, result } => {
+                    let mut load: Load<db::Grid> = result.into();
+                    if kind == db::Inspection::Data
+                        && let Load::Ready(grid) = &mut load
+                    {
+                        self.enrich_grid_and_fetch_missing(&id, grid);
+                    }
                     if let Some(Tab {
                         content: Content::Object(inspector),
                         ..
                     }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
                     {
-                        inspector.results.insert(kind, result.into());
+                        inspector.results.insert(kind, load);
                         inspector.selections.remove(&kind);
                     }
                 }
@@ -596,7 +1004,28 @@ impl App {
                         );
                     }
                 }
-                db::Event::Executed { tab, report } => {
+                db::Event::SchemaChanged(Ok(schema)) => {
+                    session.default_schema = Some(schema.clone());
+                    self.notice(
+                        msg!("Active schema · {schema}", "当前数据库 · {schema}"),
+                        false,
+                    );
+                }
+                db::Event::SchemaChanged(Err(error)) => {
+                    let disconnect = error.disconnected;
+                    self.notice(
+                        msg!(
+                            "Could not switch schema: {}",
+                            "无法切换数据库：{}",
+                            error.message
+                        ),
+                        true,
+                    );
+                    if disconnect {
+                        self.disconnect(&id);
+                    }
+                }
+                db::Event::Executed { tab, mut report } => {
                     session.running = None;
                     let error = report.failure.is_some();
                     let disconnect = report
@@ -604,8 +1033,13 @@ impl App {
                         .as_ref()
                         .is_some_and(|error| error.disconnected);
                     if let Some(sql) = self.last_sql.remove(&id) {
-                        if !error && let Some(schema) = crate::sql::completion::last_use(&sql) {
-                            session.default_schema = Some(schema);
+                        if !error {
+                            if let Some(schema) = crate::sql::completion::last_use(&sql) {
+                                session.default_schema = Some(schema);
+                            }
+                            if let Some(tx) = crate::sql::transaction_change(&sql) {
+                                session.in_transaction = tx;
+                            }
                         }
                         let reopen = sql.len() <= 128 * 1024;
                         let sql = if reopen {
@@ -613,6 +1047,10 @@ impl App {
                         } else {
                             format!("{}…", sql.chars().take(400).collect::<String>())
                         };
+                        let timestamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
                         self.history.push_front(History {
                             profile_id: id.clone(),
                             connection: name.clone(),
@@ -620,8 +1058,10 @@ impl App {
                             elapsed: report.elapsed,
                             error,
                             reopen,
+                            timestamp,
                         });
                         self.history.truncate(self.settings.history_limit);
+                        self.save_workspace();
                     }
                     self.notice = Some((
                         if disconnect {
@@ -640,6 +1080,11 @@ impl App {
                         },
                         error,
                     ));
+                    for output in &mut report.outputs {
+                        if let db::Output::Grid(grid) = output {
+                            self.enrich_grid_and_fetch_missing(&id, grid);
+                        }
+                    }
                     if let Some(Tab {
                         content: Content::Query(query),
                         ..
@@ -650,9 +1095,54 @@ impl App {
                             .iter()
                             .position(|out| matches!(out, db::Output::Grid(_)))
                             .unwrap_or_default();
+                        if let Some((p, sz)) = report.server_page {
+                            query.server_page = p;
+                            query.server_page_size = Some(sz);
+                        }
                         query.report = Some(report);
                         query.selections.clear();
                         query.history = false;
+                    } else if let Some(Tab {
+                        content: Content::Object(inspector),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        if let Some(failure) = &report.failure {
+                            self.notice(
+                                msg!(
+                                    "Could not apply changes: {}",
+                                    "无法提交修改：{}",
+                                    failure.message
+                                ),
+                                true,
+                            );
+                        } else {
+                            inspector.edits.clear();
+                            self.notice(tr("Table changes applied"), false);
+                            self.inspect(db::Inspection::Data, true);
+                        }
+                    }
+                    if !error
+                        && let Some((ref_profile, ref_schema, ref_table)) =
+                            self.pending_table_refresh.take()
+                        && ref_profile == id
+                        && let Some(session) = self.sessions.get_mut(&id)
+                    {
+                        session.columns.remove(&(ref_schema.clone(), ref_table));
+                        let group = session
+                            .groups
+                            .entry(ref_schema.clone())
+                            .or_default()
+                            .entry(db::ObjectKind::Table)
+                            .or_default();
+                        request_objects(
+                            &session.workers,
+                            &ref_schema,
+                            db::ObjectKind::Table,
+                            group,
+                        );
+                    } else if error {
+                        self.pending_table_refresh = None;
                     }
                     if disconnect {
                         self.disconnect(&id);
@@ -678,7 +1168,218 @@ impl App {
         }
     }
 
-    fn run(&mut self, ctx: &Context) {
+    fn apply_column_info_to_grid(
+        grid: &mut db::Grid,
+        schema: &str,
+        table: &str,
+        cols: &[db::ColumnInfo],
+    ) {
+        for meta in &mut grid.column_meta {
+            if meta.org_table.eq_ignore_ascii_case(table)
+                && (meta.schema.is_empty() || meta.schema.eq_ignore_ascii_case(schema))
+                && let Some(info) = cols.iter().find(|c| {
+                    c.name.eq_ignore_ascii_case(if meta.org_name.is_empty() {
+                        &meta.name
+                    } else {
+                        &meta.org_name
+                    })
+                })
+            {
+                if !info.column_type.is_empty() {
+                    meta.type_name = info.column_type.clone();
+                }
+                if !info.comment.is_empty() {
+                    meta.comment = info.comment.clone();
+                }
+                if info.is_primary_key {
+                    meta.is_primary_key = true;
+                }
+            }
+        }
+    }
+
+    fn patch_open_grids_with_columns(
+        &mut self,
+        profile_id: &str,
+        schema: &str,
+        table: &str,
+        cols: &[db::ColumnInfo],
+    ) {
+        for tab in &mut self.tabs {
+            if tab.profile.as_deref() != Some(profile_id) {
+                continue;
+            }
+            match &mut tab.content {
+                Content::Query(query) => {
+                    if let Some(report) = &mut query.report {
+                        for output in &mut report.outputs {
+                            if let db::Output::Grid(grid) = output {
+                                Self::apply_column_info_to_grid(grid, schema, table, cols);
+                            }
+                        }
+                    }
+                }
+                Content::Object(inspector) => {
+                    if let Some(Load::Ready(grid)) =
+                        inspector.results.get_mut(&db::Inspection::Data)
+                    {
+                        Self::apply_column_info_to_grid(grid, schema, table, cols);
+                    }
+                }
+            }
+        }
+    }
+
+    fn enrich_grid_and_fetch_missing(&mut self, profile_id: &str, grid: &mut db::Grid) {
+        let Some(session) = self.sessions.get_mut(profile_id) else {
+            return;
+        };
+        let fallback_schema = session.default_schema.clone().unwrap_or_default();
+        let mut needed: Vec<(String, String)> = Vec::new();
+        for meta in &grid.column_meta {
+            if meta.org_table.is_empty() {
+                continue;
+            }
+            let schema = if meta.schema.is_empty() {
+                fallback_schema.clone()
+            } else {
+                meta.schema.clone()
+            };
+            if schema.is_empty() {
+                continue;
+            }
+            let key = (schema, meta.org_table.clone());
+            if !needed.contains(&key) {
+                needed.push(key);
+            }
+        }
+        let mut cached_pairs: Vec<(String, String, Vec<db::ColumnInfo>)> = Vec::new();
+        for (schema, table) in needed {
+            match session.columns.get(&(schema.clone(), table.clone())) {
+                Some(Load::Ready(cols)) => cached_pairs.push((schema, table, cols.clone())),
+                Some(Load::Loading) => {}
+                _ => {
+                    suggestions::load(session, suggestions::Need::Columns(schema, table));
+                }
+            }
+        }
+        for (schema, table, cols) in cached_pairs {
+            Self::apply_column_info_to_grid(grid, &schema, &table, &cols);
+        }
+    }
+
+    fn apply_table_ddl(&mut self, profile_id: String, schema: String, table: String, sql: String) {
+        self.pending_table_refresh = Some((profile_id.clone(), schema, table));
+        let tab_id = self.active;
+        self.run_sql(sql, profile_id, tab_id);
+    }
+
+    fn run_sql(&mut self, sql: String, profile_id: String, tab_id: u64) {
+        self.run_sql_opts(sql, profile_id, tab_id, None, true);
+    }
+
+    fn run_sql_opts(
+        &mut self,
+        sql: String,
+        profile_id: String,
+        tab_id: u64,
+        server_page: Option<(usize, usize)>,
+        reset_count: bool,
+    ) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        if let Some(profile) = self.get_profile(&profile_id) {
+            let risk = crate::sql::write_statement_risk(&sql);
+            if profile.read_only && risk != crate::sql::WriteRisk::ReadOnly {
+                self.notice(tr("Read-only connection: write statement blocked."), true);
+                return;
+            }
+            let reason = match risk {
+                crate::sql::WriteRisk::Dangerous(msg) if self.settings.confirm_dangerous_sql => {
+                    Some(msg)
+                }
+                crate::sql::WriteRisk::SafeWrite
+                    if self.settings.confirm_production_writes
+                        && profile.environment == profiles::Environment::Production =>
+                {
+                    Some("Write statement on Production connection")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.dialog = Some(Dialog::ConfirmSql {
+                    tab: tab_id,
+                    profile_id,
+                    connection_name: profile.name.clone(),
+                    reason,
+                    sql,
+                });
+                return;
+            }
+        }
+        self.run_sql_unchecked_opts(sql, profile_id, tab_id, server_page, reset_count);
+    }
+
+    fn run_sql_unchecked(&mut self, sql: String, profile_id: String, tab_id: u64) {
+        self.run_sql_unchecked_opts(sql, profile_id, tab_id, None, true);
+    }
+
+    fn run_sql_unchecked_opts(
+        &mut self,
+        sql: String,
+        profile_id: String,
+        tab_id: u64,
+        server_page: Option<(usize, usize)>,
+        reset_count: bool,
+    ) {
+        if sql.trim().is_empty() {
+            return;
+        }
+        let Some(session) = self
+            .sessions
+            .get(&profile_id)
+            .filter(|s| s.info.is_some() && s.running.is_none() && !s.cancelling)
+        else {
+            return;
+        };
+        if session
+            .workers
+            .query
+            .send(db::QueryJob::Execute(db::Run {
+                tab: tab_id,
+                sql: sql.clone(),
+                row_limit: self.settings.results.query_rows,
+                auto_limit: self.settings.results.auto_limit,
+                server_page,
+            }))
+            .is_err()
+        {
+            self.disconnect(&profile_id);
+            self.notice(tr("The query session ended. Reconnect to run SQL."), true);
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(&profile_id) {
+            session.running = Some(tab_id);
+        }
+        if let Some(Tab {
+            content: Content::Query(q),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            q.last_executed_sql = Some(sql.clone());
+            q.history = false;
+            if reset_count {
+                q.total_row_count = None;
+                q.counting_rows = false;
+                q.page_jump.clear();
+            }
+        }
+        self.last_sql.insert(profile_id, sql);
+        self.notice(tr("Running query…"), false);
+    }
+
+    fn run(&mut self, ctx: &Context, run_all: bool, explain: bool) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -689,39 +1390,19 @@ impl App {
             return;
         };
         let tab_id = tab.id;
-        let Some(session) = self
-            .sessions
-            .get(&id)
-            .filter(|s| s.info.is_some() && s.running.is_none() && !s.cancelling)
-        else {
-            return;
-        };
-        let sql = editor::selection(ctx, tab_id, &query.sql);
+        let page_size = query
+            .server_page_size
+            .unwrap_or(self.settings.results.page_size);
+        let mut sql = editor::active_sql(ctx, tab_id, &query.sql, run_all);
         if sql.trim().is_empty() {
             return;
         }
-        if session
-            .workers
-            .query
-            .send(db::Run {
-                tab: tab_id,
-                sql: sql.clone(),
-                row_limit: self.settings.results.query_rows,
-            })
-            .is_err()
-        {
-            self.disconnect(&id);
-            self.notice(tr("The query session ended. Reconnect to run SQL."), true);
-            return;
+        if explain {
+            sql = format!("EXPLAIN {sql}");
         }
-        if let Some(session) = self.sessions.get_mut(&id) {
-            session.running = Some(tab_id);
-        }
-        self.last_sql.insert(id, sql);
-        if let Some(query) = self.active_query() {
-            query.history = false;
-        }
-        self.notice(tr("Running query…"), false);
+        let server_page =
+            (!run_all && !explain && self.settings.results.auto_limit).then_some((0, page_size));
+        self.run_sql_opts(sql, id, tab_id, server_page, true);
     }
 
     fn open_file(&mut self) {
@@ -731,6 +1412,10 @@ impl App {
         else {
             return;
         };
+        self.open_sql_path(path);
+    }
+
+    fn open_sql_path(&mut self, path: PathBuf) {
         let result = fs::metadata(&path).and_then(|meta| {
             if meta.len() > SQL_FILE_LIMIT {
                 return Err(std::io::Error::other(tr("SQL files are limited to 4 MiB.")));
@@ -805,10 +1490,93 @@ impl App {
         }
     }
 
-    fn export(&mut self) {
+    fn open_export_dialog(&mut self) {
         let Some(tab) = self.active_tab() else {
             return;
         };
+        let online = tab
+            .profile
+            .as_deref()
+            .and_then(|id| self.sessions.get(id))
+            .is_some_and(|s| s.info.is_some());
+        let (has_grid, can_stream) = match &tab.content {
+            Content::Query(q) => (
+                q.report
+                    .as_ref()
+                    .and_then(|r| r.outputs.get(q.selected_output))
+                    .is_some_and(|o| matches!(o, db::Output::Grid(_))),
+                online && q.last_executed_sql.is_some(),
+            ),
+            Content::Object(i) => (
+                i.kind != db::Inspection::Definition
+                    && matches!(i.results.get(&i.kind), Some(Load::Ready(_))),
+                online && i.kind == db::Inspection::Data,
+            ),
+        };
+        if !has_grid {
+            return;
+        }
+        self.dialog = Some(Dialog::Export {
+            format: self.settings.results.default_export,
+            full_query: false,
+            can_stream,
+        });
+    }
+
+    fn perform_export(&mut self, format: db::ExportFormat, full_query: bool) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let ext = format.extension();
+        let default_name = match &tab.content {
+            Content::Object(i) => format!("{}.{ext}", i.object.name),
+            Content::Query(_) => format!("results.{ext}"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(format.label(), &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let table_name = match &tab.content {
+            Content::Object(i) => Some(i.object.qualified()),
+            Content::Query(_) => None,
+        };
+        let cfg = db::ExportOptions {
+            format,
+            csv_bom: self.settings.results.csv_bom,
+            csv_null_literal: self.settings.results.csv_null_literal,
+            table_name,
+        };
+        if full_query
+            && let Some(profile_id) = tab.profile.as_deref()
+            && let Some(session) = self.sessions.get(profile_id).filter(|s| s.info.is_some())
+        {
+            let sql = match &tab.content {
+                Content::Query(q) => q.last_executed_sql.clone(),
+                Content::Object(i) if i.kind == db::Inspection::Data => {
+                    let mut s = format!("SELECT * FROM {}", i.object.qualified());
+                    if !i.data_filter.trim().is_empty() {
+                        s.push_str(" WHERE ");
+                        s.push_str(i.data_filter.trim());
+                    }
+                    if !i.data_order.trim().is_empty() {
+                        s.push_str(" ORDER BY ");
+                        s.push_str(i.data_order.trim());
+                    }
+                    Some(s)
+                }
+                _ => None,
+            };
+            if let Some(sql) = sql {
+                session
+                    .workers
+                    .stream_export(sql, session.default_schema.clone(), path, cfg);
+                self.notice(tr("Exporting full query in background…"), false);
+                return;
+            }
+        }
         let grid = match &tab.content {
             Content::Query(query) => match query
                 .report
@@ -823,38 +1591,11 @@ impl App {
                 _ => return,
             },
         };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr("Comma-separated values"), &["csv"])
-            .set_file_name("results.csv")
-            .save_file()
-        else {
-            return;
-        };
-        let result = (|| -> Result<(), csv::Error> {
-            let mut file = fs::File::create(&path)?;
-            if self.settings.results.csv_bom {
-                file.write_all(b"\xEF\xBB\xBF")?;
-            }
-            let mut writer = csv::Writer::from_writer(file);
-            writer.write_record(&grid.columns)?;
-            for row in &grid.rows {
-                writer.write_record(row.iter().map(|cell| {
-                    if matches!(cell, db::Cell::Null) && !self.settings.results.csv_null_literal {
-                        ""
-                    } else {
-                        cell.text()
-                    }
-                }))?;
-            }
-            writer.flush()?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.notice(
+        match db::export_grid(grid, &path, &cfg) {
+            Ok(rows) => self.notice(
                 msg!(
-                    "Exported {} rows to {}",
-                    "已导出 {} 行到 {}",
-                    grid.rows.len(),
+                    "Exported {rows} rows to {}",
+                    "已导出 {rows} 行到 {}",
                     path.display()
                 ),
                 false,
@@ -866,7 +1607,12 @@ impl App {
         }
     }
 
-    fn open_object(&mut self, profile: String, object: db::SchemaObject, definition: bool) {
+    fn open_object(
+        &mut self,
+        profile: String,
+        object: db::SchemaObject,
+        initial_kind: Option<db::Inspection>,
+    ) {
         self.lookup = None;
         if let Some((tab, kind)) = self.tabs.iter().find_map(|tab| match &tab.content {
             Content::Object(inspector)
@@ -877,23 +1623,23 @@ impl App {
             _ => None,
         }) {
             self.active = tab;
-            self.inspect(
-                if definition {
-                    db::Inspection::Definition
-                } else {
-                    kind
-                },
-                false,
-            );
+            let target = initial_kind
+                .filter(|k| k.supported_by(object.kind))
+                .unwrap_or(kind);
+            self.inspect(target, false);
             return;
         }
         let id = self.next;
         self.next += 1;
-        let kind = if definition || !object.kind.has_rows() {
-            db::Inspection::Definition
-        } else {
-            db::Inspection::Columns
-        };
+        let kind = initial_kind
+            .filter(|k| k.supported_by(object.kind))
+            .unwrap_or_else(|| {
+                if object.kind.has_rows() {
+                    db::Inspection::Columns
+                } else {
+                    db::Inspection::Definition
+                }
+            });
         self.tabs.push(Tab {
             id,
             name: object.name.clone(),
@@ -903,6 +1649,11 @@ impl App {
                 kind,
                 results: HashMap::new(),
                 selections: HashMap::new(),
+                data_filter: String::new(),
+                data_order: String::new(),
+                data_page: 0,
+                data_page_size: None,
+                edits: edits::TableEdits::default(),
             }),
         });
         self.active = id;
@@ -987,7 +1738,11 @@ impl App {
                 true,
             ),
             1 => {
-                self.open_object(profile, objects.pop().unwrap(), true);
+                self.open_object(
+                    profile,
+                    objects.pop().unwrap(),
+                    Some(db::Inspection::Definition),
+                );
             }
             _ => {
                 self.dialog = Some(Dialog::ChooseObject {
@@ -1023,6 +1778,15 @@ impl App {
         else {
             return;
         };
+        let limit = inspector
+            .data_page_size
+            .unwrap_or(self.settings.results.preview_rows);
+        let data = db::DataQuery {
+            filter: inspector.data_filter.clone(),
+            order_by: inspector.data_order.clone(),
+            limit,
+            offset: inspector.data_page.saturating_mul(limit),
+        };
         if session
             .workers
             .browse
@@ -1030,12 +1794,37 @@ impl App {
                 tab: tab.id,
                 object: inspector.object.clone(),
                 kind,
-                preview_limit: self.settings.results.preview_rows,
+                data,
             })
             .is_ok()
         {
             inspector.results.insert(kind, Load::Loading);
         }
+    }
+
+    fn stage_table_cell(&mut self, tab_id: u64, row: usize, col: usize, value: Option<String>) {
+        if let Some(Tab {
+            content: Content::Object(inspector),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(Load::Ready(grid)) = inspector.results.get(&db::Inspection::Data)
+        {
+            inspector.edits.stage_cell(row, col, value, grid);
+        }
+    }
+
+    fn stage_insert_row(&mut self, tab_id: u64, row: Vec<Option<String>>) {
+        if let Some(Tab {
+            content: Content::Object(inspector),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            inspector.edits.inserted_rows.push(row);
+        }
+    }
+
+    fn apply_table_edits(&mut self, tab_id: u64, profile_id: String, sql: String) {
+        self.run_sql_unchecked(sql, profile_id, tab_id);
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -1069,6 +1858,24 @@ impl App {
                         false,
                     ))));
                 }
+            }
+            Action::DuplicateConnection(id) => {
+                if let Some(profile) = self.get_profile(&id) {
+                    let mut copy = profile.clone();
+                    copy.id = profiles::new_id();
+                    copy.credential_id = None;
+                    copy.name = msg!("{} (copy)", "{}（副本）", copy.name);
+                    self.dialog = Some(Dialog::Connection(Box::new(dialog::Connection::new(
+                        copy,
+                        false,
+                        self.settings.remember_password,
+                    ))));
+                }
+            }
+            Action::RunDiagnostic(id, sql) => {
+                self.new_query(sql.clone(), Some(id.clone()), None);
+                let tab_id = self.active;
+                self.run_sql_unchecked(sql, id, tab_id);
             }
             Action::Connect(id) => {
                 if self.sessions.contains_key(&id) {
@@ -1112,6 +1919,60 @@ impl App {
                     };
                 }
             }
+            Action::ToggleConnectionFold(id) => {
+                if !self.collapsed_connections.remove(&id) {
+                    self.collapsed_connections.insert(id);
+                }
+            }
+            Action::CollapseAll(target) => match target {
+                Some(id) => {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.expanded.clear();
+                        session.expanded_tables.clear();
+                        for groups in session.groups.values_mut() {
+                            for group in groups.values_mut() {
+                                group.expanded = false;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (id, session) in &mut self.sessions {
+                        self.collapsed_connections.insert(id.clone());
+                        session.expanded.clear();
+                        session.expanded_tables.clear();
+                        for groups in session.groups.values_mut() {
+                            for group in groups.values_mut() {
+                                group.expanded = false;
+                            }
+                        }
+                    }
+                }
+            },
+            Action::ToggleTableExpand(id, schema, table) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let key = (schema.clone(), table.clone());
+                    if !session.expanded_tables.remove(&key) {
+                        session.expanded_tables.insert(key);
+                        suggestions::load(session, suggestions::Need::Columns(schema, table));
+                    }
+                }
+            }
+            Action::UseSchema(id, schema) => {
+                if let Some(session) = self.sessions.get_mut(&id)
+                    && session.info.is_some()
+                    && session.running.is_none()
+                    && !session.cancelling
+                    && session
+                        .workers
+                        .query
+                        .send(db::QueryJob::UseSchema(schema))
+                        .is_err()
+                {
+                    self.disconnect(&id);
+                    self.notice(tr("The query session ended. Reconnect to run SQL."), true);
+                }
+            }
             Action::Schema(id, schema) => {
                 if let Some(session) = self.sessions.get_mut(&id)
                     && !session.expanded.remove(&schema)
@@ -1153,15 +2014,232 @@ impl App {
                     suggestions::load(session, need);
                 }
             }
-            Action::OpenObject(profile, object) => self.open_object(profile, object, false),
-            Action::OpenDefinition(profile, object) => self.open_object(profile, object, true),
+            Action::OpenObject(profile, object) => self.open_object(profile, object, None),
+            Action::OpenDataPreview(profile, object) => {
+                self.open_object(profile, object, Some(db::Inspection::Data))
+            }
+            Action::OpenDefinition(profile, object) => {
+                self.open_object(profile, object, Some(db::Inspection::Definition))
+            }
+            Action::EditSchema(profile, schema) => {
+                if let Some(session) = self.sessions.get(&profile).filter(|s| s.info.is_some()) {
+                    if session
+                        .workers
+                        .browse
+                        .send(db::Browse::SchemaMetadata {
+                            schema: schema.clone(),
+                        })
+                        .is_ok()
+                    {
+                        self.notice(
+                            msg!("Loading database {schema}…", "正在加载数据库 {schema}…"),
+                            false,
+                        );
+                    } else {
+                        self.notice(tr("The catalog session is unavailable."), true);
+                    }
+                }
+            }
+            Action::EditObject(profile, object) => {
+                if let Some(session) = self.sessions.get(&profile).filter(|s| s.info.is_some()) {
+                    let sent = match object.kind {
+                        db::ObjectKind::Table => session
+                            .workers
+                            .browse
+                            .send(db::Browse::TableStructure {
+                                schema: object.schema.clone(),
+                                table: object.name.clone(),
+                            })
+                            .is_ok(),
+                        _ => session
+                            .workers
+                            .browse
+                            .send(db::Browse::EditObjectDdl {
+                                object: object.clone(),
+                            })
+                            .is_ok(),
+                    };
+                    if sent {
+                        self.notice(
+                            msg!(
+                                "Loading {} for editing…",
+                                "正在加载 {} 以进行编辑…",
+                                object.name
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.notice(tr("The catalog session is unavailable."), true);
+                    }
+                }
+            }
+            Action::CreateObjectTemplate(profile, schema, kind) => {
+                let db_id = db::identifier(&schema);
+                let (title, sql) = match kind {
+                    db::ObjectKind::Table => (
+                        msg!("New table · {schema}", "新建表 · {schema}"),
+                        format!(
+                            "USE {db_id};\n\nCREATE TABLE {db_id}.`new_table` (\n    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Primary key',\n    `name` VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'Name',\n    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='';\n"
+                        ),
+                    ),
+                    db::ObjectKind::View => (
+                        msg!("New view · {schema}", "新建视图 · {schema}"),
+                        format!(
+                            "USE {db_id};\n\nCREATE OR REPLACE VIEW {db_id}.`new_view` AS\nSELECT 1 AS `id`;\n"
+                        ),
+                    ),
+                    db::ObjectKind::Procedure => (
+                        msg!("New procedure · {schema}", "新建存储过程 · {schema}"),
+                        format!(
+                            "USE {db_id};\nDROP PROCEDURE IF EXISTS {db_id}.`new_procedure`;\nDELIMITER $$\nCREATE PROCEDURE {db_id}.`new_procedure`()\nBEGIN\n    SELECT 1;\nEND$$\nDELIMITER ;\n"
+                        ),
+                    ),
+                    db::ObjectKind::Function => (
+                        msg!("New function · {schema}", "新建函数 · {schema}"),
+                        format!(
+                            "USE {db_id};\nDROP FUNCTION IF EXISTS {db_id}.`new_function`;\nDELIMITER $$\nCREATE FUNCTION {db_id}.`new_function`()\nRETURNS INT\nDETERMINISTIC\nBEGIN\n    RETURN 1;\nEND$$\nDELIMITER ;\n"
+                        ),
+                    ),
+                    db::ObjectKind::Trigger => (
+                        msg!("New trigger · {schema}", "新建触发器 · {schema}"),
+                        format!(
+                            "USE {db_id};\nDROP TRIGGER IF EXISTS {db_id}.`new_trigger`;\nDELIMITER $$\nCREATE TRIGGER {db_id}.`new_trigger`\nBEFORE INSERT ON {db_id}.`target_table`\nFOR EACH ROW\nBEGIN\n    -- trigger body\nEND$$\nDELIMITER ;\n"
+                        ),
+                    ),
+                    db::ObjectKind::Event => (
+                        msg!("New event · {schema}", "新建事件 · {schema}"),
+                        format!(
+                            "USE {db_id};\nDROP EVENT IF EXISTS {db_id}.`new_event`;\nDELIMITER $$\nCREATE EVENT {db_id}.`new_event`\nON SCHEDULE EVERY 1 DAY\nDO\nBEGIN\n    -- event body\nEND$$\nDELIMITER ;\n"
+                        ),
+                    ),
+                };
+                self.new_query_titled(Some(title), sql, Some(profile), None);
+            }
             Action::LookupDefinition(tab, object) => self.lookup_definition(tab, object),
             Action::Inspect(kind, refresh) => self.inspect(kind, refresh),
             Action::NewQuery => self.new_query(String::new(), self.preferred.clone(), None),
+            Action::DuplicateTab(id) => {
+                if let Some((sql, profile)) = self.tabs.iter().find_map(|tab| match &tab.content {
+                    Content::Query(q) if tab.id == id => Some((q.sql.clone(), tab.profile.clone())),
+                    _ => None,
+                }) {
+                    self.new_query(sql, profile, None);
+                }
+            }
+            Action::CloseOtherTabs(keep_id) => {
+                let ids: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.id != keep_id && !matches!(&t.content, Content::Query(q) if q.dirty)
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.close_tab(id);
+                }
+                self.active = keep_id;
+            }
+            Action::CloseTabsRight(anchor_id) => {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == anchor_id) {
+                    let ids: Vec<_> = self.tabs[pos + 1..]
+                        .iter()
+                        .filter(|t| !matches!(&t.content, Content::Query(q) if q.dirty))
+                        .map(|t| t.id)
+                        .collect();
+                    for id in ids {
+                        self.close_tab(id);
+                    }
+                }
+            }
+            Action::CloseAllTabs => {
+                let ids: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| !matches!(&t.content, Content::Query(q) if q.dirty))
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.close_tab(id);
+                }
+            }
+            Action::SwitchTab(delta) => {
+                if self.tabs.len() > 1
+                    && let Some(pos) = self.tabs.iter().position(|t| t.id == self.active)
+                {
+                    let len = self.tabs.len() as isize;
+                    let next = (pos as isize + delta).rem_euclid(len) as usize;
+                    self.active = self.tabs[next].id;
+                }
+            }
+            Action::ToggleAutoLimit => {
+                let mut draft = self.settings.clone();
+                draft.results.auto_limit = !draft.results.auto_limit;
+                if let Err(error) = self.save_settings(ctx, draft) {
+                    self.notice(
+                        msg!("Could not save settings: {error}", "无法保存设置：{error}"),
+                        true,
+                    );
+                }
+            }
+            Action::QueryPage {
+                tab,
+                page,
+                page_size,
+            } => {
+                let target = self.tabs.iter().find_map(|t| match &t.content {
+                    Content::Query(q) if t.id == tab => {
+                        Some((t.profile.clone()?, q.last_executed_sql.clone()?))
+                    }
+                    _ => None,
+                });
+                if let Some((profile_id, sql)) = target {
+                    self.run_sql_unchecked_opts(
+                        sql,
+                        profile_id,
+                        tab,
+                        Some((page, page_size)),
+                        false,
+                    );
+                }
+            }
+            Action::CountQueryRows(tab) => {
+                let target = self.tabs.iter().find_map(|t| match &t.content {
+                    Content::Query(q) if t.id == tab && !q.counting_rows => {
+                        Some((t.profile.clone()?, q.last_executed_sql.clone()?))
+                    }
+                    _ => None,
+                });
+                if let Some((profile_id, sql)) = target
+                    && let Some(session) = self
+                        .sessions
+                        .get(&profile_id)
+                        .filter(|s| s.info.is_some() && s.running.is_none() && !s.cancelling)
+                {
+                    if session
+                        .workers
+                        .query
+                        .send(db::QueryJob::CountRows { tab, sql })
+                        .is_ok()
+                    {
+                        if let Some(Tab {
+                            content: Content::Query(q),
+                            ..
+                        }) = self.tabs.iter_mut().find(|t| t.id == tab)
+                        {
+                            q.counting_rows = true;
+                        }
+                    } else {
+                        self.disconnect(&profile_id);
+                        self.notice(tr("The query session ended. Reconnect to run SQL."), true);
+                    }
+                }
+            }
             Action::EditSql(command) => {
                 let tab = self.active;
+                let editor_settings = self.settings.editor.clone();
                 if let Some(query) = self.active_query() {
-                    editor::command(ctx, tab, query, command);
+                    editor::command(ctx, tab, query, command, &editor_settings);
                 }
             }
             Action::View(change) => self.change_view(ctx, change),
@@ -1193,18 +2271,32 @@ impl App {
                 }
             }
             Action::Find => {
-                if self.active_query().is_some() {
-                    self.dialog = Some(Dialog::Find {
-                        term: self.last_find.clone(),
-                        match_case: self.find_match_case,
-                        missed: false,
-                        focus: true,
-                    });
+                let tab = self.active;
+                if let Some(query) = self.active_query() {
+                    editor::open_find(ctx, tab, query, false);
+                }
+            }
+            Action::Replace => {
+                let tab = self.active;
+                if let Some(query) = self.active_query() {
+                    editor::open_find(ctx, tab, query, true);
                 }
             }
             Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
+            Action::CheckUpdates => self.start_update_check(ctx, true),
+            Action::About => self.dialog = Some(Dialog::About),
             Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
             Action::QueryWith(profile, sql) => self.new_query(sql, Some(profile), None),
+            Action::InsertSql(sql) => {
+                if let Some(query) = self.active_query() {
+                    query.sql = sql;
+                    query.dirty = true;
+                    query.history = false;
+                    self.focus_editor = Some(self.active);
+                } else {
+                    self.new_query(sql, self.preferred.clone(), None);
+                }
+            }
             Action::OpenFile => self.open_file(),
             Action::SaveFile(as_new) => self.save_file(as_new),
             Action::Activate(id) => {
@@ -1214,9 +2306,11 @@ impl App {
                 }
             }
             Action::Close(id) => {
-                if self.tabs.iter().any(|tab| {
-                    tab.id == id && matches!(&tab.content, Content::Query(query) if query.dirty)
-                }) {
+                if self.settings.confirm_close_dirty
+                    && self.tabs.iter().any(|tab| {
+                        tab.id == id && matches!(&tab.content, Content::Query(query) if query.dirty)
+                    })
+                {
                     self.dialog = Some(Dialog::Close(id));
                 } else {
                     self.close_tab(id);
@@ -1241,7 +2335,17 @@ impl App {
                 tab.profile = Some(profile.clone());
                 self.preferred = Some(profile);
             }
-            Action::Run => self.run(ctx),
+            Action::Run => self.run(ctx, false, false),
+            Action::RunAll => self.run(ctx, true, false),
+            Action::Explain => self.run(ctx, false, true),
+            Action::Commit(id) => {
+                let tab = self.active;
+                self.run_sql_unchecked("COMMIT;".into(), id, tab);
+            }
+            Action::Rollback(id) => {
+                let tab = self.active;
+                self.run_sql_unchecked("ROLLBACK;".into(), id, tab);
+            }
             Action::Cancel(id) => {
                 if let Some(session) = self.sessions.get_mut(&id)
                     && let Some(info) = &session.info
@@ -1253,8 +2357,87 @@ impl App {
                     session.workers.cancel(info.clone());
                 }
             }
-            Action::Export => self.export(),
-            Action::Cell(label, value) => self.dialog = Some(Dialog::Cell { label, value }),
+            Action::Export => self.open_export_dialog(),
+            Action::Cell(label, value) => {
+                self.dialog = Some(Dialog::Cell {
+                    label,
+                    value,
+                    pretty: true,
+                })
+            }
+            Action::EditCell(row, col) => {
+                let tab_id = self.active;
+                if let Some(Tab {
+                    content: Content::Object(inspector),
+                    ..
+                }) = self.tabs.iter().find(|t| t.id == tab_id)
+                    && let Some(Load::Ready(grid)) = inspector.results.get(&db::Inspection::Data)
+                    && let Some(col_name) = grid.columns.get(col)
+                {
+                    let (value, is_null) = match inspector.edits.updates.get(&(row, col)) {
+                        Some(None) => (String::new(), true),
+                        Some(Some(s)) => (s.clone(), false),
+                        None => match grid.rows.get(row).and_then(|r| r.get(col)) {
+                            Some(db::Cell::Null) | None => (String::new(), true),
+                            Some(c) => (c.text().to_owned(), false),
+                        },
+                    };
+                    self.dialog = Some(Dialog::EditCell {
+                        tab: tab_id,
+                        row,
+                        col,
+                        column_name: col_name.clone(),
+                        value,
+                        is_null,
+                    });
+                }
+            }
+            Action::ToggleDeleteRow(row) => {
+                let tab_id = self.active;
+                if let Some(Tab {
+                    content: Content::Object(inspector),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    inspector.edits.toggle_delete(row);
+                }
+            }
+            Action::AddTableRow => {
+                let tab_id = self.active;
+                if let Some(Tab {
+                    content: Content::Object(inspector),
+                    ..
+                }) = self.tabs.iter().find(|t| t.id == tab_id)
+                    && let Some(Load::Ready(grid)) = inspector.results.get(&db::Inspection::Data)
+                {
+                    let columns = grid.columns.clone();
+                    let values = vec![(false, String::new()); columns.len()];
+                    self.dialog = Some(Dialog::InsertRow {
+                        tab: tab_id,
+                        columns,
+                        values,
+                    });
+                }
+            }
+            Action::ReviewTableEdits => {
+                let tab_id = self.active;
+                if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+                    && let Some(profile) = tab.profile.clone()
+                    && let Content::Object(inspector) = &tab.content
+                    && let Some(Load::Ready(grid)) = inspector.results.get(&db::Inspection::Data)
+                {
+                    match inspector.edits.generate_sql(&inspector.object, grid) {
+                        Ok(sql) => {
+                            self.dialog = Some(Dialog::ReviewEdits {
+                                tab: tab_id,
+                                profile,
+                                sql,
+                            });
+                        }
+                        Err(err) => self.notice(tr(err), true),
+                    }
+                }
+            }
         }
     }
 }
@@ -1284,16 +2467,25 @@ fn request_objects(
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_workspace();
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let size = ctx.content_rect().size();
+        if size.x >= 400.0 && size.y >= 300.0 {
+            self.last_window_size = Some((size.x, size.y));
+        }
         locale::set(self.settings.language);
         style::sync(ctx, self.settings.accent);
         self.process_events();
         if ctx.input(|input| input.viewport().close_requested())
             && !self.allow_exit
-            && (self
-                .tabs
-                .iter()
-                .any(|tab| matches!(&tab.content, Content::Query(query) if query.dirty))
+            && ((self.settings.confirm_close_dirty
+                && self
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(&tab.content, Content::Query(query) if query.dirty)))
                 || self
                     .sessions
                     .values()
@@ -1305,12 +2497,19 @@ impl eframe::App for App {
 
         if self.dialog.is_none() {
             for (mods, key, action) in [
+                (
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    Key::Enter,
+                    Action::RunAll,
+                ),
                 (Modifiers::CTRL, Key::Enter, Action::Run),
+                (Modifiers::CTRL, Key::E, Action::Explain),
                 (Modifiers::CTRL, Key::T, Action::NewQuery),
                 (Modifiers::CTRL, Key::W, Action::Close(self.active)),
                 (Modifiers::CTRL, Key::O, Action::OpenFile),
                 (Modifiers::CTRL, Key::Comma, Action::Settings),
                 (Modifiers::CTRL, Key::F, Action::Find),
+                (Modifiers::CTRL, Key::H, Action::Replace),
                 (Modifiers::CTRL, Key::B, Action::View(menu::View::Sidebar)),
                 (Modifiers::ALT, Key::Z, Action::View(menu::View::Wrap)),
                 (
@@ -1340,6 +2539,12 @@ impl eframe::App for App {
                 ),
                 (
                     Modifiers::CTRL | Modifiers::SHIFT,
+                    Key::Tab,
+                    Action::SwitchTab(-1),
+                ),
+                (Modifiers::CTRL, Key::Tab, Action::SwitchTab(1)),
+                (
+                    Modifiers::CTRL | Modifiers::SHIFT,
                     Key::S,
                     Action::SaveFile(true),
                 ),
@@ -1351,17 +2556,22 @@ impl eframe::App for App {
             }
         }
 
+        #[cfg(windows)]
+        chrome::resize_handles(ctx);
         let mut actions = Vec::new();
         menu::show(ctx, self, &mut actions);
         if self.settings.status_bar {
-            workspace::footer(ctx, self);
+            workspace::footer(ctx, self, &mut actions);
         }
         if self.settings.sidebar {
             sidebar::show(ctx, self, &mut actions);
         }
         workspace::show(ctx, self, &mut actions);
-        for action in actions {
-            self.action(ctx, action);
+        if !actions.is_empty() {
+            for action in actions {
+                self.action(ctx, action);
+            }
+            ctx.request_repaint();
         }
         dialog::show(ctx, self);
     }
@@ -1412,7 +2622,7 @@ fn saved_connection_and_preferences_survive_reopening() {
     assert_eq!(tr("Settings"), "设置");
     assert_eq!(app.tabs[0].name, "查询 1");
     assert_eq!(ctx.theme(), Theme::Dark);
-    assert_eq!(style::palette().accent, style::rgb(0xDBC5FF));
+    assert_eq!(style::palette().accent, style::rgb(0xC4B5FD));
 
     app.action(&ctx, Action::Edit(saved.id));
     assert!(matches!(app.dialog, Some(Dialog::Connection(_))));

@@ -1,15 +1,24 @@
-use crate::profiles::{Profile, TlsMode};
+use crate::{
+    profiles::{Profile, TlsMode},
+    ssh,
+};
 use mysql::{Conn, LocalInfileHandler, Opts, OptsBuilder, SslOpts, Value, prelude::Queryable};
 use std::{
     fmt::Write as _,
-    io,
-    sync::mpsc::{self, Receiver, Sender},
+    fs,
+    io::{self, BufWriter, Write as _},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 pub const ROW_LIMIT: usize = 2_000;
 pub const PREVIEW_LIMIT: usize = 200;
+pub const DEFAULT_PAGE_SIZE: usize = 100;
 const SET_LIMIT: usize = 32;
 const CELL_LIMIT: usize = 64 * 1024;
 const RESULT_BUDGET: usize = 16 * 1024 * 1024;
@@ -47,7 +56,7 @@ impl From<mysql::Error> for Failure {
 pub struct SessionInfo {
     pub version: String,
     pub id: u32,
-    cancel_token: Option<String>,
+    pub(crate) cancel_token: Option<String>,
 }
 
 impl SessionInfo {
@@ -56,7 +65,7 @@ impl SessionInfo {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Cell {
     Null,
     Text(String),
@@ -76,12 +85,73 @@ impl Cell {
     }
 }
 
-#[derive(Debug)]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub type_name: String,
+    pub comment: String,
+    pub is_numeric: bool,
+    pub is_json: bool,
+    pub is_binary: bool,
+    pub is_primary_key: bool,
+    pub schema: String,
+    pub table: String,
+    pub org_table: String,
+    pub org_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub column_type: String,
+    pub comment: String,
+    pub is_primary_key: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchemaMeta {
+    pub name: String,
+    pub charset: String,
+    pub collation: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableColumnDef {
+    pub name: String,
+    pub column_type: String,
+    pub nullable: bool,
+    pub default_value: Option<String>,
+    pub extra: String,
+    pub comment: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableIndexDef {
+    pub name: String,
+    pub unique: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TableStructure {
+    pub schema: String,
+    pub name: String,
+    pub engine: String,
+    pub collation: String,
+    pub comment: String,
+    pub columns: Vec<TableColumnDef>,
+    pub indexes: Vec<TableIndexDef>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Grid {
     pub columns: Vec<String>,
+    pub column_meta: Vec<ColumnMeta>,
     pub rows: Vec<Vec<Cell>>,
     pub total_rows: usize,
     pub truncated_cells: bool,
+    pub more_rows: bool,
 }
 
 #[derive(Debug)]
@@ -101,6 +171,7 @@ pub struct RunReport {
     pub failure: Option<Failure>,
     pub elapsed: Duration,
     pub omitted_sets: usize,
+    pub server_page: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -200,23 +271,82 @@ pub fn identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+pub fn build_edit_object_sql(object: &SchemaObject, raw_ddl: &str) -> String {
+    let trimmed = raw_ddl.trim().trim_end_matches(';').trim();
+    let use_line = format!("USE {};", identifier(&object.schema));
+    match object.kind {
+        ObjectKind::View => {
+            let rewritten = if let Some(rest) = trimmed
+                .strip_prefix("CREATE ")
+                .or_else(|| trimmed.strip_prefix("create "))
+            {
+                if rest
+                    .get(..11)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("OR REPLACE "))
+                {
+                    trimmed.to_owned()
+                } else {
+                    format!("CREATE OR REPLACE {rest}")
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            format!("{use_line}\n\n{rewritten};\n")
+        }
+        ObjectKind::Procedure | ObjectKind::Function | ObjectKind::Trigger | ObjectKind::Event => {
+            format!(
+                "{use_line}\nDROP {} IF EXISTS {};\nDELIMITER $$\n{trimmed}\n$$\nDELIMITER ;\n",
+                object.kind.keyword(),
+                object.qualified(),
+            )
+        }
+        ObjectKind::Table => format!("{use_line}\n\n{trimmed};\n"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inspection {
     Columns,
+    Indexes,
+    ForeignKeys,
+    Triggers,
+    Stats,
     Data,
     Definition,
 }
 
 impl Inspection {
     pub fn supported_by(self, kind: ObjectKind) -> bool {
-        self == Self::Definition || kind.has_rows()
+        match self {
+            Self::Definition => true,
+            Self::Columns | Self::Data => kind.has_rows(),
+            Self::Indexes | Self::ForeignKeys | Self::Triggers | Self::Stats => {
+                kind == ObjectKind::Table
+            }
+        }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DataQuery {
+    pub filter: String,
+    pub order_by: String,
+    pub limit: usize,
+    pub offset: usize,
 }
 
 pub struct Run {
     pub tab: u64,
     pub sql: String,
     pub row_limit: usize,
+    pub auto_limit: bool,
+    pub server_page: Option<(usize, usize)>,
+}
+
+pub enum QueryJob {
+    Execute(Run),
+    CountRows { tab: u64, sql: String },
+    UseSchema(String),
 }
 
 pub enum Browse {
@@ -237,8 +367,58 @@ pub enum Browse {
         tab: u64,
         object: SchemaObject,
         kind: Inspection,
-        preview_limit: usize,
+        data: DataQuery,
     },
+    SchemaMetadata {
+        schema: String,
+    },
+    TableStructure {
+        schema: String,
+        table: String,
+    },
+    EditObjectDdl {
+        object: SchemaObject,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Csv,
+    Json,
+    SqlInsert,
+    Markdown,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 4] = [Self::Csv, Self::Json, Self::SqlInsert, Self::Markdown];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV (.csv)",
+            Self::Json => "JSON (.json)",
+            Self::SqlInsert => "SQL INSERT (.sql)",
+            Self::Markdown => "Markdown (.md)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::SqlInsert => "sql",
+            Self::Markdown => "md",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    pub csv_bom: bool,
+    pub csv_null_literal: bool,
+    pub table_name: Option<String>,
 }
 
 pub enum Event {
@@ -249,13 +429,19 @@ pub enum Event {
     ColumnNames {
         schema: String,
         table: String,
-        result: Result<Vec<String>, Failure>,
+        result: Result<Vec<ColumnInfo>, Failure>,
     },
     Connected(Result<SessionInfo, Failure>),
+    Reconnected(SessionInfo),
     Executed {
         tab: u64,
         report: RunReport,
     },
+    RowCounted {
+        tab: u64,
+        result: Result<u64, Failure>,
+    },
+    SchemaChanged(Result<String, Failure>),
     Schemas(Result<Vec<String>, Failure>),
     Objects {
         schema: String,
@@ -267,7 +453,21 @@ pub enum Event {
         kind: Inspection,
         result: Result<Grid, Failure>,
     },
+    SchemaMetadata {
+        schema: String,
+        result: Result<SchemaMeta, Failure>,
+    },
+    TableStructure {
+        schema: String,
+        table: String,
+        result: Result<TableStructure, Failure>,
+    },
+    EditObjectDdl {
+        object: SchemaObject,
+        result: Result<String, Failure>,
+    },
     Cancelled(Result<(), String>),
+    Exported(Result<(usize, PathBuf), String>),
 }
 
 #[derive(Clone)]
@@ -284,43 +484,166 @@ impl Events {
     }
 }
 
+type SharedEndpoint = Arc<Mutex<Option<(Opts, Option<Arc<ssh::Tunnel>>)>>>;
+
 pub struct Workers {
-    pub query: Sender<Run>,
+    pub query: Sender<QueryJob>,
     pub browse: Sender<Browse>,
     pub events: Receiver<Event>,
-    cancel_opts: Opts,
+    endpoint: SharedEndpoint,
     cancel_events: Events,
 }
 
 impl Workers {
-    pub fn new(profile: &Profile, password: String, wake: eframe::egui::Context) -> Self {
-        let query_opts = options(profile, password.clone(), true, Duration::from_secs(300));
-        let browse_opts = options(profile, password, false, Duration::from_secs(25));
+    pub fn new(
+        profile: &Profile,
+        password: String,
+        query_timeout: Duration,
+        wake: eframe::egui::Context,
+    ) -> Self {
+        let profile_clone = profile.clone();
         let (sender, events) = mpsc::channel();
-        let (query, jobs) = mpsc::channel::<Run>();
+        let (query, jobs) = mpsc::channel::<QueryJob>();
         let (browse, browsing) = mpsc::channel::<Browse>();
+        let (ready_tx, ready_rx) = mpsc::channel::<(Opts, Option<Arc<ssh::Tunnel>>)>();
+        let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
         let event_sink = Events { sender, wake };
         let sink = event_sink.clone();
-        thread::spawn(move || match connect(query_opts) {
-            Ok((mut conn, info)) => {
-                sink.send(Event::Connected(Ok(info)));
-                for job in jobs {
-                    let report = execute(&mut conn, &job.sql, job.row_limit);
-                    let disconnected = report.failure.as_ref().is_some_and(|e| e.disconnected);
-                    sink.send(Event::Executed {
-                        tab: job.tab,
-                        report,
-                    });
-                    if disconnected {
-                        break;
+        let ep_query = Arc::clone(&endpoint);
+
+        thread::spawn(move || {
+            let tunnel = match profile_clone.ssh.as_ref().filter(|s| s.enabled) {
+                Some(cfg) => {
+                    match ssh::Tunnel::open(cfg, &profile_clone.host, profile_clone.port) {
+                        Ok(t) => Some(Arc::new(t)),
+                        Err(message) => {
+                            sink.send(Event::Connected(Err(Failure {
+                                message,
+                                disconnected: true,
+                            })));
+                            return;
+                        }
                     }
                 }
+                None => None,
+            };
+            let local_port = tunnel.as_ref().map(|t| t.local_port);
+            let query_opts = options(
+                &profile_clone,
+                password.clone(),
+                true,
+                query_timeout.max(Duration::from_secs(5)),
+                local_port,
+            );
+            let browse_opts = options(
+                &profile_clone,
+                password,
+                false,
+                Duration::from_secs(25),
+                local_port,
+            );
+            match connect(query_opts.clone()) {
+                Ok((mut conn, info)) => {
+                    if let Ok(mut guard) = ep_query.lock() {
+                        *guard = Some((browse_opts.clone(), tunnel.clone()));
+                    }
+                    let _ = ready_tx.send((browse_opts, tunnel.clone()));
+                    sink.send(Event::Connected(Ok(info)));
+
+                    let mut active_schema = (!profile_clone.database.is_empty())
+                        .then(|| profile_clone.database.clone());
+                    let mut in_tx = false;
+                    let mut last_used = Instant::now();
+
+                    for job in jobs {
+                        if !in_tx
+                            && last_used.elapsed() > Duration::from_secs(25)
+                            && conn.ping().is_err()
+                            && let Ok((mut new_conn, new_info)) = connect(query_opts.clone())
+                        {
+                            if let Some(schema) = &active_schema {
+                                let _ = new_conn.query_drop(format!("USE {}", identifier(schema)));
+                            }
+                            conn = new_conn;
+                            sink.send(Event::Reconnected(new_info));
+                        }
+                        match job {
+                            QueryJob::Execute(run) => {
+                                let report = execute(
+                                    &mut conn,
+                                    &run.sql,
+                                    run.row_limit,
+                                    run.auto_limit,
+                                    run.server_page,
+                                );
+                                last_used = Instant::now();
+                                let disconnected =
+                                    report.failure.as_ref().is_some_and(|e| e.disconnected);
+                                if report.failure.is_none() {
+                                    if let Some(schema) = crate::sql::completion::last_use(&run.sql)
+                                    {
+                                        active_schema = Some(schema);
+                                    }
+                                    if let Some(tx) = crate::sql::transaction_change(&run.sql) {
+                                        in_tx = tx;
+                                    }
+                                }
+                                sink.send(Event::Executed {
+                                    tab: run.tab,
+                                    report,
+                                });
+                                if disconnected {
+                                    break;
+                                }
+                            }
+                            QueryJob::CountRows { tab, sql } => {
+                                let result = match crate::sql::count_query_sql(&sql) {
+                                    Some(count_sql) => conn
+                                        .query_first::<u64, _>(count_sql)
+                                        .map(|n| n.unwrap_or(0))
+                                        .map_err(Failure::from),
+                                    None => Err(Failure {
+                                        message: "Total count is only available for plain SELECT queries."
+                                            .into(),
+                                        disconnected: false,
+                                    }),
+                                };
+                                last_used = Instant::now();
+                                let disconnected =
+                                    result.as_ref().is_err_and(|error| error.disconnected);
+                                sink.send(Event::RowCounted { tab, result });
+                                if disconnected {
+                                    break;
+                                }
+                            }
+                            QueryJob::UseSchema(schema) => {
+                                let result = conn
+                                    .query_drop(format!("USE {}", identifier(&schema)))
+                                    .map(|()| {
+                                        active_schema = Some(schema.clone());
+                                        schema
+                                    })
+                                    .map_err(Failure::from);
+                                last_used = Instant::now();
+                                let disconnected =
+                                    result.as_ref().is_err_and(|error| error.disconnected);
+                                sink.send(Event::SchemaChanged(result));
+                                if disconnected {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => sink.send(Event::Connected(Err(error))),
             }
-            Err(error) => sink.send(Event::Connected(Err(error))),
         });
+
         let sink = event_sink.clone();
-        let opts = browse_opts.clone();
         thread::spawn(move || {
+            let Ok((opts, _tunnel)) = ready_rx.recv() else {
+                return;
+            };
             let mut catalog = None;
             for job in browsing {
                 let event = match job {
@@ -332,10 +655,21 @@ impl Workers {
                     },
                     Browse::ColumnNames { schema, table } => {
                         let result = with_catalog(&mut catalog, &opts, |conn| {
-                            Ok(conn.exec(
-                            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
-                            (&schema, &table),
-                        )?)
+                            Ok(conn.exec_map(
+                                "SELECT COLUMN_NAME, COALESCE(COLUMN_TYPE, ''), COALESCE(COLUMN_COMMENT, ''), COALESCE(COLUMN_KEY, '') \
+                                 FROM INFORMATION_SCHEMA.COLUMNS \
+                                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                                 ORDER BY ORDINAL_POSITION",
+                                (&schema, &table),
+                                |(name, column_type, comment, key): (String, String, String, String)| {
+                                    ColumnInfo {
+                                        name,
+                                        column_type,
+                                        comment,
+                                        is_primary_key: key.eq_ignore_ascii_case("PRI"),
+                                    }
+                                },
+                            )?)
                         });
                         Event::ColumnNames {
                             schema,
@@ -357,38 +691,140 @@ impl Workers {
                         tab,
                         object,
                         kind,
-                        preview_limit,
+                        data,
                     } => {
                         let result = with_catalog(&mut catalog, &opts, |conn| {
-                            inspect(conn, &object, kind, preview_limit)
+                            inspect(conn, &object, kind, &data)
                         });
                         Event::Inspected { tab, kind, result }
+                    }
+                    Browse::SchemaMetadata { schema } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            load_schema_meta(conn, &schema)
+                        });
+                        Event::SchemaMetadata { schema, result }
+                    }
+                    Browse::TableStructure { schema, table } => {
+                        let result = with_catalog(&mut catalog, &opts, |conn| {
+                            load_table_structure(conn, &schema, &table)
+                        });
+                        Event::TableStructure {
+                            schema,
+                            table,
+                            result,
+                        }
+                    }
+                    Browse::EditObjectDdl { object } => {
+                        let result =
+                            with_catalog(&mut catalog, &opts, |conn| {
+                                let grid = inspect(
+                                    conn,
+                                    &object,
+                                    Inspection::Definition,
+                                    &DataQuery::default(),
+                                )?;
+                                let raw =
+                                    object.kind.definition(&grid).map(Cell::text).ok_or_else(
+                                        || Failure {
+                                            message:
+                                                "MySQL did not return a definition for this object."
+                                                    .into(),
+                                            disconnected: false,
+                                        },
+                                    )?;
+                                Ok(build_edit_object_sql(&object, raw))
+                            });
+                        Event::EditObjectDdl { object, result }
                     }
                 };
                 sink.send(event);
             }
         });
+
         Self {
             query,
             browse,
             events,
-            cancel_opts: browse_opts,
+            endpoint,
             cancel_events: event_sink,
         }
     }
 
+    #[cfg(test)]
+    pub fn dummy(wake: eframe::egui::Context) -> Self {
+        let (query, _qrx) = mpsc::channel();
+        let (browse, _brx) = mpsc::channel();
+        let (sender, events) = mpsc::channel();
+        Self {
+            query,
+            browse,
+            events,
+            endpoint: Arc::new(Mutex::new(None)),
+            cancel_events: Events { sender, wake },
+        }
+    }
+
     pub fn cancel(&self, info: SessionInfo) {
-        let opts = self.cancel_opts.clone();
+        let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
         let sink = self.cancel_events.clone();
-        thread::spawn(move || sink.send(Event::Cancelled(cancel(opts, &info))));
+        thread::spawn(move || {
+            let Some((opts, _tunnel)) = ep else {
+                sink.send(Event::Cancelled(Err("Connection is not active.".into())));
+                return;
+            };
+            sink.send(Event::Cancelled(cancel(opts, &info)));
+        });
+    }
+
+    pub fn stream_export(
+        &self,
+        sql: String,
+        default_schema: Option<String>,
+        path: PathBuf,
+        opts_cfg: ExportOptions,
+    ) {
+        let ep = self.endpoint.lock().ok().and_then(|g| g.clone());
+        let sink = self.cancel_events.clone();
+        thread::spawn(move || {
+            let Some((opts, _tunnel)) = ep else {
+                sink.send(Event::Exported(Err("Connection is not active.".into())));
+                return;
+            };
+            let result = run_stream_export(opts, default_schema.as_deref(), &sql, &path, &opts_cfg)
+                .map(|rows| (rows, path));
+            sink.send(Event::Exported(result));
+        });
     }
 }
 
 pub fn test_connection(profile: &Profile, password: String) -> Result<SessionInfo, Failure> {
-    connect(options(profile, password, true, Duration::from_secs(10))).map(|(_, info)| info)
+    let tunnel = match profile.ssh.as_ref().filter(|s| s.enabled) {
+        Some(cfg) => Some(ssh::Tunnel::open(cfg, &profile.host, profile.port).map_err(
+            |message| Failure {
+                message,
+                disconnected: true,
+            },
+        )?),
+        None => None,
+    };
+    let local_port = tunnel.as_ref().map(|t| t.local_port);
+    connect(options(
+        profile,
+        password,
+        true,
+        Duration::from_secs(10),
+        local_port,
+    ))
+    .map(|(_, info)| info)
 }
 
-fn options(profile: &Profile, password: String, default_db: bool, timeout: Duration) -> Opts {
+fn options(
+    profile: &Profile,
+    password: String,
+    default_db: bool,
+    timeout: Duration,
+    tunnel_port: Option<u16>,
+) -> Opts {
     let database = (default_db && !profile.database.is_empty()).then(|| profile.database.clone());
     let tls = match profile.tls_mode() {
         TlsMode::VerifyIdentity => {
@@ -409,9 +845,13 @@ fn options(profile: &Profile, password: String, default_db: bool, timeout: Durat
             format!("{}-{}", std::process::id(), crate::profiles::new_id()),
         );
     }
+    let (host, port) = match tunnel_port {
+        Some(local_port) => ("127.0.0.1".to_owned(), local_port),
+        None => (profile.host.clone(), profile.port),
+    };
     OptsBuilder::default()
-        .ip_or_hostname(Some(profile.host.clone()))
-        .tcp_port(profile.port)
+        .ip_or_hostname(Some(host))
+        .tcp_port(port)
         .user(Some(profile.user.clone()))
         .pass(Some(password))
         .db_name(database)
@@ -573,16 +1013,144 @@ fn catalog_objects(
     )
 }
 
+fn sql_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn load_schema_meta(conn: &mut Conn, schema: &str) -> Result<SchemaMeta, Failure> {
+    let row: Option<(String, String)> = conn.exec_first(
+        "SELECT COALESCE(DEFAULT_CHARACTER_SET_NAME, 'utf8mb4'), COALESCE(DEFAULT_COLLATION_NAME, 'utf8mb4_general_ci') \
+         FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?",
+        (schema,),
+    )?;
+    let (charset, collation) =
+        row.unwrap_or_else(|| ("utf8mb4".into(), "utf8mb4_general_ci".into()));
+    Ok(SchemaMeta {
+        name: schema.to_owned(),
+        charset,
+        collation,
+    })
+}
+
+fn load_table_structure(
+    conn: &mut Conn,
+    schema: &str,
+    table: &str,
+) -> Result<TableStructure, Failure> {
+    let meta: Option<(String, String, String)> = conn.exec_first(
+        "SELECT COALESCE(ENGINE, 'InnoDB'), COALESCE(TABLE_COLLATION, ''), COALESCE(TABLE_COMMENT, '') \
+         FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+        (schema, table),
+    )?;
+    let (engine, collation, comment) =
+        meta.unwrap_or_else(|| ("InnoDB".into(), String::new(), String::new()));
+
+    let columns: Vec<TableColumnDef> = conn.exec_map(
+        "SELECT COLUMN_NAME, COALESCE(COLUMN_TYPE, ''), IS_NULLABLE, COLUMN_DEFAULT, \
+         COALESCE(EXTRA, ''), COALESCE(COLUMN_COMMENT, '') \
+         FROM INFORMATION_SCHEMA.COLUMNS \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         ORDER BY ORDINAL_POSITION",
+        (schema, table),
+        |(name, column_type, is_nullable, default_value, extra, comment): (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        )| {
+            TableColumnDef {
+                name,
+                column_type,
+                nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                default_value,
+                extra,
+                comment,
+            }
+        },
+    )?;
+
+    let raw_indexes: Vec<(String, i64, String)> = conn.exec(
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+         FROM INFORMATION_SCHEMA.STATISTICS \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+        (schema, table),
+    )?;
+    let mut indexes: Vec<TableIndexDef> = Vec::new();
+    for (idx_name, non_unique, col_name) in raw_indexes {
+        if let Some(last) = indexes.last_mut().filter(|i| i.name == idx_name) {
+            last.columns.push(col_name);
+        } else {
+            indexes.push(TableIndexDef {
+                name: idx_name,
+                unique: non_unique == 0,
+                columns: vec![col_name],
+            });
+        }
+    }
+
+    Ok(TableStructure {
+        schema: schema.to_owned(),
+        name: table.to_owned(),
+        engine,
+        collation,
+        comment,
+        columns,
+        indexes,
+    })
+}
+
 fn inspect(
     conn: &mut Conn,
     object: &SchemaObject,
     kind: Inspection,
-    preview_limit: usize,
+    data: &DataQuery,
 ) -> Result<Grid, Failure> {
     let name = object.qualified();
+    let schema_q = sql_quote(&object.schema);
+    let table_q = sql_quote(&object.name);
+    let preview_limit = data.limit.max(1);
     let sql = match kind {
         Inspection::Columns => format!("SHOW FULL COLUMNS FROM {name}"),
-        Inspection::Data => format!("SELECT * FROM {name} LIMIT {preview_limit}"),
+        Inspection::Indexes => format!("SHOW INDEX FROM {name}"),
+        Inspection::ForeignKeys => format!(
+            "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE \
+             WHERE TABLE_SCHEMA = {schema_q} AND TABLE_NAME = {table_q} AND REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION"
+        ),
+        Inspection::Triggers => format!(
+            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT, CREATED \
+             FROM INFORMATION_SCHEMA.TRIGGERS \
+             WHERE EVENT_OBJECT_SCHEMA = {schema_q} AND EVENT_OBJECT_TABLE = {table_q} \
+             ORDER BY TRIGGER_NAME"
+        ),
+        Inspection::Stats => format!(
+            "SELECT ENGINE, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH, AUTO_INCREMENT, \
+             CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, TABLE_COMMENT \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_SCHEMA = {schema_q} AND TABLE_NAME = {table_q}"
+        ),
+        Inspection::Data => {
+            let mut s = format!("SELECT * FROM {name}");
+            let filter = data.filter.trim();
+            if !filter.is_empty() {
+                s.push_str(" WHERE ");
+                s.push_str(filter);
+            }
+            let order = data.order_by.trim();
+            if !order.is_empty() {
+                s.push_str(" ORDER BY ");
+                s.push_str(order);
+            }
+            s.push_str(&format!(" LIMIT {preview_limit}"));
+            if data.offset > 0 {
+                s.push_str(&format!(" OFFSET {}", data.offset));
+            }
+            s
+        }
         Inspection::Definition => format!("SHOW CREATE {} {name}", object.kind.keyword()),
     };
     let report = execute(
@@ -593,6 +1161,8 @@ fn inspect(
         } else {
             ROW_LIMIT
         },
+        false,
+        None,
     );
     if let Some(error) = report.failure {
         return Err(error);
@@ -606,17 +1176,109 @@ fn inspect(
     }
 }
 
-fn execute(conn: &mut Conn, sql: &str, row_limit: usize) -> RunReport {
+fn column_type_info(ty: mysql::consts::ColumnType, binary: bool) -> (&'static str, bool, bool) {
+    use mysql::consts::ColumnType::*;
+    match ty {
+        MYSQL_TYPE_TINY => ("TINYINT", true, false),
+        MYSQL_TYPE_SHORT => ("SMALLINT", true, false),
+        MYSQL_TYPE_INT24 => ("MEDIUMINT", true, false),
+        MYSQL_TYPE_LONG => ("INT", true, false),
+        MYSQL_TYPE_LONGLONG => ("BIGINT", true, false),
+        MYSQL_TYPE_FLOAT => ("FLOAT", true, false),
+        MYSQL_TYPE_DOUBLE => ("DOUBLE", true, false),
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => ("DECIMAL", true, false),
+        MYSQL_TYPE_BIT => ("BIT", false, false),
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => ("DATE", false, false),
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => ("TIME", false, false),
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 => ("DATETIME", false, false),
+        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 => ("TIMESTAMP", false, false),
+        MYSQL_TYPE_YEAR => ("YEAR", true, false),
+        MYSQL_TYPE_JSON => ("JSON", false, true),
+        MYSQL_TYPE_ENUM => ("ENUM", false, false),
+        MYSQL_TYPE_SET => ("SET", false, false),
+        MYSQL_TYPE_GEOMETRY => ("GEOMETRY", false, false),
+        MYSQL_TYPE_TINY_BLOB => (if binary { "TINYBLOB" } else { "TINYTEXT" }, false, false),
+        MYSQL_TYPE_MEDIUM_BLOB => (
+            if binary { "MEDIUMBLOB" } else { "MEDIUMTEXT" },
+            false,
+            false,
+        ),
+        MYSQL_TYPE_LONG_BLOB => (if binary { "LONGBLOB" } else { "LONGTEXT" }, false, false),
+        MYSQL_TYPE_BLOB => (if binary { "BLOB" } else { "TEXT" }, false, false),
+        MYSQL_TYPE_STRING => (if binary { "BINARY" } else { "CHAR" }, false, false),
+        MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR => {
+            (if binary { "VARBINARY" } else { "VARCHAR" }, false, false)
+        }
+        MYSQL_TYPE_NULL => ("NULL", false, false),
+        _ => ("VALUE", false, false),
+    }
+}
+
+fn execute(
+    conn: &mut Conn,
+    sql: &str,
+    row_limit: usize,
+    auto_limit: bool,
+    server_page: Option<(usize, usize)>,
+) -> RunReport {
     let started = Instant::now();
     let mut report = RunReport {
         outputs: Vec::new(),
         failure: None,
         elapsed: Duration::ZERO,
         omitted_sets: 0,
+        server_page: None,
     };
+
+    if let Some(statements) = crate::sql::split_delimiter_script(sql) {
+        for stmt in statements {
+            match conn.query_iter(&stmt) {
+                Ok(mut results) => collect_results(&mut results, row_limit, false, &mut report),
+                Err(error) => {
+                    report.failure = Some(error.into());
+                    break;
+                }
+            }
+            if report.failure.is_some() {
+                break;
+            }
+        }
+        report.elapsed = started.elapsed();
+        return report;
+    }
+
+    if let Some((page, page_size)) = server_page
+        && page_size > 0
+        && let Some(paged_sql) = crate::sql::paginated_select(
+            sql,
+            page_size.saturating_add(1),
+            page.saturating_mul(page_size),
+        )
+    {
+        report.server_page = Some((page, page_size));
+        match conn.query_iter(&paged_sql) {
+            Ok(mut results) => collect_results(&mut results, page_size, true, &mut report),
+            Err(error) => report.failure = Some(error.into()),
+        }
+        report.elapsed = started.elapsed();
+        return report;
+    }
+
+    let server_limit = auto_limit
+        && row_limit > 0
+        && crate::sql::is_pure_select_script(sql)
+        && conn
+            .query_drop(format!(
+                "SET SESSION sql_select_limit = {}",
+                row_limit.saturating_add(1)
+            ))
+            .is_ok();
     match conn.query_iter(sql) {
-        Ok(mut results) => collect_results(&mut results, row_limit, &mut report),
+        Ok(mut results) => collect_results(&mut results, row_limit, server_limit, &mut report),
         Err(error) => report.failure = Some(error.into()),
+    }
+    if server_limit && !report.failure.as_ref().is_some_and(|e| e.disconnected) {
+        let _ = conn.query_drop("SET SESSION sql_select_limit = DEFAULT");
     }
     report.elapsed = started.elapsed();
     report
@@ -625,6 +1287,7 @@ fn execute(conn: &mut Conn, sql: &str, row_limit: usize) -> RunReport {
 fn collect_results(
     results: &mut mysql::QueryResult<'_, '_, '_, mysql::Text>,
     row_limit: usize,
+    server_limit: bool,
     report: &mut RunReport,
 ) {
     let mut budget = RESULT_BUDGET;
@@ -632,15 +1295,6 @@ fn collect_results(
         let keep = report.outputs.len() < SET_LIMIT;
         let columns = set.columns();
         let columns = columns.as_ref();
-        let mut grid = (!columns.is_empty() && keep).then(|| Grid {
-            columns: columns
-                .iter()
-                .map(|column| column.name_str().into_owned())
-                .collect(),
-            rows: Vec::new(),
-            total_rows: 0,
-            truncated_cells: false,
-        });
         let binary: Vec<_> = columns
             .iter()
             .map(|column| {
@@ -660,6 +1314,42 @@ fn collect_results(
                     )
             })
             .collect();
+        let mut grid = (!columns.is_empty() && keep).then(|| {
+            let column_meta = columns
+                .iter()
+                .zip(&binary)
+                .map(|(column, &is_binary)| {
+                    let (type_name, is_numeric, is_json) =
+                        column_type_info(column.column_type(), is_binary);
+                    ColumnMeta {
+                        name: column.name_str().into_owned(),
+                        type_name: type_name.into(),
+                        comment: String::new(),
+                        is_numeric,
+                        is_json,
+                        is_binary,
+                        is_primary_key: column
+                            .flags()
+                            .contains(mysql::consts::ColumnFlags::PRI_KEY_FLAG),
+                        schema: column.schema_str().into_owned(),
+                        table: column.table_str().into_owned(),
+                        org_table: column.org_table_str().into_owned(),
+                        org_name: column.org_name_str().into_owned(),
+                    }
+                })
+                .collect();
+            Grid {
+                columns: columns
+                    .iter()
+                    .map(|column| column.name_str().into_owned())
+                    .collect(),
+                column_meta,
+                rows: Vec::new(),
+                total_rows: 0,
+                truncated_cells: false,
+                more_rows: false,
+            }
+        });
         let status = grid.is_none().then(|| Output::Status {
             affected: set.affected_rows(),
             warnings: set.warnings(),
@@ -673,6 +1363,7 @@ fn collect_results(
                     if let Some(grid) = &mut grid {
                         grid.total_rows += 1;
                         if grid.rows.len() >= row_limit || budget == 0 {
+                            grid.more_rows = true;
                             continue;
                         }
                         let row: Vec<_> = row
@@ -690,6 +1381,7 @@ fn collect_results(
                             grid.rows.push(row);
                         } else {
                             budget = 0;
+                            grid.more_rows = true;
                         }
                     }
                 }
@@ -701,7 +1393,10 @@ fn collect_results(
                 }
             }
         }
-        if let Some(grid) = grid {
+        if let Some(mut grid) = grid {
+            if server_limit && grid.total_rows > row_limit {
+                grid.more_rows = true;
+            }
             report.outputs.push(Output::Grid(grid));
         } else if !failed {
             if keep {
@@ -754,6 +1449,352 @@ fn cell(value: Value, binary: bool) -> Cell {
     }
 }
 
+fn export_sql_literal(cell: &Cell, is_numeric: bool) -> String {
+    match cell {
+        Cell::Null => "NULL".into(),
+        Cell::Text(t) | Cell::Truncated(t) => {
+            if is_numeric && t.parse::<f64>().is_ok() {
+                t.clone()
+            } else {
+                format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''"))
+            }
+        }
+    }
+}
+
+fn export_json_value(cell: &Cell, meta: Option<&ColumnMeta>) -> serde_json::Value {
+    match cell {
+        Cell::Null => serde_json::Value::Null,
+        Cell::Text(t) | Cell::Truncated(t) => {
+            if meta.is_some_and(|m| m.is_numeric) {
+                if let Ok(i) = t.parse::<i64>() {
+                    return serde_json::Value::from(i);
+                }
+                if let Ok(f) = t.parse::<f64>()
+                    && let Some(num) = serde_json::Number::from_f64(f)
+                {
+                    return serde_json::Value::Number(num);
+                }
+            } else if meta.is_some_and(|m| m.is_json)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(t)
+            {
+                return v;
+            }
+            serde_json::Value::String(t.clone())
+        }
+    }
+}
+
+pub fn export_grid(grid: &Grid, path: &Path, cfg: &ExportOptions) -> Result<usize, String> {
+    let table_sql = cfg
+        .table_name
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            grid.column_meta
+                .first()
+                .filter(|m| !m.org_table.is_empty())
+                .map(|m| {
+                    if m.schema.is_empty() {
+                        identifier(&m.org_table)
+                    } else {
+                        format!("{}.{}", identifier(&m.schema), identifier(&m.org_table))
+                    }
+                })
+        })
+        .unwrap_or_else(|| "`exported_rows`".into());
+
+    match cfg.format {
+        ExportFormat::Csv => {
+            let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+            if cfg.csv_bom {
+                file.write_all(b"\xEF\xBB\xBF").map_err(|e| e.to_string())?;
+            }
+            let mut writer = csv::Writer::from_writer(file);
+            writer
+                .write_record(&grid.columns)
+                .map_err(|e| e.to_string())?;
+            for row in &grid.rows {
+                writer
+                    .write_record(row.iter().map(|c| {
+                        if matches!(c, Cell::Null) && !cfg.csv_null_literal {
+                            ""
+                        } else {
+                            c.text()
+                        }
+                    }))
+                    .map_err(|e| e.to_string())?;
+            }
+            writer.flush().map_err(|e| e.to_string())?;
+            Ok(grid.rows.len())
+        }
+        ExportFormat::Json => {
+            let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+            out.write_all(b"[\n").map_err(|e| e.to_string())?;
+            for (idx, row) in grid.rows.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",\n").map_err(|e| e.to_string())?;
+                }
+                let mut obj = serde_json::Map::new();
+                for (col, c) in row.iter().enumerate() {
+                    if let Some(name) = grid.columns.get(col) {
+                        obj.insert(
+                            name.clone(),
+                            export_json_value(c, grid.column_meta.get(col)),
+                        );
+                    }
+                }
+                serde_json::to_writer_pretty(&mut out, &serde_json::Value::Object(obj))
+                    .map_err(|e| e.to_string())?;
+            }
+            out.write_all(b"\n]\n").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            Ok(grid.rows.len())
+        }
+        ExportFormat::SqlInsert => {
+            let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+            let cols: Vec<String> = grid.columns.iter().map(|c| identifier(c)).collect();
+            let col_clause = cols.join(", ");
+            for row in &grid.rows {
+                let vals: Vec<String> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(col, c)| {
+                        let num = grid.column_meta.get(col).is_some_and(|m| m.is_numeric);
+                        export_sql_literal(c, num)
+                    })
+                    .collect();
+                writeln!(
+                    out,
+                    "INSERT INTO {table_sql} ({col_clause}) VALUES ({});",
+                    vals.join(", ")
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            Ok(grid.rows.len())
+        }
+        ExportFormat::Markdown => {
+            let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+            let esc = |s: &str| s.replace('|', "\\|").replace(['\r', '\n'], " ");
+            write!(out, "|").map_err(|e| e.to_string())?;
+            for c in &grid.columns {
+                write!(out, " {} |", esc(c)).map_err(|e| e.to_string())?;
+            }
+            writeln!(out).map_err(|e| e.to_string())?;
+            write!(out, "|").map_err(|e| e.to_string())?;
+            for _ in &grid.columns {
+                write!(out, " --- |").map_err(|e| e.to_string())?;
+            }
+            writeln!(out).map_err(|e| e.to_string())?;
+            for row in &grid.rows {
+                write!(out, "|").map_err(|e| e.to_string())?;
+                for c in row {
+                    write!(out, " {} |", esc(c.text())).map_err(|e| e.to_string())?;
+                }
+                writeln!(out).map_err(|e| e.to_string())?;
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            Ok(grid.rows.len())
+        }
+    }
+}
+
+fn run_stream_export(
+    opts: Opts,
+    default_schema: Option<&str>,
+    sql: &str,
+    path: &Path,
+    cfg: &ExportOptions,
+) -> Result<usize, String> {
+    let mut conn = Conn::new(opts).map_err(|e| e.to_string())?;
+    if let Some(schema) = default_schema
+        && !schema.is_empty()
+    {
+        conn.query_drop(format!("USE {}", identifier(schema)))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut results = conn.query_iter(sql).map_err(|e| e.to_string())?;
+    while let Some(mut set) = results.iter() {
+        let cols_ref = set.columns();
+        let cols_slice = cols_ref.as_ref();
+        if cols_slice.is_empty() {
+            for r in &mut set {
+                r.map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+        let binary: Vec<bool> = cols_slice
+            .iter()
+            .map(|c| {
+                c.character_set() == 63
+                    && matches!(
+                        c.column_type(),
+                        mysql::consts::ColumnType::MYSQL_TYPE_STRING
+                            | mysql::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+                            | mysql::consts::ColumnType::MYSQL_TYPE_VARCHAR
+                            | mysql::consts::ColumnType::MYSQL_TYPE_BLOB
+                            | mysql::consts::ColumnType::MYSQL_TYPE_TINY_BLOB
+                            | mysql::consts::ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                            | mysql::consts::ColumnType::MYSQL_TYPE_LONG_BLOB
+                            | mysql::consts::ColumnType::MYSQL_TYPE_BIT
+                            | mysql::consts::ColumnType::MYSQL_TYPE_GEOMETRY
+                            | mysql::consts::ColumnType::MYSQL_TYPE_VECTOR
+                    )
+            })
+            .collect();
+        let columns: Vec<String> = cols_slice
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        let meta: Vec<ColumnMeta> = cols_slice
+            .iter()
+            .zip(&binary)
+            .map(|(c, &is_bin)| {
+                let (type_name, is_numeric, is_json) = column_type_info(c.column_type(), is_bin);
+                ColumnMeta {
+                    name: c.name_str().into_owned(),
+                    type_name: type_name.into(),
+                    comment: String::new(),
+                    is_numeric,
+                    is_json,
+                    is_binary: is_bin,
+                    is_primary_key: c.flags().contains(mysql::consts::ColumnFlags::PRI_KEY_FLAG),
+                    schema: c.schema_str().into_owned(),
+                    table: c.table_str().into_owned(),
+                    org_table: c.org_table_str().into_owned(),
+                    org_name: c.org_name_str().into_owned(),
+                }
+            })
+            .collect();
+        let table_sql = cfg
+            .table_name
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| {
+                meta.first().filter(|m| !m.org_table.is_empty()).map(|m| {
+                    if m.schema.is_empty() {
+                        identifier(&m.org_table)
+                    } else {
+                        format!("{}.{}", identifier(&m.schema), identifier(&m.org_table))
+                    }
+                })
+            })
+            .unwrap_or_else(|| "`exported_rows`".into());
+
+        let mut count = 0usize;
+        match cfg.format {
+            ExportFormat::Csv => {
+                let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+                if cfg.csv_bom {
+                    file.write_all(b"\xEF\xBB\xBF").map_err(|e| e.to_string())?;
+                }
+                let mut writer = csv::Writer::from_writer(file);
+                writer.write_record(&columns).map_err(|e| e.to_string())?;
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    let cells: Vec<Cell> = row
+                        .unwrap()
+                        .into_iter()
+                        .zip(&binary)
+                        .map(|(v, &b)| cell(v, b))
+                        .collect();
+                    writer
+                        .write_record(cells.iter().map(|c| {
+                            if matches!(c, Cell::Null) && !cfg.csv_null_literal {
+                                ""
+                            } else {
+                                c.text()
+                            }
+                        }))
+                        .map_err(|e| e.to_string())?;
+                    count += 1;
+                }
+                writer.flush().map_err(|e| e.to_string())?;
+            }
+            ExportFormat::Json => {
+                let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+                out.write_all(b"[\n").map_err(|e| e.to_string())?;
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    if count > 0 {
+                        out.write_all(b",\n").map_err(|e| e.to_string())?;
+                    }
+                    let mut obj = serde_json::Map::new();
+                    for (idx, (v, &b)) in row.unwrap().into_iter().zip(&binary).enumerate() {
+                        let c = cell(v, b);
+                        if let Some(name) = columns.get(idx) {
+                            obj.insert(name.clone(), export_json_value(&c, meta.get(idx)));
+                        }
+                    }
+                    serde_json::to_writer(&mut out, &serde_json::Value::Object(obj))
+                        .map_err(|e| e.to_string())?;
+                    count += 1;
+                }
+                out.write_all(b"\n]\n").map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            ExportFormat::SqlInsert => {
+                let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+                let col_clause = columns
+                    .iter()
+                    .map(|c| identifier(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    let vals: Vec<String> = row
+                        .unwrap()
+                        .into_iter()
+                        .zip(&binary)
+                        .enumerate()
+                        .map(|(idx, (v, &b))| {
+                            let c = cell(v, b);
+                            let num = meta.get(idx).is_some_and(|m| m.is_numeric);
+                            export_sql_literal(&c, num)
+                        })
+                        .collect();
+                    writeln!(
+                        out,
+                        "INSERT INTO {table_sql} ({col_clause}) VALUES ({});",
+                        vals.join(", ")
+                    )
+                    .map_err(|e| e.to_string())?;
+                    count += 1;
+                }
+                out.flush().map_err(|e| e.to_string())?;
+            }
+            ExportFormat::Markdown => {
+                let mut out = BufWriter::new(fs::File::create(path).map_err(|e| e.to_string())?);
+                let esc = |s: &str| s.replace('|', "\\|").replace(['\r', '\n'], " ");
+                write!(out, "|").map_err(|e| e.to_string())?;
+                for c in &columns {
+                    write!(out, " {} |", esc(c)).map_err(|e| e.to_string())?;
+                }
+                writeln!(out).map_err(|e| e.to_string())?;
+                write!(out, "|").map_err(|e| e.to_string())?;
+                for _ in &columns {
+                    write!(out, " --- |").map_err(|e| e.to_string())?;
+                }
+                writeln!(out).map_err(|e| e.to_string())?;
+                for row in &mut set {
+                    let row = row.map_err(|e| e.to_string())?;
+                    write!(out, "|").map_err(|e| e.to_string())?;
+                    for (v, &b) in row.unwrap().into_iter().zip(&binary) {
+                        let c = cell(v, b);
+                        write!(out, " {} |", esc(c.text())).map_err(|e| e.to_string())?;
+                    }
+                    writeln!(out).map_err(|e| e.to_string())?;
+                    count += 1;
+                }
+                out.flush().map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(count);
+    }
+    Err("The query returned no result set to export.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,7 +1828,12 @@ mod tests {
         for mode in [TlsMode::VerifyCa, TlsMode::Required] {
             profile.set_tls_mode(mode);
             assert!(test_connection(&profile, password.into()).is_ok());
-            let workers = Workers::new(&profile, password.into(), eframe::egui::Context::default());
+            let workers = Workers::new(
+                &profile,
+                password.into(),
+                Duration::from_secs(300),
+                eframe::egui::Context::default(),
+            );
             let event = || {
                 workers
                     .events
@@ -797,13 +1843,15 @@ mod tests {
             assert!(matches!(event(), Event::Connected(Ok(_))));
             workers
                 .query
-                .send(Run {
+                .send(QueryJob::Execute(Run {
                     tab: 1,
                     row_limit: ROW_LIMIT,
+                    auto_limit: true,
+                    server_page: None,
                     sql:
                         "SHOW SESSION STATUS LIKE 'Ssl_version'; SELECT @@character_set_connection"
                             .into(),
-                })
+                }))
                 .unwrap();
             let Event::Executed { report, .. } = event() else {
                 panic!("missing query report")
@@ -838,7 +1886,7 @@ mod tests {
             ..Profile::default()
         };
         let ctx = eframe::egui::Context::default();
-        let workers = Workers::new(&profile, String::new(), ctx);
+        let workers = Workers::new(&profile, String::new(), Duration::from_secs(300), ctx);
         let event = || {
             workers
                 .events
@@ -921,7 +1969,10 @@ mod tests {
                     .browse
                     .send(Browse::Inspect {
                         tab: 7,
-                        preview_limit: 1,
+                        data: DataQuery {
+                            limit: 1,
+                            ..Default::default()
+                        },
                         object: object.clone(),
                         kind,
                     })
@@ -976,11 +2027,13 @@ mod tests {
         let send_with_limit = |sql: &str, row_limit| {
             workers
                 .query
-                .send(Run {
+                .send(QueryJob::Execute(Run {
                     tab: 1,
                     row_limit,
+                    auto_limit: true,
+                    server_page: None,
                     sql: sql.to_owned(),
-                })
+                }))
                 .unwrap()
         };
         let send = |sql: &str| send_with_limit(sql, ROW_LIMIT);
@@ -1048,6 +2101,7 @@ mod tests {
             String::new(),
             true,
             Duration::from_secs(5),
+            None,
         ))
         .unwrap();
         let start = Instant::now();
@@ -1069,5 +2123,61 @@ mod tests {
         }
         assert!(cancelled_query);
         assert!(run("SELECT 1").failure.is_none());
+    }
+
+    #[test]
+    fn exports_grid_to_csv_json_sql_and_markdown() {
+        let grid = Grid {
+            columns: vec!["id".into(), "name".into()],
+            column_meta: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    is_numeric: true,
+                    org_table: "users".into(),
+                    ..Default::default()
+                },
+                ColumnMeta {
+                    name: "name".into(),
+                    org_table: "users".into(),
+                    ..Default::default()
+                },
+            ],
+            rows: vec![
+                vec![Cell::Text("1".into()), Cell::Text("Alice".into())],
+                vec![Cell::Text("2".into()), Cell::Null],
+            ],
+            total_rows: 2,
+            truncated_cells: false,
+            more_rows: false,
+        };
+        let dir = std::env::temp_dir().join(format!("dockline-export-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (format, needle) in [
+            (ExportFormat::Csv, "id,name\n1,Alice\n2,\n"),
+            (ExportFormat::Json, "\"name\": \"Alice\""),
+            (
+                ExportFormat::SqlInsert,
+                "INSERT INTO `users` (`id`, `name`) VALUES (2, NULL);",
+            ),
+            (ExportFormat::Markdown, "| 1 | Alice |"),
+        ] {
+            let file = dir.join(format!("out.{}", format.extension()));
+            let count = export_grid(
+                &grid,
+                &file,
+                &ExportOptions {
+                    format,
+                    csv_bom: false,
+                    csv_null_literal: false,
+                    table_name: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 2);
+            let content = fs::read_to_string(&file).unwrap();
+            assert!(content.contains(needle), "{format:?}: {content}");
+            let _ = fs::remove_file(&file);
+        }
+        let _ = fs::remove_dir(&dir);
     }
 }

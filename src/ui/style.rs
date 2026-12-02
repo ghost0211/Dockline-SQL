@@ -1,4 +1,7 @@
-use crate::preferences::{Accent, Theme as ThemeSetting};
+use crate::{
+    preferences::{Accent, Theme as ThemeSetting},
+    profiles::Environment,
+};
 use eframe::egui::{self, *};
 use std::cell::Cell;
 
@@ -19,7 +22,6 @@ pub struct Palette {
     pub accent: Color32,
     pub primary: Color32,
     pub primary_hover: Color32,
-    pub bright: Color32,
     pub nav: Color32,
     pub nav_panel: Color32,
     pub nav_line: Color32,
@@ -27,24 +29,27 @@ pub struct Palette {
     pub nav_muted: Color32,
     pub error: Color32,
     pub error_bg: Color32,
+    pub warn: Color32,
+    pub warn_bg: Color32,
+    pub success: Color32,
 }
 
 impl Palette {
     const fn new(dark: bool, accent: Accent) -> Self {
         let (primary, primary_hover, bright, tint, light_selection, dark_selection) = match accent {
-            Accent::Teal => (0x006653, 0x004A3D, 0x9EE7D0, 0xE9F3F0, 0xD1EEE8, 0x254740),
-            Accent::Blue => (0x225CAD, 0x174478, 0xA9CCFF, 0xEAF1FB, 0xD6E7FF, 0x293F63),
-            Accent::Purple => (0x6A459F, 0x51347D, 0xDBC5FF, 0xF2ECFB, 0xE9DCFF, 0x47365F),
-            Accent::Amber => (0x8B4D14, 0x683909, 0xFFD5A0, 0xFFF2E2, 0xF8E3C8, 0x533B28),
+            Accent::Teal => (0x0D7A66, 0x095E4E, 0x5EEAD4, 0xE6F4F1, 0xCFECE6, 0x1F433D),
+            Accent::Blue => (0x2563EB, 0x1D4ED8, 0x93C5FD, 0xEAF1FE, 0xD7E6FD, 0x223A5E),
+            Accent::Purple => (0x7C3AED, 0x6D28D9, 0xC4B5FD, 0xF2EEFE, 0xE5DBFD, 0x3D2E5C),
+            Accent::Amber => (0xB45309, 0x92400E, 0xFCD34D, 0xFEF3E2, 0xFBE4C2, 0x4D3620),
         };
         Self {
             dark,
-            ink: rgb(if dark { 0xE3EAF0 } else { 0x142D32 }),
-            muted: rgb(if dark { 0xA6B6C2 } else { 0x516970 }),
-            border: rgb(if dark { 0x394650 } else { 0xDCE5E5 }),
-            surface: rgb(if dark { 0x202830 } else { 0xFFFFFF }),
-            canvas: rgb(if dark { 0x151C23 } else { 0xF2F6F5 }),
-            stripe: rgb(if dark { 0x253039 } else { 0xF7F9F9 }),
+            ink: rgb(if dark { 0xE6EDF3 } else { 0x18262E }),
+            muted: rgb(if dark { 0x8B9AA8 } else { 0x5B6E78 }),
+            border: rgb(if dark { 0x2B3644 } else { 0xDDE4E8 }),
+            surface: rgb(if dark { 0x1B222C } else { 0xFFFFFF }),
+            canvas: rgb(if dark { 0x141A22 } else { 0xF5F7F9 }),
+            stripe: rgb(if dark { 0x202935 } else { 0xF9FBFC }),
             selection: rgb(if dark {
                 dark_selection
             } else {
@@ -54,15 +59,27 @@ impl Palette {
             accent: rgb(if dark { bright } else { primary }),
             primary: rgb(primary),
             primary_hover: rgb(primary_hover),
-            bright: rgb(bright),
-            nav: rgb(if dark { 0x111820 } else { 0x12282D }),
-            nav_panel: rgb(if dark { 0x202E38 } else { 0x19343A }),
-            nav_line: rgb(if dark { 0x3A4B57 } else { 0x2B484E }),
-            nav_text: rgb(0xE8F4F2),
-            nav_muted: rgb(0xADC4C7),
-            error: rgb(if dark { 0xFFA49A } else { 0xA33A34 }),
-            error_bg: rgb(if dark { 0x442C31 } else { 0xFBEFED }),
+            nav: rgb(if dark { 0x131820 } else { 0xF2F5F7 }),
+            nav_panel: rgb(if dark { 0x1E2733 } else { 0xE5ECEF }),
+            nav_line: rgb(if dark { 0x2C3746 } else { 0xD3DDE2 }),
+            nav_text: rgb(if dark { 0xE6EDF3 } else { 0x18262E }),
+            nav_muted: rgb(if dark { 0x8B9AA8 } else { 0x5B6E78 }),
+            error: rgb(if dark { 0xFCA5A5 } else { 0xC62828 }),
+            error_bg: rgb(if dark { 0x3B2226 } else { 0xFDEEEE }),
+            warn: rgb(if dark { 0xFBBF24 } else { 0xB45309 }),
+            warn_bg: rgb(if dark { 0x3B2F1D } else { 0xFEF6E7 }),
+            success: rgb(if dark { 0x4ADE80 } else { 0x15803D }),
         }
+    }
+}
+
+pub fn env_color(env: Environment) -> Option<Color32> {
+    let dark = palette().dark;
+    match env {
+        Environment::Default => None,
+        Environment::Development => Some(rgb(if dark { 0x4ADE80 } else { 0x16A34A })),
+        Environment::Staging => Some(rgb(if dark { 0xFBBF24 } else { 0xD97706 })),
+        Environment::Production => Some(rgb(if dark { 0xF87171 } else { 0xDC2626 })),
     }
 }
 
@@ -100,19 +117,19 @@ pub fn apply(ctx: &Context, mode: ThemeSetting, accent: Accent) {
     for (dark, theme) in [(false, Theme::Light), (true, Theme::Dark)] {
         let colors = &PALETTES[usize::from(dark)][accent as usize];
         let mut style = Style::default();
-        style.spacing.item_spacing = vec2(8.0, 7.0);
-        style.spacing.interact_size = vec2(34.0, 31.0);
-        style.spacing.button_padding = vec2(9.0, 5.0);
-        style.spacing.window_margin = Margin::same(22);
+        style.spacing.item_spacing = vec2(6.0, 5.0);
+        style.spacing.interact_size = vec2(28.0, 26.0);
+        style.spacing.button_padding = vec2(8.0, 4.0);
+        style.spacing.window_margin = Margin::same(18);
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(14.0));
+            .insert(TextStyle::Body, FontId::proportional(13.5));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(13.0));
+            .insert(TextStyle::Button, FontId::proportional(12.5));
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(15.0));
+            .insert(TextStyle::Monospace, FontId::monospace(14.0));
         style.visuals = if dark {
             Visuals::dark()
         } else {
@@ -200,6 +217,33 @@ pub fn modal(id: impl std::hash::Hash) -> Modal {
     )
 }
 
+fn popup_menu_style(style: &mut Style) {
+    containers::menu::menu_style(style);
+    style.wrap_mode = Some(TextWrapMode::Extend);
+    style.spacing.button_padding = vec2(8.0, 4.0);
+    style.spacing.item_spacing = vec2(6.0, 2.0);
+}
+
+pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) {
+    Popup::context_menu(response)
+        .style(popup_menu_style)
+        .width(260.0)
+        .show(|ui| {
+            ui.set_min_width(176.0);
+            add_contents(ui);
+        });
+}
+
+pub fn popup_menu(button_response: &Response, add_contents: impl FnOnce(&mut Ui)) {
+    Popup::menu(button_response)
+        .style(popup_menu_style)
+        .width(260.0)
+        .show(|ui| {
+            ui.set_min_width(176.0);
+            add_contents(ui);
+        });
+}
+
 pub fn text(value: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(value).size(size).color(color)
 }
@@ -217,27 +261,27 @@ pub enum ButtonKind {
     Nav,
 }
 
-pub const ICON_BUTTON_WIDTH: f32 = 31.0;
+pub const ICON_BUTTON_WIDTH: f32 = 26.0;
 
 pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, kind: ButtonKind) -> Response {
     let enabled = ui.is_enabled();
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(12.5);
     let icon_only = label.is_empty();
     let label = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, palette().ink);
     let gap = if icon.is_some() && !icon_only {
-        6.0
+        5.0
     } else {
         0.0
     };
-    let padding = if icon_only { 8.0 } else { 11.0 };
+    let padding = if icon_only { 6.0 } else { 9.0 };
     let width = if icon_only {
         ICON_BUTTON_WIDTH
     } else {
-        padding * 2.0 + label.size().x + gap + icon.map_or(0.0, |_| 15.0)
+        padding * 2.0 + label.size().x + gap + icon.map_or(0.0, |_| 14.0)
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 31.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label.text()));
     let hot = response.hovered() || response.has_focus();
     let (fill, stroke, color) = match (kind, enabled, hot) {
@@ -249,28 +293,31 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, kind: ButtonKind) ->
         (ButtonKind::Primary, true, false) => {
             (palette().primary, Color32::TRANSPARENT, Color32::WHITE)
         }
-        (ButtonKind::Primary, false, _) => {
-            (palette().canvas, Color32::TRANSPARENT, palette().muted)
-        }
-        (ButtonKind::Outline, _, true) => (palette().soft, palette().border, palette().accent),
+        (ButtonKind::Primary, false, _) => (palette().canvas, palette().border, palette().muted),
+        (ButtonKind::Outline, true, true) => (palette().soft, palette().accent, palette().accent),
         (ButtonKind::Outline, true, false) => (palette().surface, palette().border, palette().ink),
-        (ButtonKind::Outline, false, false) | (ButtonKind::Ghost, false, _) => {
+        (ButtonKind::Outline, false, _) => {
             (Color32::TRANSPARENT, palette().border, palette().muted)
         }
         (ButtonKind::Ghost, true, true) => (palette().soft, Color32::TRANSPARENT, palette().accent),
         (ButtonKind::Ghost, true, false) => {
             (Color32::TRANSPARENT, Color32::TRANSPARENT, palette().muted)
         }
-        (ButtonKind::Nav, _, true) => (palette().nav_line, palette().nav_line, palette().nav_text),
-        (ButtonKind::Nav, _, false) => {
-            (palette().nav_panel, palette().nav_line, palette().nav_text)
+        (ButtonKind::Ghost, false, _) => {
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, palette().muted)
         }
+        (ButtonKind::Nav, _, true) => (palette().nav_panel, palette().nav_line, palette().ink),
+        (ButtonKind::Nav, _, false) => (
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+            palette().nav_muted,
+        ),
     };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(
             rect,
-            6,
+            5,
             fill,
             Stroke::new(1.0_f32, stroke),
             StrokeKind::Inside,
@@ -278,12 +325,12 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, kind: ButtonKind) ->
         if let Some(icon) = icon {
             icon.paint(
                 painter,
-                pos2(rect.left() + padding + 7.5, rect.center().y),
-                15.0,
+                pos2(rect.left() + padding + 7.0, rect.center().y),
+                14.0,
                 color,
             );
         }
-        let start_x = rect.left() + padding + icon.map_or(0.0, |_| 15.0) + gap;
+        let start_x = rect.left() + padding + icon.map_or(0.0, |_| 14.0) + gap;
         if !icon_only {
             painter.galley_with_override_text_color(
                 pos2(start_x, rect.center().y - label.size().y * 0.5),
@@ -291,6 +338,33 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, kind: ButtonKind) ->
                 color,
             );
         }
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub fn pill(ui: &mut Ui, label: &str, fill: Color32, fg: Color32) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), fg);
+    let size = vec2(galley.size().x + 12.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            4,
+            fill,
+            Stroke::new(1.0_f32, palette().border),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -320,6 +394,12 @@ pub enum Icon {
     Search,
     Link,
     Copy,
+    Column,
+    Format,
+    CollapseAll,
+    Shield,
+    Sliders,
+    Download,
 }
 
 impl Icon {
@@ -521,6 +601,47 @@ impl Icon {
                     (2.7, -3.8),
                 ]);
             }
+            Self::Column => {
+                square(rect(-5.5, -5.5, 5.5, 5.5), 1);
+                path(&[(-1.5, -5.5), (-1.5, 5.5)]);
+                path(&[(2.0, -5.5), (2.0, 5.5)]);
+            }
+            Self::Format => {
+                path(&[(-5.5, -4.5), (5.5, -4.5)]);
+                path(&[(-2.5, -1.5), (5.5, -1.5)]);
+                path(&[(-2.5, 1.5), (5.5, 1.5)]);
+                path(&[(-5.5, 4.5), (3.0, 4.5)]);
+            }
+            Self::CollapseAll => {
+                path(&[(-4.2, -1.2), (0.0, -4.8), (4.2, -1.2)]);
+                path(&[(-4.2, 4.2), (0.0, 0.6), (4.2, 4.2)]);
+            }
+            Self::Shield => {
+                path(&[
+                    (0.0, -6.0),
+                    (5.2, -3.6),
+                    (5.2, 0.6),
+                    (3.4, 4.2),
+                    (0.0, 6.2),
+                    (-3.4, 4.2),
+                    (-5.2, 0.6),
+                    (-5.2, -3.6),
+                    (0.0, -6.0),
+                ]);
+            }
+            Self::Sliders => {
+                path(&[(-5.5, -3.6), (5.5, -3.6)]);
+                path(&[(-5.5, 0.0), (5.5, 0.0)]);
+                path(&[(-5.5, 3.6), (5.5, 3.6)]);
+                painter.circle_filled(point(-2.0, -3.6), size / 9.0, color);
+                painter.circle_filled(point(2.2, 0.0), size / 9.0, color);
+                painter.circle_filled(point(-1.0, 3.6), size / 9.0, color);
+            }
+            Self::Download => {
+                path(&[(0.0, -5.6), (0.0, 2.2)]);
+                path(&[(-3.2, -0.8), (0.0, 2.4), (3.2, -0.8)]);
+                path(&[(-5.2, 5.2), (5.2, 5.2)]);
+            }
         }
     }
 }
@@ -544,28 +665,49 @@ pub fn icon(ui: &mut Ui, symbol: Icon, size: f32, color: Color32) {
 
 pub fn empty(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
     let rect = ui.available_rect_before_wrap();
-    let center = rect.center() - vec2(0.0, 24.0);
-    let badge = Rect::from_center_size(center, vec2(44.0, 44.0));
-    ui.painter().rect(
-        badge,
-        12,
-        palette().soft,
-        Stroke::new(1.0_f32, palette().border),
-        StrokeKind::Inside,
+    let compact = rect.height() < 120.0;
+    let max_text_width = (rect.width() - 32.0).max(120.0);
+    let title_galley = ui.painter().layout(
+        title.to_owned(),
+        FontId::proportional(if compact { 14.0 } else { 16.0 }),
+        palette().ink,
+        max_text_width,
     );
-    icon.paint(ui.painter(), center, 22.0, palette().accent);
-    ui.painter().text(
-        center + vec2(0.0, 32.0),
-        Align2::CENTER_TOP,
-        title,
-        FontId::proportional(17.0),
+    let subtitle_galley = ui.painter().layout(
+        subtitle.to_owned(),
+        FontId::proportional(12.5),
+        palette().muted,
+        max_text_width,
+    );
+    let badge_h = if compact { 0.0 } else { 40.0 + 12.0 };
+    let total_h = badge_h + title_galley.size().y + 6.0 + subtitle_galley.size().y;
+    let mut y = (rect.center().y - total_h * 0.5).max(rect.top() + 8.0);
+    let painter = ui.painter_at(rect);
+    if !compact {
+        let badge_center = pos2(rect.center().x, y + 20.0);
+        let badge = Rect::from_center_size(badge_center, vec2(40.0, 40.0));
+        painter.rect(
+            badge,
+            10,
+            palette().soft,
+            Stroke::new(1.0_f32, palette().border),
+            StrokeKind::Inside,
+        );
+        icon.paint(&painter, badge_center, 20.0, palette().accent);
+        y += 52.0;
+    }
+    let title_w = title_galley.size().x;
+    let title_h = title_galley.size().y;
+    painter.galley(
+        pos2(rect.center().x - title_w * 0.5, y),
+        title_galley,
         palette().ink,
     );
-    ui.painter().text(
-        center + vec2(0.0, 58.0),
-        Align2::CENTER_TOP,
-        subtitle,
-        FontId::proportional(13.0),
+    y += title_h + 6.0;
+    let sub_w = subtitle_galley.size().x;
+    painter.galley(
+        pos2(rect.center().x - sub_w * 0.5, y),
+        subtitle_galley,
         palette().muted,
     );
     ui.allocate_space(rect.size());

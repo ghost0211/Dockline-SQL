@@ -39,6 +39,56 @@ impl TlsMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Environment {
+    #[default]
+    Default,
+    Development,
+    Staging,
+    Production,
+}
+
+impl Environment {
+    pub const ALL: [Self; 4] = [
+        Self::Default,
+        Self::Development,
+        Self::Staging,
+        Self::Production,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Development => "Development",
+            Self::Staging => "Staging",
+            Self::Production => "Production",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub identity_file: Option<PathBuf>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            identity_file: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Profile {
     pub id: String,
@@ -53,6 +103,12 @@ pub struct Profile {
     pub tls_mode: Option<TlsMode>,
     pub ca_file: Option<PathBuf>,
     pub credential_id: Option<String>,
+    #[serde(default)]
+    pub environment: Environment,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshConfig>,
 }
 
 impl Default for Profile {
@@ -68,6 +124,9 @@ impl Default for Profile {
             tls_mode: None,
             ca_file: None,
             credential_id: None,
+            environment: Environment::Default,
+            read_only: false,
+            ssh: None,
         }
     }
 }

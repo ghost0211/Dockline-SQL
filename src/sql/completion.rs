@@ -351,10 +351,65 @@ impl Context {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChoiceKind {
+    Column,
+    Alias,
+    Variable,
+    Table,
+    View,
+    Cte,
+    Schema,
+    Procedure,
+    Function,
+    Keyword,
+    BuiltIn,
+    Type,
+    Snippet,
+}
+
+impl ChoiceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Column => "Column",
+            Self::Alias => "Alias",
+            Self::Variable => "Variable",
+            Self::Table => "Table",
+            Self::View => "View",
+            Self::Cte => "CTE",
+            Self::Schema => "Schema",
+            Self::Procedure => "Procedure",
+            Self::Function => "Function",
+            Self::Keyword => "Keyword",
+            Self::BuiltIn => "Built-in",
+            Self::Type => "Type",
+            Self::Snippet => "Snippet",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Column => "COL",
+            Self::Alias => "ALS",
+            Self::Variable => "VAR",
+            Self::Table => "TBL",
+            Self::View => "VW",
+            Self::Cte => "CTE",
+            Self::Schema => "DB",
+            Self::Procedure => "SP",
+            Self::Function => "FN",
+            Self::Keyword => "KW",
+            Self::BuiltIn => "FX",
+            Self::Type => "TYP",
+            Self::Snippet => "SNP",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Choice {
     pub label: String,
-    pub kind: &'static str,
+    pub kind: ChoiceKind,
     pub insert: String,
     pub back: usize,
 }
@@ -362,7 +417,7 @@ pub struct Choice {
 pub struct Choices<'a> {
     pub context: &'a Context,
     entries: Vec<Choice>,
-    counts: std::collections::HashMap<&'static str, usize>,
+    counts: std::collections::HashMap<ChoiceKind, usize>,
 }
 impl<'a> Choices<'a> {
     pub fn new(context: &'a Context) -> Self {
@@ -381,7 +436,7 @@ impl<'a> Choices<'a> {
             })
     }
 
-    pub fn identifier(&mut self, name: &str, kind: &'static str, qualified: Option<&str>) {
+    pub fn identifier(&mut self, name: &str, kind: ChoiceKind, qualified: Option<&str>) {
         if !self.matches(name) {
             return;
         }
@@ -396,12 +451,14 @@ impl<'a> Choices<'a> {
         }
         let label = qualified.map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"));
         let mut back = 0;
-        if (kind == "Alias" || (kind == "Schema" && self.context.position != Position::Schema))
+        if (kind == ChoiceKind::Alias
+            || (kind == ChoiceKind::Schema && self.context.position != Position::Schema))
             && !self.context.next_dot
         {
             insert.push('.');
         }
-        if matches!(kind, "Function" | "Procedure") && !self.context.next_paren {
+        if matches!(kind, ChoiceKind::Function | ChoiceKind::Procedure) && !self.context.next_paren
+        {
             insert.push_str("()");
             back = 1;
         }
@@ -417,14 +474,14 @@ impl<'a> Choices<'a> {
         let context = self.context;
         if context.position == Position::Relation && context.qualifier.is_none() {
             for (name, _) in &context.ctes {
-                self.identifier(name, "CTE", None);
+                self.identifier(name, ChoiceKind::Cte, None);
             }
         }
         if context.position == Position::Expression {
             for source in &context.sources {
                 let alias = source.alias.as_deref().unwrap_or(&source.table);
                 if context.qualifier.is_none() && source.alias.is_some() {
-                    self.identifier(alias, "Alias", None);
+                    self.identifier(alias, ChoiceKind::Alias, None);
                 }
                 if context.owner.is_none()
                     && context
@@ -436,7 +493,7 @@ impl<'a> Choices<'a> {
                     for col in columns {
                         self.identifier(
                             col,
-                            "Column",
+                            ChoiceKind::Column,
                             (context.qualifier.is_none() && context.sources.len() > 1)
                                 .then_some(alias),
                         );
@@ -451,7 +508,7 @@ impl<'a> Choices<'a> {
                     if self.matches(name) {
                         self.entries.push(Choice {
                             label: name.clone(),
-                            kind: "Variable",
+                            kind: ChoiceKind::Variable,
                             insert: name.clone(),
                             back: 0,
                         });
@@ -469,7 +526,7 @@ impl<'a> Choices<'a> {
                     if self.matches(name) {
                         self.entries.push(Choice {
                             label: name.into(),
-                            kind: "Variable",
+                            kind: ChoiceKind::Variable,
                             insert: name.into(),
                             back: 0,
                         });
@@ -477,15 +534,15 @@ impl<'a> Choices<'a> {
                 }
             } else if self.context.position == Position::Expression {
                 for (words, kind) in [
-                    (KEYWORDS, "Keyword"),
-                    (FUNCTIONS, "Built-in"),
-                    (TYPES, "Type"),
+                    (KEYWORDS, ChoiceKind::Keyword),
+                    (FUNCTIONS, ChoiceKind::BuiltIn),
+                    (TYPES, ChoiceKind::Type),
                 ] {
                     for name in words.split_ascii_whitespace() {
                         if !self.matches(name) {
                             continue;
                         }
-                        let call = kind == "Built-in" && !self.context.next_paren;
+                        let call = kind == ChoiceKind::BuiltIn && !self.context.next_paren;
                         self.entries.push(Choice {
                             label: name.into(),
                             kind,
@@ -506,7 +563,7 @@ impl<'a> Choices<'a> {
                     if self.matches(name) {
                         self.entries.push(Choice {
                             label: name.into(),
-                            kind: "Snippet",
+                            kind: ChoiceKind::Snippet,
                             insert: format!("{before}{after}"),
                             back: after.chars().count(),
                         });
@@ -517,9 +574,12 @@ impl<'a> Choices<'a> {
         let mut seen = std::collections::HashSet::new();
         self.entries.sort_by_key(|entry| {
             let priority = match entry.kind {
-                "Column" | "Alias" | "Variable" => 0,
-                "Keyword" | "Built-in" | "Snippet" | "Type" => 1,
-                "Schema" if self.context.position == Position::Relation => 3,
+                ChoiceKind::Column | ChoiceKind::Alias | ChoiceKind::Variable => 0,
+                ChoiceKind::Keyword
+                | ChoiceKind::BuiltIn
+                | ChoiceKind::Snippet
+                | ChoiceKind::Type => 1,
+                ChoiceKind::Schema if self.context.position == Position::Relation => 3,
                 _ => 2,
             };
             (
@@ -568,9 +628,26 @@ mod tests {
         assert_eq!(&sql[ctx.range.clone()], "`fi");
         assert_eq!(ctx.sources[0].table, "t");
         let mut choices = Choices::new(&ctx);
-        choices.identifier("first name", "Column", None);
+        choices.identifier("first name", ChoiceKind::Column, None);
         let mut result = sql.to_owned();
         result.replace_range(ctx.range.clone(), &choices.finish()[0].insert);
         assert_eq!(result, "SELECT a.`first name` FROM t AS a");
+    }
+
+    #[test]
+    fn choice_kind_drives_suffixes_and_priority_independent_of_locale() {
+        let ctx = Context::at("SELECT s", 8).unwrap();
+        let mut choices = Choices::new(&ctx);
+        choices.identifier("sales_db", ChoiceKind::Schema, None);
+        choices.identifier("status", ChoiceKind::Column, None);
+        choices.identifier("sum_total", ChoiceKind::Function, None);
+        let items = choices.finish();
+        assert_eq!(items[0].kind, ChoiceKind::Column);
+        assert!(items.iter().any(|c| c.insert == "`sales_db`."));
+        assert!(
+            items
+                .iter()
+                .any(|c| c.insert == "`sum_total`()" && c.back == 1)
+        );
     }
 }

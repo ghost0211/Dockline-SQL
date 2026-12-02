@@ -1,20 +1,44 @@
 use super::locale::{msg, tr};
+use super::table_editor::{ColumnDraft, IndexDraft, SchemaEditState, TableEditState, TableEditTab};
 use super::{App, Dialog, style::*};
 use crate::{
     db,
-    preferences::{Accent, Language, Preferences, Theme as ThemeSetting},
-    profiles::{self, Profile, TlsMode},
+    preferences::{Accent, Language, NullStyle, Preferences, Theme as ThemeSetting},
+    profiles::{self, Environment, Profile, SshConfig, TlsMode},
+    updater,
 };
 use eframe::egui::*;
 use std::{
-    sync::mpsc::{self, Receiver},
+    path::PathBuf,
+    sync::{
+        atomic::Ordering,
+        mpsc::{self, Receiver},
+    },
     thread,
 };
+
+pub enum UpdateDialog {
+    Checking(Receiver<Result<updater::CheckStatus, String>>),
+    UpToDate {
+        current: String,
+    },
+    Available(updater::ReleaseInfo),
+    Downloading {
+        release: updater::ReleaseInfo,
+        job: updater::DownloadJob,
+    },
+    ReadyToInstall {
+        release: updater::ReleaseInfo,
+        installer_path: PathBuf,
+    },
+    Error(String),
+}
 
 pub struct Connection {
     profile: Profile,
     password: String,
     port: String,
+    ssh_port: String,
     connect_only: bool,
     remember: bool,
     password_edited: bool,
@@ -33,8 +57,10 @@ impl Connection {
             .transpose();
         let saved_password_unavailable = saved_password.is_err();
         let password = saved_password.ok().flatten().unwrap_or_default();
+        let ssh_port = profile.ssh.as_ref().map_or(22, |s| s.port).to_string();
         Self {
             port: profile.port.to_string(),
+            ssh_port,
             profile,
             password,
             connect_only,
@@ -61,6 +87,24 @@ impl Connection {
             .ok_or_else(|| tr("Enter a port between 1 and 65535.").to_owned())?;
         if profile.host.is_empty() || profile.user.is_empty() {
             return Err(tr("Host and username are required.").into());
+        }
+        if let Some(ssh) = &mut profile.ssh
+            && ssh.enabled
+        {
+            ssh.host = ssh.host.trim().into();
+            ssh.user = ssh.user.trim().into();
+            ssh.port = self
+                .ssh_port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| tr("Enter an SSH port between 1 and 65535.").to_owned())?;
+            if ssh.host.is_empty() || ssh.user.is_empty() {
+                return Err(tr("SSH host and username are required.").into());
+            }
+        } else {
+            profile.ssh = None;
         }
         if profile.name.is_empty() {
             profile.name = format!("{} @ {}", profile.user, profile.host);
@@ -121,13 +165,11 @@ pub fn show(ctx: &Context, app: &mut App) {
     };
     let keep = match &mut dialog {
         Dialog::Settings { draft, error, page } => settings(ctx, app, draft, error, page),
-        Dialog::Find {
-            term,
-            match_case,
-            missed,
-            focus,
-        } => find(ctx, app, term, match_case, missed, std::mem::take(focus)),
         Dialog::Shortcuts => shortcuts(ctx),
+        Dialog::About => about(ctx, app),
+        Dialog::Update(state) => update_dialog(ctx, app, state),
+        Dialog::EditSchema { state, error } => edit_schema(ctx, app, state, error),
+        Dialog::EditTable { state, error } => edit_table(ctx, app, state, error),
         Dialog::Connection(form) => connection(ctx, app, form),
         Dialog::Remove(id) => {
             let name = app
@@ -181,21 +223,74 @@ pub fn show(ctx: &Context, app: &mut App) {
                 Choice::Pending => true,
             }
         }
-        Dialog::Cell { label, value } => {
+        Dialog::Cell {
+            label,
+            value,
+            pretty,
+        } => {
+            let parsed_json = serde_json::from_str::<serde_json::Value>(value)
+                .ok()
+                .filter(|v| {
+                    matches!(
+                        v,
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                    )
+                })
+                .and_then(|v| serde_json::to_string_pretty(&v).ok());
+            let shown = if *pretty {
+                parsed_json.as_deref().unwrap_or(value.as_str())
+            } else {
+                value.as_str()
+            };
+            let modal_w = (ctx.content_rect().width() - 96.0).clamp(440.0, 680.0);
             let response = modal("cell detail").show(ctx, |ui| {
-                ui.set_width(530.0);
-                ui.add(Label::new(text(label.as_str(), 20.0, palette().ink).strong()).truncate());
-                let mut read_only = value.as_str();
-                ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        Label::new(text(label.as_str(), 17.0, palette().ink).strong()).truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let meta = msg!(
+                            "{} chars · {} B",
+                            "{} 字符 · {} 字节",
+                            value.chars().count(),
+                            value.len()
+                        );
+                        ui.label(text(meta, 11.5, palette().muted));
+                        if parsed_json.is_some()
+                            && pill(
+                                ui,
+                                if *pretty { "JSON" } else { "RAW" },
+                                palette().soft,
+                                palette().accent,
+                            )
+                            .on_hover_text(tr("Toggle pretty JSON / raw view"))
+                            .clicked()
+                        {
+                            *pretty = !*pretty;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let mut read_only = shown;
+                ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut read_only)
                             .font(TextStyle::Monospace)
-                            .desired_width(520.0),
+                            .desired_width(modal_w - 14.0),
                     );
                 });
+                ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let close = button(ui, None, tr("Close"), ButtonKind::Outline).clicked();
-                    if button(ui, Some(Icon::Copy), tr("Copy value"), ButtonKind::Ghost).clicked() {
+                    if button(ui, Some(Icon::Copy), tr("Copy value"), ButtonKind::Primary).clicked()
+                    {
+                        ctx.copy_text(shown.to_owned());
+                    }
+                    if parsed_json.is_some()
+                        && *pretty
+                        && button(ui, None, tr("Copy raw"), ButtonKind::Ghost).clicked()
+                    {
                         ctx.copy_text(value.clone());
                     }
                     close
@@ -203,6 +298,256 @@ pub fn show(ctx: &Context, app: &mut App) {
                 .inner
             });
             !(response.inner || response.should_close())
+        }
+        Dialog::EditCell {
+            tab,
+            row,
+            col,
+            column_name,
+            value,
+            is_null,
+        } => {
+            let response = modal("edit cell").show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    text(
+                        msg!(
+                            "Edit {} · Row {}",
+                            "编辑 {} · 第 {} 行",
+                            column_name,
+                            *row + 1
+                        ),
+                        17.0,
+                        palette().ink,
+                    )
+                    .strong(),
+                );
+                ui.checkbox(is_null, tr("Set as SQL NULL"));
+                ui.add_enabled_ui(!*is_null, |ui| {
+                    ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(value)
+                                .font(TextStyle::Monospace)
+                                .desired_width(460.0)
+                                .desired_rows(5),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Stage change"), ButtonKind::Primary).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                let staged = if *is_null { None } else { Some(value.clone()) };
+                app.stage_table_cell(*tab, *row, *col, staged);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::InsertRow {
+            tab,
+            columns,
+            values,
+        } => {
+            let response = modal("insert row").show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(text(tr("Add new row"), 18.0, palette().ink).strong());
+                ui.label(text(
+                    tr("Leave fields unchecked to use column DEFAULT / AUTO_INCREMENT."),
+                    12.0,
+                    palette().muted,
+                ));
+                ui.add_space(4.0);
+                ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    Grid::new("insert row fields")
+                        .num_columns(3)
+                        .spacing(vec2(10.0, 6.0))
+                        .show(ui, |ui| {
+                            for (idx, col) in columns.iter().enumerate() {
+                                let (enabled, text_val) = &mut values[idx];
+                                ui.checkbox(enabled, "");
+                                ui.label(text(col, 12.5, palette().ink).monospace());
+                                let edit = ui.add(
+                                    TextEdit::singleline(text_val)
+                                        .hint_text("DEFAULT / NULL")
+                                        .desired_width(270.0),
+                                );
+                                if edit.changed() && !text_val.is_empty() {
+                                    *enabled = true;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Stage row"), ButtonKind::Primary).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                let row: Vec<Option<String>> = values
+                    .iter()
+                    .map(|(enabled, v)| enabled.then(|| v.clone()))
+                    .collect();
+                app.stage_insert_row(*tab, row);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::ReviewEdits { tab, profile, sql } => {
+            let modal_w = (ctx.content_rect().width() - 96.0).clamp(480.0, 680.0);
+            let response = modal("review table edits").show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.label(text(tr("Review generated SQL"), 18.0, palette().ink).strong());
+                ui.label(text(
+                    tr("Verify the SQL statements before applying changes to MySQL."),
+                    12.5,
+                    palette().muted,
+                ));
+                ui.add_space(4.0);
+                let mut read_only = sql.as_str();
+                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut read_only)
+                            .font(TextStyle::Monospace)
+                            .desired_width(modal_w - 14.0),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Apply changes"), ButtonKind::Primary).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        if button(ui, Some(Icon::Copy), tr("Copy"), ButtonKind::Outline).clicked() {
+                            ctx.copy_text(sql.clone());
+                        }
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                app.apply_table_edits(*tab, profile.clone(), sql.clone());
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::ConfirmSql {
+            tab,
+            profile_id,
+            connection_name,
+            reason,
+            sql,
+        } => {
+            let modal_w = (ctx.content_rect().width() - 96.0).clamp(440.0, 620.0);
+            let response = modal("confirm unsafe sql").show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    pill(ui, tr("WARNING"), palette().error_bg, palette().error);
+                    ui.label(text(tr("Confirm SQL execution"), 18.0, palette().ink).strong());
+                });
+                ui.add_space(4.0);
+                ui.label(text(
+                    msg!(
+                        "{connection_name} · {}",
+                        "{connection_name} · {}",
+                        tr(reason)
+                    ),
+                    13.0,
+                    palette().error,
+                ));
+                ui.add_space(4.0);
+                let mut read_only = sql.as_str();
+                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut read_only)
+                            .font(TextStyle::Monospace)
+                            .desired_width(modal_w - 14.0),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Execute anyway"), ButtonKind::Primary).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Outline).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                app.run_sql_unchecked(sql.clone(), profile_id.clone(), *tab);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::Export {
+            format,
+            full_query,
+            can_stream,
+        } => {
+            let response = modal("export results").show(ctx, |ui| {
+                ui.set_width(410.0);
+                ui.label(text(tr("Export results"), 18.0, palette().ink).strong());
+                ui.add_space(6.0);
+                ui.label(text(tr("Format"), 12.5, palette().muted));
+                ui.horizontal_wrapped(|ui| {
+                    for option in db::ExportFormat::ALL {
+                        ui.selectable_value(format, option, option.label());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(text(tr("Scope"), 12.5, palette().muted));
+                ui.radio_value(full_query, false, tr("Loaded rows in current view"));
+                ui.add_enabled_ui(*can_stream, |ui| {
+                    ui.radio_value(
+                        full_query,
+                        true,
+                        tr("Full query (stream directly from MySQL)"),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Primary).clicked()
+                    {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                app.perform_export(*format, *full_query);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
         }
         Dialog::ChooseObject {
             profile,
@@ -239,7 +584,7 @@ pub fn show(ctx: &Context, app: &mut App) {
                     .inner
             });
             if let Some(object) = response.inner {
-                app.open_object(profile.clone(), object, true);
+                app.open_object(profile.clone(), object, Some(db::Inspection::Definition));
                 false
             } else {
                 !response.should_close()
@@ -258,15 +603,17 @@ pub(super) enum SettingsPage {
     Results,
     Connections,
     Export,
+    Updates,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Editor,
         Self::Results,
         Self::Connections,
         Self::Export,
+        Self::Updates,
     ];
 
     fn label(self) -> &'static str {
@@ -275,21 +622,74 @@ impl SettingsPage {
             Self::Editor => tr("SQL editor"),
             Self::Results => tr("Results"),
             Self::Connections => tr("Connections"),
-            Self::Export => tr("CSV export"),
+            Self::Export => tr("Export"),
+            Self::Updates => tr("Updates"),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Appearance => Icon::Sliders,
+            Self::Editor => Icon::Query,
+            Self::Results => Icon::Table,
+            Self::Connections => Icon::Shield,
+            Self::Export => Icon::Export,
+            Self::Updates => Icon::Download,
         }
     }
 }
 
-fn choice<T: Copy + PartialEq>(
+fn accent_swatch(accent: Accent) -> Color32 {
+    match accent {
+        Accent::Teal => rgb(0x0D7A66),
+        Accent::Blue => rgb(0x2563EB),
+        Accent::Purple => rgb(0x7C3AED),
+        Accent::Amber => rgb(0xB45309),
+    }
+}
+
+fn settings_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    frame(palette().canvas, 14, 12)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, palette().border))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(text(title, 12.0, palette().accent).strong());
+            ui.add_space(6.0);
+            body(ui);
+        });
+    ui.add_space(8.0);
+}
+
+fn setting_row(ui: &mut Ui, title: &str, subtitle: &str, control: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        let left_w = (ui.available_width() - 185.0).max(160.0);
+        ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.label(text(title, 13.0, palette().ink));
+            if !subtitle.is_empty() {
+                ui.add(Label::new(text(subtitle, 11.5, palette().muted)).wrap());
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+    ui.add_space(5.0);
+}
+
+fn setting_toggle(ui: &mut Ui, title: &str, subtitle: &str, value: &mut bool) {
+    setting_row(ui, title, subtitle, |ui| {
+        ui.checkbox(value, "");
+    });
+}
+
+fn choice_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     id: &'static str,
-    label: &str,
     value: &mut T,
     options: &[T],
     name: impl Fn(T) -> &'static str,
 ) {
-    ComboBox::new(id, label)
-        .width(155.0)
+    ComboBox::from_id_salt(id)
+        .width(160.0)
         .selected_text(tr(name(*value)))
         .show_ui(ui, |ui| {
             for &option in options {
@@ -305,153 +705,542 @@ fn settings(
     error: &mut Option<String>,
     page: &mut SettingsPage,
 ) -> bool {
+    let mut trigger_update_check = false;
+    let modal_w = (ctx.content_rect().width() - 64.0).clamp(520.0, 760.0);
+    let body_h = (ctx.content_rect().height() - 190.0).clamp(260.0, 460.0);
     let response = modal("application settings").show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 76.0).clamp(300.0, 510.0));
-        ui.label(text(tr("Settings"), 23.0, palette().ink).strong());
-        ui.horizontal_wrapped(|ui| {
-            for option in SettingsPage::ALL {
-                ui.selectable_value(page, option, option.label());
-            }
+        ui.set_width(modal_w);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Sliders, 19.0, palette().accent);
+            ui.label(text(tr("Settings"), 20.0, palette().ink).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(text(
+                    format!("v{}", updater::CURRENT_VERSION),
+                    11.5,
+                    palette().muted,
+                ));
+            });
         });
+        ui.add_space(6.0);
         ui.separator();
-        let max_height = (ctx.content_rect().height() - 180.0).clamp(125.0, 410.0);
-        ScrollArea::vertical()
-            .id_salt(("settings page", *page as u8))
-            .max_height(max_height)
-            .show(ui, |ui| match page {
-                SettingsPage::Appearance => {
-                    choice(
-                        ui,
-                        "language",
-                        tr("Language"),
-                        &mut draft.language,
-                        &Language::ALL,
-                        Language::label,
-                    );
-                    choice(
-                        ui,
-                        "theme",
-                        tr("Theme"),
-                        &mut draft.theme,
-                        &ThemeSetting::ALL,
-                        ThemeSetting::label,
-                    );
-                    choice(
-                        ui,
-                        "accent",
-                        tr("Accent color"),
-                        &mut draft.accent,
-                        &Accent::ALL,
-                        Accent::label,
-                    );
-                    ui.add(
-                        Slider::new(&mut draft.zoom, 75..=175)
-                            .suffix("%")
-                            .text(tr("Interface zoom")),
-                    );
-                    ui.checkbox(&mut draft.sidebar, tr("Show connections sidebar"));
-                    ui.checkbox(&mut draft.status_bar, tr("Show status bar"));
-                }
-                SettingsPage::Editor => {
-                    ui.add(Slider::new(&mut draft.editor.font_size, 10..=28).text(tr("Font size")));
-                    ui.checkbox(&mut draft.editor.line_numbers, tr("Show line numbers"));
-                    ui.checkbox(&mut draft.editor.wrap, tr("Soft wrap long lines"));
-                    ui.checkbox(&mut draft.editor.syntax_colors, tr("Highlight SQL syntax"));
-                    ui.checkbox(
-                        &mut draft.editor.completion,
-                        tr("Show suggestions while typing"),
-                    );
-                    ui.checkbox(
-                        &mut draft.editor.syntax_check,
-                        tr("Check SQL syntax while editing"),
-                    );
-                }
-                SettingsPage::Results => {
-                    Grid::new("result limits")
-                        .num_columns(2)
-                        .spacing(vec2(14.0, 5.0))
-                        .show(ui, |ui| {
-                            for (label, value, range) in [
-                                (
-                                    tr("Maximum rows retained per result"),
-                                    &mut draft.results.query_rows,
-                                    1..=10_000,
-                                ),
-                                (
-                                    tr("Data preview rows"),
-                                    &mut draft.results.preview_rows,
-                                    1..=5_000,
-                                ),
-                                (
-                                    tr("Query history entries (0 disables history)"),
-                                    &mut draft.history_limit,
-                                    0..=500,
-                                ),
-                            ] {
-                                ui.label(label);
-                                ui.add(DragValue::new(value).range(range));
-                                ui.end_row();
+        ui.add_space(4.0);
+
+        let nav_w = 158.0;
+        ui.horizontal_top(|ui| {
+            frame(palette().nav, 6, 6)
+                .corner_radius(8)
+                .stroke(Stroke::new(1.0_f32, palette().border))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(nav_w, body_h));
+                    ui.set_max_width(nav_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for option in SettingsPage::ALL {
+                        let active = *page == option;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(nav_w - 12.0, 32.0), Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let p = ui.painter_at(rect);
+                            if active {
+                                p.rect_filled(rect, 6, palette().soft);
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        rect.min + vec2(0.0, 6.0),
+                                        vec2(3.0, rect.height() - 12.0),
+                                    ),
+                                    1,
+                                    palette().accent,
+                                );
+                            } else if resp.hovered() {
+                                p.rect_filled(rect, 6, palette().nav_panel);
+                            }
+                            let color = if active {
+                                palette().accent
+                            } else {
+                                palette().nav_text
+                            };
+                            option
+                                .icon()
+                                .paint(&p, pos2(rect.left() + 18.0, rect.center().y), 14.0, color);
+                            p.text(
+                                pos2(rect.left() + 34.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                option.label(),
+                                FontId::proportional(13.0),
+                                color,
+                            );
+                        }
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            *page = option;
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+            let right_w = (modal_w - nav_w - 26.0).max(280.0);
+            ui.allocate_ui_with_layout(
+                vec2(right_w, body_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("settings page", *page as u8))
+                        .max_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match page {
+                            SettingsPage::Appearance => {
+                                settings_card(ui, tr("Appearance"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Language"),
+                                        tr("Switch interface display language"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "settings_language",
+                                                &mut draft.language,
+                                                &Language::ALL,
+                                                Language::label,
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Theme"),
+                                        tr("Choose light, dark, or follow Windows"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for option in ThemeSetting::ALL.into_iter().rev() {
+                                                    ui.selectable_value(
+                                                        &mut draft.theme,
+                                                        option,
+                                                        tr(option.label()),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Accent color"),
+                                        tr("Highlight active tabs, buttons, and focus"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for option in Accent::ALL.into_iter().rev() {
+                                                    let selected = draft.accent == option;
+                                                    let swatch = accent_swatch(option);
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        vec2(24.0, 24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let p = ui.painter();
+                                                    p.circle_filled(rect.center(), 8.5, swatch);
+                                                    if selected {
+                                                        p.circle_stroke(
+                                                            rect.center(),
+                                                            11.0,
+                                                            Stroke::new(2.0_f32, palette().ink),
+                                                        );
+                                                    }
+                                                    if resp
+                                                        .on_hover_text(tr(option.label()))
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        draft.accent = option;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Interface zoom"),
+                                        tr("Scale the entire UI from 75% to 175%"),
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(&mut draft.zoom, 75..=175).suffix("%"),
+                                            );
+                                        },
+                                    );
+                                });
+                                settings_card(ui, tr("Workspace & layout"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show connections sidebar"),
+                                        tr("Display the left database navigation tree"),
+                                        &mut draft.sidebar,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show status bar"),
+                                        tr("Show active session, cursor position, and selection stats"),
+                                        &mut draft.status_bar,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Restore previous tabs on startup"),
+                                        tr("Reopen unsaved drafts and query tabs from last session"),
+                                        &mut draft.restore_workspace,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Confirm before closing unsaved tabs"),
+                                        tr("Ask before discarding unsaved SQL edits"),
+                                        &mut draft.confirm_close_dirty,
+                                    );
+                                });
+                            }
+                            SettingsPage::Editor => {
+                                settings_card(ui, tr("Typography & indentation"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Font size"),
+                                        tr("Monospace font size in SQL editor"),
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(&mut draft.editor.font_size, 10..=28)
+                                                    .suffix(" px"),
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Indent width"),
+                                        tr("Number of spaces inserted by Tab and SQL Formatter"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for spaces in [8u8, 4, 2] {
+                                                    ui.selectable_value(
+                                                        &mut draft.editor.tab_size,
+                                                        spaces,
+                                                        format!("{spaces}"),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show line numbers"),
+                                        tr("Show line numbers and syntax markers in the left gutter"),
+                                        &mut draft.editor.line_numbers,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Soft wrap long lines"),
+                                        tr("Wrap long SQL lines inside the editor viewport"),
+                                        &mut draft.editor.wrap,
+                                    );
+                                });
+                                settings_card(ui, tr("SQL intelligence"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Highlight SQL syntax"),
+                                        tr("Colorize keywords, strings, comments, and identifiers"),
+                                        &mut draft.editor.syntax_colors,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show suggestions while typing"),
+                                        tr("Autocomplete keywords, tables, columns, and aliases"),
+                                        &mut draft.editor.completion,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Check SQL syntax while editing"),
+                                        tr("Highlight local MySQL syntax errors as you type"),
+                                        &mut draft.editor.syntax_check,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Uppercase SQL keywords on format"),
+                                        tr("Convert clause keywords to UPPERCASE with Ctrl+Shift+F"),
+                                        &mut draft.editor.format_uppercase,
+                                    );
+                                });
+                            }
+                            SettingsPage::Results => {
+                                settings_card(ui, tr("Column header & display"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show column data types"),
+                                        tr("Display MySQL column types in result headers and sidebar"),
+                                        &mut draft.results.show_column_types,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show column comments"),
+                                        tr("Display table column comments in result headers and sidebar"),
+                                        &mut draft.results.show_column_comments,
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("NULL value display"),
+                                        tr("How SQL NULL cells appear in result grids"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "null_style",
+                                                &mut draft.results.null_style,
+                                                &NullStyle::ALL,
+                                                NullStyle::label,
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Shade alternating rows"),
+                                        tr("Apply subtle zebra striping to result rows"),
+                                        &mut draft.results.stripes,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show vertical grid lines"),
+                                        tr("Draw vertical dividers between columns"),
+                                        &mut draft.results.column_lines,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Include column names when copying cells"),
+                                        tr("Prepend a header row on Ctrl+C in result grids"),
+                                        &mut draft.results.copy_headers,
+                                    );
+                                });
+                                settings_card(ui, tr("Pagination & limits"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Rows per page"),
+                                        tr("Default page size for query results pagination"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.results.page_size)
+                                                    .range(10..=5_000)
+                                                    .speed(10),
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Data preview rows"),
+                                        tr("Rows fetched per page in table Data preview"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.results.preview_rows)
+                                                    .range(10..=5_000)
+                                                    .speed(10),
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Maximum rows retained per result"),
+                                        tr("Safety cap for unpaged scripts and SHOW outputs"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.results.query_rows)
+                                                    .range(1..=50_000)
+                                                    .speed(50),
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Query history entries (0 disables history)"),
+                                        tr("Maximum recent SQL statements kept in history"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.history_limit)
+                                                    .range(0..=500),
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Apply server-side row limit to SELECT queries"),
+                                        tr("Paginate plain SELECT queries automatically to avoid OOM"),
+                                        &mut draft.results.auto_limit,
+                                    );
+                                });
+                                settings_card(ui, tr("Grid sizing"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Default result pane height"),
+                                        tr("Initial split ratio of the results pane"),
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(
+                                                    &mut draft.results.default_height,
+                                                    25..=75,
+                                                )
+                                                .suffix("%"),
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Result font size"),
+                                        tr("Monospace font size inside result tables"),
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(&mut draft.results.font_size, 10..=24)
+                                                    .suffix(" px"),
+                                            );
+                                        },
+                                    );
+                                    let minimum = 22.max(draft.results.font_size + 7);
+                                    if draft.results.row_height < minimum {
+                                        draft.results.row_height = minimum;
+                                    }
+                                    setting_row(
+                                        ui,
+                                        tr("Result row height"),
+                                        tr("Vertical height of each data row"),
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(
+                                                    &mut draft.results.row_height,
+                                                    minimum..=48,
+                                                )
+                                                .suffix(" px"),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                            SettingsPage::Connections => {
+                                settings_card(ui, tr("Connection defaults"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("TLS for new connections"),
+                                        tr("Default encryption verification mode"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "default_tls",
+                                                &mut draft.default_tls,
+                                                &TlsMode::ALL,
+                                                TlsMode::label,
+                                            );
+                                        },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Query timeout"),
+                                        tr("Maximum seconds to wait for MySQL query response"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.query_timeout_secs)
+                                                    .range(5..=3600)
+                                                    .suffix(" s"),
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Show system schemas in the sidebar"),
+                                        tr("Include information_schema, mysql, performance_schema, sys"),
+                                        &mut draft.system_schemas,
+                                    );
+                                    if cfg!(windows) {
+                                        setting_toggle(
+                                            ui,
+                                            tr("Remember passwords by default for new connections"),
+                                            tr("Store credentials securely in Windows Credential Manager"),
+                                            &mut draft.remember_password,
+                                        );
+                                    }
+                                });
+                                settings_card(ui, tr("Execution safety"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Confirm dangerous SQL statements"),
+                                        tr("Prompt before DROP, TRUNCATE, or UPDATE/DELETE without WHERE"),
+                                        &mut draft.confirm_dangerous_sql,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Confirm all writes on Production connections"),
+                                        tr("Require confirmation before any write on Production tagged servers"),
+                                        &mut draft.confirm_production_writes,
+                                    );
+                                });
+                            }
+                            SettingsPage::Export => {
+                                settings_card(ui, tr("Export preferences"), |ui| {
+                                    setting_row(
+                                        ui,
+                                        tr("Default export format"),
+                                        tr("Pre-selected format when opening Export results"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "default_export",
+                                                &mut draft.results.default_export,
+                                                &db::ExportFormat::ALL,
+                                                db::ExportFormat::label,
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Write a UTF-8 BOM for Excel"),
+                                        tr("Helps Microsoft Excel detect Chinese characters in CSV"),
+                                        &mut draft.results.csv_bom,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Write SQL NULL as NULL text"),
+                                        tr("Output literal NULL instead of empty cells in CSV"),
+                                        &mut draft.results.csv_null_literal,
+                                    );
+                                });
+                            }
+                            SettingsPage::Updates => {
+                                settings_card(ui, tr("Automatic updates"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Check for updates on startup"),
+                                        tr("Quietly check GitHub Releases when Dockline SQL starts"),
+                                        &mut draft.check_updates_on_startup,
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Current version"),
+                                        updater::REPO_URL,
+                                        |ui| {
+                                            if button(
+                                                ui,
+                                                Some(Icon::Download),
+                                                tr("Check for updates…"),
+                                                ButtonKind::Outline,
+                                            )
+                                            .clicked()
+                                            {
+                                                trigger_update_check = true;
+                                            }
+                                            ui.label(
+                                                text(
+                                                    format!("v{}", updater::CURRENT_VERSION),
+                                                    12.5,
+                                                    palette().ink,
+                                                )
+                                                .monospace(),
+                                            );
+                                        },
+                                    );
+                                });
                             }
                         });
-                    ui.add(
-                        Slider::new(&mut draft.results.default_height, 25..=75)
-                            .suffix("%")
-                            .text(tr("Default result pane height")),
-                    );
-                    ui.add(
-                        Slider::new(&mut draft.results.font_size, 10..=24)
-                            .text(tr("Result font size")),
-                    );
-                    let minimum = 22.max(draft.results.font_size + 7);
-                    ui.add(
-                        Slider::new(&mut draft.results.row_height, minimum..=48)
-                            .text(tr("Result row height")),
-                    );
-                    ui.checkbox(&mut draft.results.stripes, tr("Shade alternating rows"));
-                    ui.checkbox(
-                        &mut draft.results.column_lines,
-                        tr("Show vertical grid lines"),
-                    );
-                    ui.checkbox(
-                        &mut draft.results.copy_headers,
-                        tr("Include column names when copying cells"),
-                    );
-                }
-                SettingsPage::Connections => {
-                    choice(
-                        ui,
-                        "default tls",
-                        tr("TLS for new connections"),
-                        &mut draft.default_tls,
-                        &TlsMode::ALL,
-                        TlsMode::label,
-                    );
-                    ui.checkbox(
-                        &mut draft.system_schemas,
-                        tr("Show system schemas in the sidebar"),
-                    );
-                    if cfg!(windows) {
-                        ui.checkbox(
-                            &mut draft.remember_password,
-                            tr("Remember passwords by default for new connections"),
-                        );
-                    }
-                }
-                SettingsPage::Export => {
-                    ui.checkbox(
-                        &mut draft.results.csv_bom,
-                        tr("Write a UTF-8 BOM for Excel"),
-                    );
-                    ui.checkbox(
-                        &mut draft.results.csv_null_literal,
-                        tr("Write SQL NULL as NULL text"),
-                    );
-                }
-            });
+                },
+            );
+        });
+
         if let Some(error) = error.as_ref() {
+            ui.add_space(4.0);
             ui.label(text(error, 13.0, palette().error));
         }
+        ui.add_space(6.0);
         ui.separator();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if button(ui, None, tr("Restore defaults"), ButtonKind::Ghost).clicked() {
                 *draft = Preferences::default();
@@ -469,6 +1258,10 @@ fn settings(
         })
         .inner
     });
+    if trigger_update_check {
+        app.start_update_check(ctx, true);
+        return false;
+    }
     if response.should_close() || matches!(response.inner, Submit::Dismiss) {
         return false;
     }
@@ -489,70 +1282,902 @@ fn settings(
     true
 }
 
-fn find(
-    ctx: &Context,
-    app: &mut App,
-    term: &mut String,
-    match_case: &mut bool,
-    missed: &mut bool,
-    focus: bool,
-) -> bool {
-    let response = modal("find in query").show(ctx, |ui| {
-        ui.set_width(390.0);
-        ui.label(text(tr("Find in SQL"), 20.0, palette().ink).strong());
-        let input = ui.add(
-            TextEdit::singleline(term)
-                .hint_text(tr("Search text"))
-                .desired_width(f32::INFINITY),
-        );
-        if focus {
-            input.request_focus();
-        }
-        let case_changed = ui.checkbox(match_case, tr("Match case")).changed();
-        if input.changed() || case_changed {
-            *missed = false;
-        }
-        if *missed {
-            ui.label(text(tr("No matches"), 13.0, palette().error));
-        }
-        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled_ui(!term.is_empty(), |ui| {
-                    button(ui, None, tr("Find next"), ButtonKind::Primary)
-                })
-                .inner
+fn about(ctx: &Context, app: &mut App) -> bool {
+    let icon_tex = app.about_icon_texture(ctx);
+    let mut open_update = false;
+    let response = modal("about dockline sql").show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.vertical_centered(|ui| {
+            ui.add(Image::new(&icon_tex).fit_to_exact_size(vec2(64.0, 64.0)));
+            ui.add_space(8.0);
+            ui.label(text("Dockline SQL", 22.0, palette().ink).strong());
+            ui.add_space(2.0);
+            pill(
+                ui,
+                &format!("v{}", updater::CURRENT_VERSION),
+                palette().soft,
+                palette().accent,
+            );
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(text(
+                    tr("Fast, native Windows desktop MySQL client built with Rust and egui. Designed for connection management, SQL authoring, object editing, paginated browsing, and streaming export."),
+                    12.5,
+                    palette().muted,
+                ))
+                .wrap(),
+            );
+        });
+        ui.add_space(12.0);
+        frame(palette().canvas, 14, 10)
+            .corner_radius(8)
+            .stroke(Stroke::new(1.0_f32, palette().border))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                Grid::new("about info grid")
+                    .num_columns(2)
+                    .spacing(vec2(18.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(text(tr("Version"), 12.5, palette().muted));
+                        ui.label(
+                            text(updater::CURRENT_VERSION, 12.5, palette().ink).monospace(),
+                        );
+                        ui.end_row();
+                        ui.label(text(tr("Technology"), 12.5, palette().muted));
+                        ui.label(text("Rust · egui · MySQL", 12.5, palette().ink));
+                        ui.end_row();
+                        ui.label(text(tr("Repository"), 12.5, palette().muted));
+                        ui.hyperlink_to(updater::REPO_URL, updater::REPO_URL);
+                        ui.end_row();
+                    });
+            });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if button(ui, Some(Icon::Download), tr("Check for updates…"), ButtonKind::Outline)
                 .clicked()
-                || (enter && !term.is_empty())
             {
-                Submit::Save
-            } else if button(ui, None, tr("Close"), ButtonKind::Ghost).clicked() {
-                Submit::Dismiss
-            } else {
-                Submit::None
+                open_update = true;
             }
+            if button(ui, Some(Icon::Copy), tr("Copy version info"), ButtonKind::Ghost).clicked() {
+                ctx.copy_text(format!(
+                    "Dockline SQL v{}\n{}",
+                    updater::CURRENT_VERSION,
+                    updater::REPO_URL
+                ));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                button(ui, None, tr("Close"), ButtonKind::Primary).clicked()
+            })
+            .inner
         })
         .inner
     });
-    if response.should_close() || matches!(response.inner, Submit::Dismiss) {
+    if open_update {
+        app.start_update_check(ctx, true);
         return false;
     }
-    if matches!(response.inner, Submit::Save) {
-        app.last_find = term.clone();
-        app.find_match_case = *match_case;
-        let tab = app.active;
-        *missed = !app
-            .active_query()
-            .is_some_and(|query| super::editor::find(ctx, tab, query, term, *match_case));
-        return *missed;
+    !(response.inner || response.should_close())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
-    true
+}
+
+fn update_dialog(ctx: &Context, app: &mut App, state: &mut UpdateDialog) -> bool {
+    match state {
+        UpdateDialog::Checking(rx) => match rx.try_recv() {
+            Ok(Ok(updater::CheckStatus::UpToDate { current })) => {
+                app.available_update = None;
+                *state = UpdateDialog::UpToDate { current };
+            }
+            Ok(Ok(updater::CheckStatus::Available(release))) => {
+                app.available_update = Some(release.clone());
+                *state = UpdateDialog::Available(release);
+            }
+            Ok(Err(err)) => {
+                *state = UpdateDialog::Error(err);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *state = UpdateDialog::Error(tr("Update check stopped unexpectedly.").into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        },
+        UpdateDialog::Downloading { release, job } => match job.done.try_recv() {
+            Ok(Ok(path)) => {
+                let rel = release.clone();
+                *state = UpdateDialog::ReadyToInstall {
+                    release: rel,
+                    installer_path: path,
+                };
+            }
+            Ok(Err(err)) => {
+                *state = UpdateDialog::Error(err);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *state = UpdateDialog::Error(tr("Download ended unexpectedly.").into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        },
+        _ => {}
+    }
+
+    enum ActionTaken {
+        None,
+        Close,
+        Retry,
+        StartDownload,
+        CancelDownload,
+        InstallNow(PathBuf),
+    }
+
+    let response = modal("check updates").show(ctx, |ui| {
+        ui.set_width(480.0);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Download, 19.0, palette().accent);
+            ui.label(text(tr("Software update"), 19.0, palette().ink).strong());
+        });
+        ui.add_space(8.0);
+
+        let mut action = ActionTaken::None;
+        match state {
+            UpdateDialog::Checking(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text(
+                        tr("Checking GitHub Releases for the latest version…"),
+                        13.0,
+                        palette().muted,
+                    ));
+                });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Cancel"), ButtonKind::Outline).clicked() {
+                        action = ActionTaken::Close;
+                    }
+                });
+            }
+            UpdateDialog::UpToDate { current } => {
+                frame(palette().soft, 14, 12)
+                    .corner_radius(8)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            text(
+                                msg!(
+                                    "You are up to date (v{current})",
+                                    "当前已是最新版本 (v{current})"
+                                ),
+                                14.0,
+                                palette().accent,
+                            )
+                            .strong(),
+                        );
+                        ui.label(text(
+                            tr("No newer release was found on GitHub."),
+                            12.0,
+                            palette().muted,
+                        ));
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if button(ui, Some(Icon::Refresh), tr("Check again"), ButtonKind::Outline)
+                        .clicked()
+                    {
+                        action = ActionTaken::Retry;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, None, tr("Close"), ButtonKind::Primary).clicked() {
+                            action = ActionTaken::Close;
+                        }
+                    });
+                });
+            }
+            UpdateDialog::Available(release) => {
+                ui.horizontal(|ui| {
+                    pill(
+                        ui,
+                        &format!("v{} -> {}", updater::CURRENT_VERSION, release.tag),
+                        palette().soft,
+                        palette().accent,
+                    );
+                    if let Some(sz) = release.installer_size {
+                        ui.label(text(format_bytes(sz), 12.0, palette().muted));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(text(&release.title, 14.0, palette().ink).strong());
+                ui.add_space(4.0);
+                let notes = if release.notes.trim().is_empty() {
+                    tr("See the GitHub Release page for full changelog details.")
+                } else {
+                    release.notes.as_str()
+                };
+                frame(palette().canvas, 12, 10)
+                    .corner_radius(6)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(Label::new(text(notes, 12.5, palette().ink)).wrap());
+                        });
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(tr("View on GitHub"), &release.html_url);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let has_installer = release.installer_url.is_some() && cfg!(windows);
+                        if ui
+                            .add_enabled_ui(has_installer, |ui| {
+                                button(
+                                    ui,
+                                    Some(Icon::Download),
+                                    tr("Download & update"),
+                                    ButtonKind::Primary,
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            action = ActionTaken::StartDownload;
+                        }
+                        if button(ui, None, tr("Later"), ButtonKind::Ghost).clicked() {
+                            action = ActionTaken::Close;
+                        }
+                    });
+                });
+            }
+            UpdateDialog::Downloading { release, job } => {
+                let dl = job.downloaded.load(Ordering::Relaxed);
+                let tot = job.total.load(Ordering::Relaxed);
+                let frac = if tot > 0 {
+                    (dl as f32 / tot as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.label(text(
+                    msg!(
+                        "Downloading {}…",
+                        "正在下载 {}…",
+                        release
+                            .installer_name
+                            .as_deref()
+                            .unwrap_or(&release.tag)
+                    ),
+                    13.5,
+                    palette().ink,
+                ));
+                ui.add_space(6.0);
+                ui.add(
+                    ProgressBar::new(frac)
+                        .show_percentage()
+                        .animate(tot == 0),
+                );
+                ui.add_space(4.0);
+                let progress_label = if tot > 0 {
+                    format!("{} / {}", format_bytes(dl), format_bytes(tot))
+                } else {
+                    format_bytes(dl)
+                };
+                ui.label(text(progress_label, 12.0, palette().muted).monospace());
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Cancel download"), ButtonKind::Outline).clicked() {
+                        action = ActionTaken::CancelDownload;
+                    }
+                });
+            }
+            UpdateDialog::ReadyToInstall {
+                release,
+                installer_path,
+            } => {
+                frame(palette().soft, 14, 12)
+                    .corner_radius(8)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            text(
+                                msg!(
+                                    "{} is ready to install",
+                                    "{} 已下载并校验完成",
+                                    release.tag
+                                ),
+                                14.0,
+                                palette().accent,
+                            )
+                            .strong(),
+                        );
+                        ui.label(text(
+                            tr("Dockline SQL will save your workspace, apply the update silently, and relaunch automatically."),
+                            12.0,
+                            palette().muted,
+                        ));
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        Some(Icon::Download),
+                        tr("Install & restart now"),
+                        ButtonKind::Primary,
+                    )
+                    .clicked()
+                    {
+                        action = ActionTaken::InstallNow(installer_path.clone());
+                    }
+                    if button(ui, None, tr("Later"), ButtonKind::Ghost).clicked() {
+                        action = ActionTaken::Close;
+                    }
+                });
+            }
+            UpdateDialog::Error(err) => {
+                frame(palette().error_bg, 12, 10)
+                    .corner_radius(6)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(Label::new(text(err.as_str(), 12.5, palette().error)).wrap());
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let releases_url = format!("{}/releases", updater::REPO_URL);
+                    ui.hyperlink_to(tr("Open GitHub Releases"), releases_url);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, None, tr("Close"), ButtonKind::Outline).clicked() {
+                            action = ActionTaken::Close;
+                        }
+                        if button(ui, Some(Icon::Refresh), tr("Retry"), ButtonKind::Primary)
+                            .clicked()
+                        {
+                            action = ActionTaken::Retry;
+                        }
+                    });
+                });
+            }
+        }
+        action
+    });
+
+    if response.should_close() {
+        if let UpdateDialog::Downloading { job, .. } = state {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        return false;
+    }
+
+    match response.inner {
+        ActionTaken::None => true,
+        ActionTaken::Close => false,
+        ActionTaken::Retry => {
+            *state = UpdateDialog::Checking(updater::check_latest_async(ctx.clone()));
+            true
+        }
+        ActionTaken::StartDownload => {
+            if let UpdateDialog::Available(release) = state {
+                let rel = release.clone();
+                let job = updater::download_installer_async(ctx.clone(), rel.clone());
+                *state = UpdateDialog::Downloading { release: rel, job };
+            }
+            true
+        }
+        ActionTaken::CancelDownload => {
+            if let UpdateDialog::Downloading { job, .. } = state {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            false
+        }
+        ActionTaken::InstallNow(path) => {
+            app.save_workspace();
+            match updater::launch_installer(&path) {
+                Ok(()) => {
+                    app.allow_exit = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    false
+                }
+                Err(err) => {
+                    *state = UpdateDialog::Error(err);
+                    true
+                }
+            }
+        }
+    }
+}
+
+fn edit_schema(
+    ctx: &Context,
+    app: &mut App,
+    state: &mut SchemaEditState,
+    error: &mut Option<String>,
+) -> bool {
+    enum SchemaSubmit {
+        None,
+        Cancel,
+        Apply,
+        OpenInEditor,
+    }
+    let preview = state.generate_sql();
+    let response = modal("edit schema").show(ctx, |ui| {
+        ui.set_width(480.0);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Database, 19.0, palette().accent);
+            ui.label(
+                text(
+                    msg!("Edit database · {}", "编辑数据库 · {}", state.schema),
+                    18.0,
+                    palette().ink,
+                )
+                .strong(),
+            );
+        });
+        ui.add_space(8.0);
+        Grid::new("edit schema grid")
+            .num_columns(2)
+            .spacing(vec2(16.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(text(tr("Character set"), 13.0, palette().ink));
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("schema_charset_combo")
+                        .width(140.0)
+                        .selected_text(&state.charset)
+                        .show_ui(ui, |ui| {
+                            for cs in ["utf8mb4", "utf8mb3", "latin1", "gbk", "ascii"] {
+                                if ui.selectable_label(state.charset == cs, cs).clicked() {
+                                    state.charset = cs.into();
+                                    state.collation = match cs {
+                                        "utf8mb4" => "utf8mb4_0900_ai_ci".into(),
+                                        "utf8mb3" => "utf8mb3_general_ci".into(),
+                                        "latin1" => "latin1_swedish_ci".into(),
+                                        "gbk" => "gbk_chinese_ci".into(),
+                                        _ => "ascii_general_ci".into(),
+                                    };
+                                }
+                            }
+                        });
+                    ui.add(TextEdit::singleline(&mut state.charset).desired_width(130.0));
+                });
+                ui.end_row();
+                ui.label(text(tr("Collation"), 13.0, palette().ink));
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("schema_collation_combo")
+                        .width(160.0)
+                        .selected_text(&state.collation)
+                        .show_ui(ui, |ui| {
+                            for col in [
+                                "utf8mb4_0900_ai_ci",
+                                "utf8mb4_general_ci",
+                                "utf8mb4_unicode_ci",
+                                "utf8mb4_bin",
+                                "utf8mb3_general_ci",
+                                "latin1_swedish_ci",
+                            ] {
+                                ui.selectable_value(&mut state.collation, col.into(), col);
+                            }
+                        });
+                    ui.add(TextEdit::singleline(&mut state.collation).desired_width(140.0));
+                });
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        ui.label(text(tr("SQL preview"), 12.0, palette().muted));
+        let mut preview_str = preview
+            .as_deref()
+            .unwrap_or(tr("-- No changes made yet"))
+            .to_owned();
+        ui.add(
+            TextEdit::multiline(&mut preview_str)
+                .font(TextStyle::Monospace)
+                .desired_width(460.0)
+                .desired_rows(3)
+                .interactive(false),
+        );
+        if let Some(err) = error.as_ref() {
+            ui.label(text(err, 12.5, palette().error));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let mut action = SchemaSubmit::None;
+            if ui
+                .add_enabled_ui(preview.is_some(), |ui| {
+                    button(
+                        ui,
+                        Some(Icon::Query),
+                        tr("Open in SQL editor"),
+                        ButtonKind::Outline,
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                action = SchemaSubmit::OpenInEditor;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(preview.is_some(), |ui| {
+                        button(ui, None, tr("Apply changes"), ButtonKind::Primary)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = SchemaSubmit::Apply;
+                }
+                if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                    action = SchemaSubmit::Cancel;
+                }
+            });
+            action
+        })
+        .inner
+    });
+    if response.should_close() || matches!(response.inner, SchemaSubmit::Cancel) {
+        return false;
+    }
+    match response.inner {
+        SchemaSubmit::None => true,
+        SchemaSubmit::Cancel => false,
+        SchemaSubmit::OpenInEditor => {
+            if let Some(sql) = preview {
+                app.new_query(sql, Some(state.profile_id.clone()), None);
+            }
+            false
+        }
+        SchemaSubmit::Apply => {
+            if let Some(sql) = preview {
+                let profile_id = state.profile_id.clone();
+                let tab_id = app.active;
+                app.run_sql(sql, profile_id, tab_id);
+                false
+            } else {
+                *error = Some(tr("No changes to apply.").into());
+                true
+            }
+        }
+    }
+}
+
+fn edit_table(
+    ctx: &Context,
+    app: &mut App,
+    state: &mut TableEditState,
+    error: &mut Option<String>,
+) -> bool {
+    enum TableSubmit {
+        None,
+        Cancel,
+        Apply,
+        OpenInEditor,
+    }
+    let modal_w = (ctx.content_rect().width() - 64.0).clamp(640.0, 920.0);
+    let body_h = (ctx.content_rect().height() - 220.0).clamp(240.0, 440.0);
+    let generated = state.generate_sql();
+    let has_sql = generated.as_ref().is_ok_and(|s| !s.is_empty());
+
+    let response = modal("edit table structure").show(ctx, |ui| {
+        ui.set_width(modal_w);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Table, 19.0, palette().accent);
+            ui.label(
+                text(
+                    msg!(
+                        "Edit table · {}.{}",
+                        "编辑表结构 · {}.{}",
+                        state.schema,
+                        state.original.name
+                    ),
+                    18.0,
+                    palette().ink,
+                )
+                .strong(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (tab, label) in [
+                    (TableEditTab::SqlPreview, tr("SQL preview")),
+                    (TableEditTab::Options, tr("Table options")),
+                    (TableEditTab::Indexes, tr("Indexes")),
+                    (TableEditTab::Columns, tr("Columns")),
+                ] {
+                    ui.selectable_value(&mut state.active_tab, tab, label);
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ScrollArea::vertical()
+            .id_salt(("edit_table_body", state.active_tab as u8))
+            .max_height(body_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| match state.active_tab {
+                TableEditTab::Columns => {
+                    ui.horizontal(|ui| {
+                        if button(ui, Some(Icon::Plus), tr("Add column"), ButtonKind::Outline)
+                            .clicked()
+                        {
+                            state.columns.push(ColumnDraft::new_empty());
+                        }
+                        ui.label(text(
+                            tr("Edit columns inline, then preview or apply ALTER TABLE."),
+                            12.0,
+                            palette().muted,
+                        ));
+                    });
+                    ui.add_space(6.0);
+                    Grid::new("table_columns_editor")
+                        .num_columns(7)
+                        .striped(true)
+                        .spacing(vec2(8.0, 5.0))
+                        .show(ui, |ui| {
+                            for heading in [
+                                tr("Column"),
+                                tr("Type"),
+                                "NULL",
+                                "DEFAULT",
+                                "AI",
+                                tr("Comment"),
+                                "",
+                            ] {
+                                ui.label(text(heading, 11.5, palette().muted).strong());
+                            }
+                            ui.end_row();
+                            let mut remove_idx = None;
+                            for (idx, col) in state.columns.iter_mut().enumerate() {
+                                ui.add_enabled_ui(!col.deleted, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut col.name)
+                                            .hint_text("column_name")
+                                            .desired_width(135.0),
+                                    );
+                                    ui.add(
+                                        TextEdit::singleline(&mut col.column_type)
+                                            .hint_text("VARCHAR(255)")
+                                            .desired_width(135.0),
+                                    );
+                                    ui.checkbox(&mut col.nullable, "");
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut col.has_default, "");
+                                        ui.add_enabled(
+                                            col.has_default,
+                                            TextEdit::singleline(&mut col.default_value)
+                                                .hint_text("NULL / 0")
+                                                .desired_width(92.0),
+                                        );
+                                    });
+                                    ui.checkbox(&mut col.auto_increment, "");
+                                    ui.add(
+                                        TextEdit::singleline(&mut col.comment)
+                                            .hint_text(tr("Optional"))
+                                            .desired_width(160.0),
+                                    );
+                                });
+                                if col.original_name.is_none() {
+                                    if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                                        .on_hover_text(tr("Remove"))
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                } else {
+                                    let label = if col.deleted {
+                                        tr("Restore")
+                                    } else {
+                                        tr("Drop")
+                                    };
+                                    if button(ui, None, label, ButtonKind::Ghost).clicked() {
+                                        col.deleted = !col.deleted;
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            if let Some(i) = remove_idx {
+                                state.columns.remove(i);
+                            }
+                        });
+                }
+                TableEditTab::Indexes => {
+                    ui.horizontal(|ui| {
+                        if button(ui, Some(Icon::Plus), tr("Add index"), ButtonKind::Outline)
+                            .clicked()
+                        {
+                            state.indexes.push(IndexDraft::new_empty());
+                        }
+                        ui.label(text(
+                            tr("Separate multi-column index fields with commas."),
+                            12.0,
+                            palette().muted,
+                        ));
+                    });
+                    ui.add_space(6.0);
+                    Grid::new("table_indexes_editor")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing(vec2(10.0, 6.0))
+                        .show(ui, |ui| {
+                            for heading in [tr("Index name"), tr("Unique"), tr("Columns"), ""] {
+                                ui.label(text(heading, 11.5, palette().muted).strong());
+                            }
+                            ui.end_row();
+                            let mut remove_idx = None;
+                            for (idx, item) in state.indexes.iter_mut().enumerate() {
+                                let is_pk = item
+                                    .original_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("PRIMARY"));
+                                ui.add_enabled_ui(!item.deleted, |ui| {
+                                    ui.add_enabled(
+                                        !is_pk,
+                                        TextEdit::singleline(&mut item.name)
+                                            .hint_text("idx_name")
+                                            .desired_width(180.0),
+                                    );
+                                    ui.add_enabled(
+                                        !is_pk,
+                                        Checkbox::without_text(&mut item.unique),
+                                    );
+                                    ui.add(
+                                        TextEdit::singleline(&mut item.columns_csv)
+                                            .hint_text("col_a, col_b")
+                                            .desired_width(280.0),
+                                    );
+                                });
+                                if item.original_name.is_none() {
+                                    if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                } else {
+                                    let label = if item.deleted {
+                                        tr("Restore")
+                                    } else {
+                                        tr("Drop")
+                                    };
+                                    if button(ui, None, label, ButtonKind::Ghost).clicked() {
+                                        item.deleted = !item.deleted;
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            if let Some(i) = remove_idx {
+                                state.indexes.remove(i);
+                            }
+                        });
+                }
+                TableEditTab::Options => {
+                    Grid::new("table_options_editor")
+                        .num_columns(2)
+                        .spacing(vec2(16.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(text(tr("Table name"), 13.0, palette().ink));
+                            ui.add(TextEdit::singleline(&mut state.name).desired_width(280.0));
+                            ui.end_row();
+                            ui.label(text(tr("Engine"), 13.0, palette().ink));
+                            ui.horizontal(|ui| {
+                                ComboBox::from_id_salt("table_engine_combo")
+                                    .width(140.0)
+                                    .selected_text(&state.engine)
+                                    .show_ui(ui, |ui| {
+                                        for eng in ["InnoDB", "MyISAM", "MEMORY", "ARCHIVE"] {
+                                            ui.selectable_value(&mut state.engine, eng.into(), eng);
+                                        }
+                                    });
+                                ui.add(
+                                    TextEdit::singleline(&mut state.engine).desired_width(130.0),
+                                );
+                            });
+                            ui.end_row();
+                            ui.label(text(tr("Collation"), 13.0, palette().ink));
+                            ui.add(TextEdit::singleline(&mut state.collation).desired_width(280.0));
+                            ui.end_row();
+                            ui.label(text(tr("Table comment"), 13.0, palette().ink));
+                            ui.add(TextEdit::singleline(&mut state.comment).desired_width(360.0));
+                            ui.end_row();
+                        });
+                }
+                TableEditTab::SqlPreview => {
+                    let mut preview = match &generated {
+                        Ok(sql) if !sql.is_empty() => sql.clone(),
+                        Ok(_) => tr("-- No changes made yet").to_owned(),
+                        Err(e) => format!("-- {}", tr(e)),
+                    };
+                    ui.add(
+                        TextEdit::multiline(&mut preview)
+                            .font(TextStyle::Monospace)
+                            .desired_width(modal_w - 20.0)
+                            .desired_rows(12)
+                            .interactive(false),
+                    );
+                }
+            });
+
+        if let Err(e) = &generated {
+            ui.add_space(4.0);
+            ui.label(text(tr(e), 12.5, palette().error));
+        } else if let Some(err) = error.as_ref() {
+            ui.add_space(4.0);
+            ui.label(text(err, 12.5, palette().error));
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut action = TableSubmit::None;
+            if ui
+                .add_enabled_ui(has_sql, |ui| {
+                    button(
+                        ui,
+                        Some(Icon::Query),
+                        tr("Open in SQL editor"),
+                        ButtonKind::Outline,
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                action = TableSubmit::OpenInEditor;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(has_sql, |ui| {
+                        button(ui, None, tr("Apply changes"), ButtonKind::Primary)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = TableSubmit::Apply;
+                }
+                if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
+                    action = TableSubmit::Cancel;
+                }
+            });
+            action
+        })
+        .inner
+    });
+
+    if response.should_close() || matches!(response.inner, TableSubmit::Cancel) {
+        return false;
+    }
+    match response.inner {
+        TableSubmit::None => true,
+        TableSubmit::Cancel => false,
+        TableSubmit::OpenInEditor => {
+            if let Ok(sql) = generated
+                && !sql.is_empty()
+            {
+                app.new_query(sql, Some(state.profile_id.clone()), None);
+            }
+            false
+        }
+        TableSubmit::Apply => match generated {
+            Ok(sql) if !sql.is_empty() => {
+                let profile_id = state.profile_id.clone();
+                let schema = state.schema.clone();
+                let table = state.original.name.clone();
+                app.apply_table_ddl(profile_id, schema, table, sql);
+                false
+            }
+            Ok(_) => {
+                *error = Some(tr("No changes to apply.").into());
+                true
+            }
+            Err(e) => {
+                *error = Some(tr(e).into());
+                true
+            }
+        },
+    }
 }
 
 fn shortcuts(ctx: &Context) -> bool {
     let response = modal("keyboard shortcuts").show(ctx, |ui| {
-        ui.set_width(405.0);
-        ui.label(text(tr("Keyboard shortcuts"), 21.0, palette().ink).strong());
+        ui.set_width(430.0);
+        ui.label(text(tr("Keyboard shortcuts"), 20.0, palette().ink).strong());
         Grid::new("shortcut list")
             .num_columns(2)
             .striped(true)
@@ -560,12 +2185,17 @@ fn shortcuts(ctx: &Context) -> bool {
             .show(ui, |ui| {
                 for (label, key) in [
                     (tr("New query"), "Ctrl+T"),
+                    (tr("Switch tab"), "Ctrl+Tab / Ctrl+Shift+Tab"),
                     (tr("Open SQL"), "Ctrl+O"),
                     (tr("Save SQL"), "Ctrl+S"),
-                    (tr("Run SQL"), "Ctrl+Enter"),
+                    (tr("Run current statement"), "Ctrl+Enter"),
+                    (tr("Run entire script"), "Ctrl+Shift+Enter"),
+                    (tr("EXPLAIN statement"), "Ctrl+E"),
                     (tr("Format SQL"), "Ctrl+Shift+F"),
+                    (tr("Toggle line comment"), "Ctrl+/"),
+                    (tr("Indent / outdent"), "Tab / Shift+Tab"),
                     (tr("Complete SQL"), "Ctrl+Space"),
-                    (tr("Find in SQL"), "Ctrl+F"),
+                    (tr("Find / Replace"), "Ctrl+F / Ctrl+H"),
                     (tr("View object source"), tr("Ctrl+Click")),
                     (tr("Copy selection"), "Ctrl+C"),
                     (tr("Settings"), "Ctrl+,"),
@@ -660,6 +2290,33 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                 false,
                             );
                             ui.end_row();
+                            ui.label(text(tr("Environment"), 13.0, palette().ink));
+                            ui.horizontal(|ui| {
+                                ComboBox::from_id_salt("Connection environment")
+                                    .width(145.0)
+                                    .selected_text(tr(form.profile.environment.label()))
+                                    .show_ui(ui, |ui| {
+                                        for env in Environment::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut form.profile.environment,
+                                                    env,
+                                                    tr(env.label()),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                changed |= ui
+                                    .checkbox(&mut form.profile.read_only, tr("Read-only"))
+                                    .on_hover_text(tr(
+                                        "Block write statements (INSERT, UPDATE, DELETE, DDL) on this connection",
+                                    ))
+                                    .changed();
+                            });
+                            ui.end_row();
                             ui.label(text(tr("Encryption"), 13.0, palette().ink));
                             let mut tls_mode = form.profile.tls_mode();
                             ComboBox::from_id_salt("TLS mode")
@@ -725,6 +2382,86 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                         }
                                     } else {
                                         ui.label(text(tr("Built-in public CAs"), 12.0, palette().muted));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                            ui.label(text(tr("SSH tunnel"), 13.0, palette().ink));
+                            let mut ssh_enabled = form.profile.ssh.as_ref().is_some_and(|s| s.enabled);
+                            if ui
+                                .checkbox(&mut ssh_enabled, tr("Connect via SSH tunnel (OpenSSH)"))
+                                .changed()
+                            {
+                                if ssh_enabled {
+                                    let cfg = form.profile.ssh.get_or_insert_with(SshConfig::default);
+                                    cfg.enabled = true;
+                                } else if let Some(cfg) = &mut form.profile.ssh {
+                                    cfg.enabled = false;
+                                }
+                                changed = true;
+                            }
+                            ui.end_row();
+                            if ssh_enabled
+                                && let Some(ssh) = &mut form.profile.ssh
+                            {
+                                changed |= field(
+                                    ui,
+                                    tr("SSH host"),
+                                    &mut ssh.host,
+                                    tr("Bastion hostname or IP"),
+                                    false,
+                                );
+                                ui.end_row();
+                                changed |= field(ui, tr("SSH port"), &mut form.ssh_port, "22", false);
+                                ui.end_row();
+                                changed |= field(
+                                    ui,
+                                    tr("SSH user"),
+                                    &mut ssh.user,
+                                    tr("SSH username"),
+                                    false,
+                                );
+                                ui.end_row();
+                                ui.label(text(tr("Private key"), 13.0, palette().ink));
+                                ui.horizontal(|ui| {
+                                    if button(
+                                        ui,
+                                        Some(Icon::Open),
+                                        tr("Choose key…"),
+                                        ButtonKind::Outline,
+                                    )
+                                    .clicked()
+                                        && let Some(path) = rfd::FileDialog::new().pick_file()
+                                    {
+                                        ssh.identity_file = Some(path);
+                                        changed = true;
+                                    }
+                                    if let Some(path) = &ssh.identity_file {
+                                        ui.add_sized(
+                                            [130.0, 24.0],
+                                            Label::new(text(
+                                                path.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy(),
+                                                12.0,
+                                                palette().muted,
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(path.display().to_string());
+                                        if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                                            .on_hover_text(tr("Use ssh-agent / default key"))
+                                            .clicked()
+                                        {
+                                            ssh.identity_file = None;
+                                            changed = true;
+                                        }
+                                    } else {
+                                        ui.label(text(
+                                            tr("ssh-agent / default key"),
+                                            12.0,
+                                            palette().muted,
+                                        ));
                                     }
                                 });
                                 ui.end_row();
