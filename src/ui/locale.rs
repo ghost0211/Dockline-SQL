@@ -632,6 +632,67 @@ pub(super) fn tr(text: &str) -> &str {
         "View on GitHub" => "前往 GitHub 查看",
         "Workspace & layout" => "工作区与界面布局",
         "Wrap long SQL lines inside the editor viewport" => "超出编辑器宽度的长 SQL 行自动折行显示",
+        "Always quote (`name`)" => "始终带反引号 (`name`)",
+        "Only when needed" => "仅需要时添加",
+        "Never quote" => "不添加反引号",
+        "Autocomplete" => "自动补全细节",
+        "Uppercase keywords on autocomplete" => "自动补全关键词默认大写",
+        "Insert SQL keywords, built-ins, and snippets in UPPERCASE" => {
+            "自动补全 SQL 关键词、内置函数、数据类型与代码片段时默认转为大写"
+        }
+        "Quote database objects with backticks" => "自动补全对象默认反引号策略",
+        "Control whether autocompleted schemas, tables, columns, and routines wrap in `...`" => {
+            "控制补全库名、表名、字段、存储过程与函数时是否默认包裹反引号 ``"
+        }
+        "Auto-insert parentheses for routines" => "补全函数与存储过程时自动补全括号",
+        "Append () and place cursor inside when completing functions or procedures" => {
+            "补全函数、内置函数或存储过程时自动追加 () 并将光标移入括号内"
+        }
+        "Minimum characters before popup" => "触发自动补全最少输入字符数",
+        "How many characters trigger suggestions automatically" => {
+            "连续输入多少个字符后自动弹出 SQL 补全建议菜单"
+        }
+        "Editing & syntax" => "编辑辅助与语法",
+        "Auto-close brackets and quotes" => "自动闭合括号与引号",
+        "Automatically insert matching ), ', \", and ` while typing" => {
+            "输入 (、'、\" 或 ` 时自动补齐对应的右半边符号"
+        }
+        "Highlight active line" => "高亮当前光标所在行",
+        "Tint the background of the line containing the cursor" => {
+            "在 SQL 编辑器中用浅色底纹标识当前光标所在行"
+        }
+        "Highlight matching parentheses" => "高亮匹配括号",
+        "Outline matching () pairs next to the cursor" => {
+            "光标位于括号旁时自动框选成对匹配的圆括号"
+        }
+        "Trim trailing whitespace on save" => "保存 SQL 时清理行尾空格",
+        "Strip trailing spaces and tabs from each line when saving SQL files" => {
+            "保存 .sql 文件时自动移除每行末尾多余的空格与制表符"
+        }
+        "Max auto-fit column width" => "结果列自动宽度上限",
+        "Upper limit when automatically sizing result columns" => {
+            "查询结果首次自适应计算列宽时允许的最大单列像素宽度"
+        }
+        "Convert to UPPERCASE" => "转为大写",
+        "Convert to lowercase" => "转为小写",
+        "Convert to UPPERCASE  ·  Ctrl+Shift+U" => "转为大写  ·  Ctrl+Shift+U",
+        "Convert to lowercase  ·  Ctrl+Shift+L" => "转为小写  ·  Ctrl+Shift+L",
+        "Ctrl+Shift+U · Convert selection or word to UPPERCASE" => {
+            "Ctrl+Shift+U · 将选中文本或光标处单词转为大写"
+        }
+        "Ctrl+Shift+L · Convert selection or word to lowercase" => {
+            "Ctrl+Shift+L · 将选中文本或光标处单词转为小写"
+        }
+        "Command-line console" => "命令行窗口",
+        "MySQL Command-Line Console" => "MySQL 命令行窗口",
+        "Enter SQL statements (end with ; or \\G) and press Enter. Type 'help' for CLI commands.\n\n" => {
+            "输入 SQL 语句（以 ; 或 \\G 结尾）并按回车执行，输入 help 查看内置命令。\n\n"
+        }
+        "Copy output" => "复制输出",
+        "Clear" => "清屏",
+        "Running…" => "正在执行…",
+        "Type SQL or 'help' and press Enter…" => "输入 SQL 或 help 后按回车执行…",
+        "Connection is offline" => "连接已断开",
         _ => text,
     }
 }

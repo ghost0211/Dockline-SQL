@@ -259,6 +259,7 @@ pub struct ObjectLookup {
     pub schema: Option<String>,
     pub name: String,
     pub kind: LookupKind,
+    pub fallback_all_schemas: bool,
 }
 
 impl SchemaObject {
@@ -955,6 +956,11 @@ fn lookup_objects(conn: &mut Conn, lookup: &ObjectLookup) -> Result<Vec<SchemaOb
             Some(&lookup.name),
             kind,
         )?);
+    }
+    if result.is_empty() && lookup.schema.is_some() && lookup.fallback_all_schemas {
+        for &kind in kinds {
+            result.extend(catalog_objects(conn, None, Some(&lookup.name), kind)?);
+        }
     }
     Ok(result)
 }
@@ -1946,6 +1952,7 @@ mod tests {
                         schema: Some(profile.database.clone()),
                         name: name.into(),
                         kind: LookupKind::Any,
+                        fallback_all_schemas: false,
                     },
                 })
                 .unwrap();

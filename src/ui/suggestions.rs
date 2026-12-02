@@ -2,7 +2,7 @@ use super::locale::tr;
 use super::{Load, Session, request_objects};
 use crate::{
     db::{Browse, ObjectKind},
-    sql::completion::{Choice, ChoiceKind, Choices, Context, Position},
+    sql::completion::{Choice, ChoiceKind, Choices, CompletionOptions, Context, Position},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -109,8 +109,12 @@ impl Catalog<'_> {
     }
 }
 
-pub(super) fn complete(context: &Context, session: Option<&Session>) -> Matches {
-    let choices = Choices::new(context);
+pub(super) fn complete(
+    context: &Context,
+    session: Option<&Session>,
+    options: CompletionOptions,
+) -> Matches {
+    let choices = Choices::new_with_options(context, options);
     let Some(session) = session.filter(|s| s.info.is_some()) else {
         return Matches {
             items: choices.finish(),
@@ -244,7 +248,7 @@ mod tests {
             loop {
                 app.process_events();
                 let session = app.sessions.get("fixture").expect("connection failed");
-                let result = complete(&cursor, Some(session));
+                let result = complete(&cursor, Some(session), CompletionOptions::default());
                 if result.items.iter().any(|item| item.insert == expected) {
                     break;
                 }

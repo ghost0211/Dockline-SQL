@@ -910,7 +910,8 @@ fn auto_column_width(grid: &db::Grid, col: usize, font: f32, settings: &Results)
         }
     }
     let sample_width = sample * 8.0 * scale;
-    (label_width.max(sample_width) + 28.0).clamp(96.0, 320.0 * scale.max(1.0))
+    let max_width = f32::from(settings.max_auto_column_width).max(140.0) * scale.max(1.0);
+    (label_width.max(sample_width) + 28.0).clamp(96.0, max_width)
 }
 
 fn header_height_for(grid: &db::Grid, settings: &Results) -> (f32, bool, bool) {

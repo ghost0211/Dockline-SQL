@@ -1,8 +1,38 @@
-use super::{FUNCTIONS, KEYWORDS, Kind, Token, completion::Context, in_words, lex};
+use super::{FUNCTIONS, KEYWORDS, Kind, TYPES, Token, completion::Context, in_words, lex};
 use crate::db::{LookupKind, ObjectKind, ObjectLookup};
+use std::ops::Range;
 
 fn identifier(token: Token<'_>) -> bool {
     token.closed && matches!(token.kind, Kind::Word | Kind::Identifier)
+}
+
+fn enclosing_create_schema(tokens: &[Token<'_>], limit: usize) -> Option<String> {
+    let mut i = limit.min(tokens.len());
+    while i > 0 {
+        i -= 1;
+        if !tokens[i].is("CREATE") {
+            continue;
+        }
+        let mut j = i + 1;
+        let stop = limit.min(tokens.len()).min(i + 24);
+        while j < stop {
+            if in_words(tokens[j].text, "PROCEDURE FUNCTION TRIGGER EVENT VIEW") {
+                if j + 3 < tokens.len()
+                    && identifier(tokens[j + 1])
+                    && tokens[j + 2].text == "."
+                    && identifier(tokens[j + 3])
+                {
+                    return tokens[j + 1].name();
+                }
+                break;
+            }
+            if tokens[j].text == ";" {
+                break;
+            }
+            j += 1;
+        }
+    }
+    None
 }
 
 fn leading_kind(before: &[Token<'_>]) -> LookupKind {
@@ -36,7 +66,12 @@ fn leading_kind(before: &[Token<'_>]) -> LookupKind {
     }
 }
 
+#[cfg(test)]
 pub fn object_at(sql: &str, byte: usize) -> Option<ObjectLookup> {
+    object_span_at(sql, byte).map(|(lookup, _)| lookup)
+}
+
+pub fn object_span_at(sql: &str, byte: usize) -> Option<(ObjectLookup, Range<usize>)> {
     let tokens: Vec<_> = lex(sql)
         .into_iter()
         .filter(|t| t.kind != Kind::Comment)
@@ -54,6 +89,7 @@ pub fn object_at(sql: &str, byte: usize) -> Option<ObjectLookup> {
     while last + 2 < tokens.len() && tokens[last + 1].text == "." && identifier(tokens[last + 2]) {
         last += 2;
     }
+    let span = tokens[first].start..tokens[last].end();
     let names: Vec<_> = tokens[first..=last]
         .iter()
         .step_by(2)
@@ -66,12 +102,16 @@ pub fn object_at(sql: &str, byte: usize) -> Option<ObjectLookup> {
     }
     if names.len() == 1
         && tokens[first].kind == Kind::Word
-        && (in_words(&names[0], KEYWORDS) || (is_call && in_words(&names[0], FUNCTIONS)))
+        && (in_words(&names[0], KEYWORDS)
+            || (is_call && (in_words(&names[0], FUNCTIONS) || in_words(&names[0], TYPES))))
     {
         return None;
     }
     let context = Context::at(sql, token.end())?;
-    let default = context.schema.clone();
+    let default = context
+        .schema
+        .clone()
+        .or_else(|| enclosing_create_schema(&tokens, first));
     let head = &names[0];
     if kind == LookupKind::Any
         && names.len() <= 2
@@ -86,11 +126,16 @@ pub fn object_at(sql: &str, byte: usize) -> Option<ObjectLookup> {
         if context.cte_columns(source).is_some() {
             return None;
         }
-        return Some(ObjectLookup {
-            schema: source.schema.clone().or(default),
-            name: source.table.clone(),
-            kind: LookupKind::Relation,
-        });
+        let explicit = source.schema.is_some();
+        return Some((
+            ObjectLookup {
+                schema: source.schema.clone().or(default),
+                name: source.table.clone(),
+                kind: LookupKind::Relation,
+                fallback_all_schemas: !explicit,
+            },
+            span,
+        ));
     }
     if names.len() == 1
         && matches!(kind, LookupKind::Any | LookupKind::Relation)
@@ -99,24 +144,28 @@ pub fn object_at(sql: &str, byte: usize) -> Option<ObjectLookup> {
         return None;
     }
 
-    match names.as_slice() {
-        [name] => Some(ObjectLookup {
+    let lookup = match names.as_slice() {
+        [name] => ObjectLookup {
             schema: default,
             name: name.clone(),
             kind,
-        }),
-        [schema, name] => Some(ObjectLookup {
+            fallback_all_schemas: true,
+        },
+        [schema, name] => ObjectLookup {
             schema: Some(schema.clone()),
             name: name.clone(),
             kind,
-        }),
-        [schema, name, _] => Some(ObjectLookup {
+            fallback_all_schemas: false,
+        },
+        [schema, name, _] => ObjectLookup {
             schema: Some(schema.clone()),
             name: name.clone(),
             kind: LookupKind::Relation,
-        }),
-        _ => None,
-    }
+            fallback_all_schemas: false,
+        },
+        _ => return None,
+    };
+    Some((lookup, span))
 }
 
 #[cfg(test)]
@@ -169,5 +218,38 @@ mod tests {
             )
             .is_none()
         );
+
+        // Nested procedure and function calls inside a routine body inherit the routine schema.
+        let routine = "\
+CREATE DEFINER=`root`@`%` PROCEDURE `erow_biz`.`sp_main`()
+BEGIN
+    DECLARE v_name VARCHAR(64);
+    SET v_name = fn_format_code(1);
+    CALL sp_sync_child(v_name);
+    CALL other_db.sp_remote;
+    SELECT other_db.fn_tax(100);
+END";
+        assert!(find(routine, "VARCHAR").is_none());
+        let fn_call = find(routine, "fn_format_code").unwrap();
+        assert_eq!(fn_call.schema.as_deref(), Some("erow_biz"));
+        assert_eq!(fn_call.name, "fn_format_code");
+        assert_eq!(fn_call.kind, LookupKind::Exact(ObjectKind::Function));
+        assert!(fn_call.fallback_all_schemas);
+
+        let sp_call = find(routine, "sp_sync_child").unwrap();
+        assert_eq!(sp_call.schema.as_deref(), Some("erow_biz"));
+        assert_eq!(sp_call.name, "sp_sync_child");
+        assert_eq!(sp_call.kind, LookupKind::Exact(ObjectKind::Procedure));
+
+        let remote_sp = find(routine, "sp_remote").unwrap();
+        assert_eq!(remote_sp.schema.as_deref(), Some("other_db"));
+        assert_eq!(remote_sp.name, "sp_remote");
+        assert_eq!(remote_sp.kind, LookupKind::Exact(ObjectKind::Procedure));
+        assert!(!remote_sp.fallback_all_schemas);
+
+        let remote_fn = find(routine, "fn_tax").unwrap();
+        assert_eq!(remote_fn.schema.as_deref(), Some("other_db"));
+        assert_eq!(remote_fn.name, "fn_tax");
+        assert_eq!(remote_fn.kind, LookupKind::Exact(ObjectKind::Function));
     }
 }

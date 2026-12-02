@@ -3,7 +3,9 @@ use super::table_editor::{ColumnDraft, IndexDraft, SchemaEditState, TableEditSta
 use super::{App, Dialog, style::*};
 use crate::{
     db,
-    preferences::{Accent, Language, NullStyle, Preferences, Theme as ThemeSetting},
+    preferences::{
+        Accent, IdentifierQuote, Language, NullStyle, Preferences, Theme as ThemeSetting,
+    },
     profiles::{self, Environment, Profile, SshConfig, TlsMode},
     updater,
 };
@@ -987,18 +989,62 @@ fn settings(
                                         &mut draft.editor.wrap,
                                     );
                                 });
-                                settings_card(ui, tr("SQL intelligence"), |ui| {
-                                    setting_toggle(
-                                        ui,
-                                        tr("Highlight SQL syntax"),
-                                        tr("Colorize keywords, strings, comments, and identifiers"),
-                                        &mut draft.editor.syntax_colors,
-                                    );
+                                settings_card(ui, tr("Autocomplete"), |ui| {
                                     setting_toggle(
                                         ui,
                                         tr("Show suggestions while typing"),
                                         tr("Autocomplete keywords, tables, columns, and aliases"),
                                         &mut draft.editor.completion,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Uppercase keywords on autocomplete"),
+                                        tr("Insert SQL keywords, built-ins, and snippets in UPPERCASE"),
+                                        &mut draft.editor.completion_uppercase_keywords,
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Quote database objects with backticks"),
+                                        tr("Control whether autocompleted schemas, tables, columns, and routines wrap in `...`"),
+                                        |ui| {
+                                            choice_control(
+                                                ui,
+                                                "completion_quote_identifiers",
+                                                &mut draft.editor.completion_quote_identifiers,
+                                                &IdentifierQuote::ALL,
+                                                IdentifierQuote::label,
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Auto-insert parentheses for routines"),
+                                        tr("Append () and place cursor inside when completing functions or procedures"),
+                                        &mut draft.editor.completion_auto_parens,
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Minimum characters before popup"),
+                                        tr("How many characters trigger suggestions automatically"),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for n in [4u8, 3, 2, 1] {
+                                                    ui.selectable_value(
+                                                        &mut draft.editor.completion_min_chars,
+                                                        n,
+                                                        format!("{n}"),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                });
+                                settings_card(ui, tr("Editing & syntax"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Highlight SQL syntax"),
+                                        tr("Colorize keywords, strings, comments, and identifiers"),
+                                        &mut draft.editor.syntax_colors,
                                     );
                                     setting_toggle(
                                         ui,
@@ -1011,6 +1057,30 @@ fn settings(
                                         tr("Uppercase SQL keywords on format"),
                                         tr("Convert clause keywords to UPPERCASE with Ctrl+Shift+F"),
                                         &mut draft.editor.format_uppercase,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Auto-close brackets and quotes"),
+                                        tr("Automatically insert matching ), ', \", and ` while typing"),
+                                        &mut draft.editor.auto_close_pairs,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Highlight active line"),
+                                        tr("Tint the background of the line containing the cursor"),
+                                        &mut draft.editor.highlight_active_line,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Highlight matching parentheses"),
+                                        tr("Outline matching () pairs next to the cursor"),
+                                        &mut draft.editor.highlight_matching_brackets,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Trim trailing whitespace on save"),
+                                        tr("Strip trailing spaces and tabs from each line when saving SQL files"),
+                                        &mut draft.editor.trim_trailing_whitespace_on_save,
                                     );
                                 });
                             }
@@ -1141,6 +1211,16 @@ fn settings(
                                         tr("Vertical height of each data row"),
                                         Slider::new(&mut draft.results.row_height, minimum..=48)
                                             .suffix(" px"),
+                                    );
+                                    setting_slider(
+                                        ui,
+                                        tr("Max auto-fit column width"),
+                                        tr("Upper limit when automatically sizing result columns"),
+                                        Slider::new(
+                                            &mut draft.results.max_auto_column_width,
+                                            140..=640,
+                                        )
+                                        .suffix(" px"),
                                     );
                                 });
                             }
@@ -2232,6 +2312,8 @@ fn shortcuts(ctx: &Context) -> bool {
                     (tr("Run entire script"), "Ctrl+Shift+Enter"),
                     (tr("EXPLAIN statement"), "Ctrl+E"),
                     (tr("Format SQL"), "Ctrl+Shift+F"),
+                    (tr("Convert to UPPERCASE"), "Ctrl+Shift+U"),
+                    (tr("Convert to lowercase"), "Ctrl+Shift+L"),
                     (tr("Toggle line comment"), "Ctrl+/"),
                     (tr("Indent / outdent"), "Tab / Shift+Tab"),
                     (tr("Complete SQL"), "Ctrl+Space"),

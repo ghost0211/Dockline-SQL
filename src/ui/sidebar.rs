@@ -270,6 +270,10 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                                 .push(Action::QueryWith(id.clone(), String::new()));
                                             clicked = true;
                                         }
+                                        if ui.button(tr("Command-line console")).clicked() {
+                                            actions.push(Action::OpenConsole(id.clone(), None));
+                                            clicked = true;
+                                        }
                                         if ui.button(tr("Refresh schemas")).clicked() {
                                             actions.push(Action::Refresh(id.clone()));
                                             clicked = true;
@@ -456,6 +460,10 @@ fn schema_tree(
                         id.into(),
                         format!("USE {};\n", db::identifier(schema)),
                     ));
+                    ui.close();
+                }
+                if ui.button(tr("Command-line console")).clicked() {
+                    actions.push(Action::OpenConsole(id.into(), Some(schema.clone())));
                     ui.close();
                 }
                 if ui.button(tr("Edit database…")).clicked() {
@@ -1105,6 +1113,13 @@ mod tests {
                 .iter()
                 .any(|s| has_text(&s.shape, "New query")),
             "connected context menu should show short 'New query' label"
+        );
+        assert!(
+            opened
+                .shapes
+                .iter()
+                .any(|s| has_text(&s.shape, "Command-line console")),
+            "connected context menu should include 'Command-line console'"
         );
         fn find_galley_rows(shape: &Shape, needle: &str) -> Option<usize> {
             match shape {

@@ -89,6 +89,27 @@ impl NullStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentifierQuote {
+    #[default]
+    Always,
+    Needed,
+    Never,
+}
+
+impl IdentifierQuote {
+    pub const ALL: [Self; 3] = [Self::Always, Self::Needed, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always quote (`name`)",
+            Self::Needed => "Only when needed",
+            Self::Never => "Never quote",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Editor {
@@ -97,9 +118,17 @@ pub struct Editor {
     pub line_numbers: bool,
     pub wrap: bool,
     pub completion: bool,
+    pub completion_uppercase_keywords: bool,
+    pub completion_quote_identifiers: IdentifierQuote,
+    pub completion_auto_parens: bool,
+    pub completion_min_chars: u8,
     pub syntax_check: bool,
     pub syntax_colors: bool,
     pub format_uppercase: bool,
+    pub highlight_active_line: bool,
+    pub highlight_matching_brackets: bool,
+    pub auto_close_pairs: bool,
+    pub trim_trailing_whitespace_on_save: bool,
 }
 
 impl Default for Editor {
@@ -110,9 +139,17 @@ impl Default for Editor {
             line_numbers: true,
             wrap: false,
             completion: true,
+            completion_uppercase_keywords: true,
+            completion_quote_identifiers: IdentifierQuote::Always,
+            completion_auto_parens: true,
+            completion_min_chars: 2,
             syntax_check: true,
             syntax_colors: true,
             format_uppercase: true,
+            highlight_active_line: true,
+            highlight_matching_brackets: true,
+            auto_close_pairs: true,
+            trim_trailing_whitespace_on_save: false,
         }
     }
 }
@@ -132,6 +169,7 @@ pub struct Results {
     pub row_height: u8,
     pub column_lines: bool,
     pub default_height: u8,
+    pub max_auto_column_width: u16,
     pub null_style: NullStyle,
     pub default_export: db::ExportFormat,
     pub csv_bom: bool,
@@ -153,6 +191,7 @@ impl Default for Results {
             row_height: 29,
             column_lines: true,
             default_height: 44,
+            max_auto_column_width: 320,
             null_style: NullStyle::Badge,
             default_export: db::ExportFormat::Csv,
             csv_bom: false,
@@ -213,6 +252,7 @@ impl Preferences {
     pub fn normalize(&mut self) {
         self.editor.font_size = self.editor.font_size.clamp(10, 28);
         self.editor.tab_size = self.editor.tab_size.clamp(2, 8);
+        self.editor.completion_min_chars = self.editor.completion_min_chars.clamp(1, 4);
         self.results.page_size = self.results.page_size.clamp(10, 5_000);
         self.results.query_rows = self.results.query_rows.clamp(1, 50_000);
         self.results.preview_rows = self.results.preview_rows.clamp(10, 5_000);
@@ -222,6 +262,7 @@ impl Preferences {
             .row_height
             .clamp(22.max(self.results.font_size + 7), 48);
         self.results.default_height = self.results.default_height.clamp(25, 75);
+        self.results.max_auto_column_width = self.results.max_auto_column_width.clamp(140, 640);
         self.history_limit = self.history_limit.min(500);
         self.zoom = self.zoom.clamp(75, 175);
         self.query_timeout_secs = self.query_timeout_secs.clamp(5, 3600);

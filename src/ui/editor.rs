@@ -3,7 +3,7 @@ use super::{Action, Query, Session, style::*, suggestions};
 use crate::preferences::Editor as EditorSettings;
 use crate::sql::{
     self, Check, Kind,
-    completion::{Choice, Context as Completion},
+    completion::{Choice, CompletionOptions, Context as Completion},
 };
 use eframe::egui::{
     self,
@@ -234,6 +234,8 @@ pub(super) enum Command {
     Format,
     Complete,
     ToggleComment,
+    Uppercase,
+    Lowercase,
 }
 
 pub(super) fn command(
@@ -253,6 +255,8 @@ pub(super) fn command(
         Command::Format => format(ctx, tab, query, settings),
         Command::Complete => query.assist.request_menu = true,
         Command::ToggleComment => toggle_comment(ctx, tab, query),
+        Command::Uppercase => transform_case(ctx, tab, query, true),
+        Command::Lowercase => transform_case(ctx, tab, query, false),
         Command::SelectAll => select_range(ctx, tab, query, 0..query.sql.chars().count()),
         Command::Undo | Command::Redo => {
             let mut state = TextEdit::load_state(ctx, id(tab)).unwrap_or_default();
@@ -561,6 +565,69 @@ fn replace_all(ctx: &Context, tab: u64, query: &mut Query) {
     );
 }
 
+pub(super) fn transform_case(ctx: &Context, tab: u64, query: &mut Query, uppercase: bool) {
+    let range = cursor_range(ctx, tab);
+    let chars = range.as_sorted_char_range();
+    let (byte_range, keep_selection) = if !chars.is_empty() {
+        (
+            sql::byte_at_char(&query.sql, chars.start)..sql::byte_at_char(&query.sql, chars.end),
+            true,
+        )
+    } else {
+        let caret_byte = sql::byte_at_char(&query.sql, range.primary.index);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut start = caret_byte;
+        while start > 0 {
+            let Some((idx, ch)) = query.sql[..start].char_indices().next_back() else {
+                break;
+            };
+            if is_word(ch) {
+                start = idx;
+            } else {
+                break;
+            }
+        }
+        let mut end = caret_byte;
+        while end < query.sql.len() {
+            let Some(ch) = query.sql[end..].chars().next() else {
+                break;
+            };
+            if is_word(ch) {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if start < end {
+            (start..end, false)
+        } else if let Some(stmt) = sql::statement_at(&query.sql, caret_byte) {
+            (stmt, false)
+        } else {
+            return;
+        }
+    };
+    let original = &query.sql[byte_range.clone()];
+    let converted = if uppercase {
+        original.to_uppercase()
+    } else {
+        original.to_lowercase()
+    };
+    if converted == original {
+        ctx.memory_mut(|m| m.request_focus(id(tab)));
+        return;
+    }
+    let start_char = query.sql[..byte_range.start].chars().count();
+    let end_char = start_char + converted.chars().count();
+    let new_cursor = if keep_selection {
+        CCursorRange::two(CCursor::new(start_char), CCursor::new(end_char))
+    } else {
+        CCursorRange::one(CCursor::new(
+            range.primary.index.clamp(start_char, end_char),
+        ))
+    };
+    replace(ctx, tab, query, byte_range, &converted, new_cursor);
+}
+
 pub(super) fn format(ctx: &Context, tab: u64, query: &mut Query, settings: &EditorSettings) {
     let selection = cursor_range(ctx, tab);
     let range = selected_bytes(ctx, tab, &query.sql);
@@ -855,6 +922,10 @@ pub fn show(
     if focused && !query.assist.composing {
         if key(Modifiers::CTRL | Modifiers::SHIFT, Key::F) {
             format(&ctx, tab, query, settings);
+        } else if key(Modifiers::CTRL | Modifiers::SHIFT, Key::U) {
+            transform_case(&ctx, tab, query, true);
+        } else if key(Modifiers::CTRL | Modifiers::SHIFT, Key::L) {
+            transform_case(&ctx, tab, query, false);
         } else if key(Modifiers::CTRL, Key::Slash) {
             toggle_comment(&ctx, tab, query);
         }
@@ -899,6 +970,27 @@ pub fn show(
     } else {
         Vec::new()
     };
+    let typed_pair = if settings.auto_close_pairs && focused && !query.assist.composing {
+        ctx.input(|i| {
+            let mut texts = i.events.iter().filter_map(|e| match e {
+                Event::Text(s) => Some(s.as_str()),
+                _ => None,
+            });
+            let first = texts.next()?;
+            if texts.next().is_some() {
+                return None;
+            }
+            match first {
+                "(" => Some(('(', ')')),
+                "'" => Some(('\'', '\'')),
+                "\"" => Some(('"', '"')),
+                "`" => Some(('`', '`')),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
     let out = code_view(
         ui,
         id(tab),
@@ -913,23 +1005,9 @@ pub fn show(
         scroll,
         settings,
     );
-    if ctx.input(|i| i.modifiers.ctrl)
-        && (out.response.hovered() || out.response.clicked_by(PointerButton::Primary))
-    {
-        let pointer = out
-            .response
-            .interact_pointer_pos()
-            .or_else(|| out.response.hover_pos());
-        if let Some(pointer) = pointer
-            && let Some(object) = definition_at(&out, &query.sql, pointer)
-        {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-            if out.response.clicked_by(PointerButton::Primary) {
-                query.assist.menu = None;
-                actions.push(Action::LookupDefinition(tab, object));
-                return;
-            }
-        }
+    if handle_ctrl_click(ui, &ctx, tab, &out, &query.sql, None, actions) {
+        query.assist.menu = None;
+        return;
     }
     let changed = out.response.changed();
     context_menu(&out.response, |ui| {
@@ -954,12 +1032,51 @@ pub fn show(
             ui.close();
             format(&ctx, tab, query, settings);
         }
+        if ui
+            .button(tr("Convert to UPPERCASE  ·  Ctrl+Shift+U"))
+            .clicked()
+        {
+            ui.close();
+            transform_case(&ctx, tab, query, true);
+        }
+        if ui
+            .button(tr("Convert to lowercase  ·  Ctrl+Shift+L"))
+            .clicked()
+        {
+            ui.close();
+            transform_case(&ctx, tab, query, false);
+        }
         if ui.button(tr("Toggle comment  ·  Ctrl+/")).clicked() {
             ui.close();
             toggle_comment(&ctx, tab, query);
         }
     });
     if changed {
+        if let Some((open, close)) = typed_pair
+            && let Some(range) = out.state.cursor.char_range().filter(|r| r.is_empty())
+        {
+            let byte = sql::byte_at_char(&query.sql, range.primary.index);
+            let prev_ok = query.sql[..byte].ends_with(open);
+            let next_char = query.sql[byte..].chars().next();
+            let next_ok = next_char.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, ',' | ')' | ';' | '.' | '\n' | '\r')
+            });
+            let quote_balance_ok = if open == close {
+                let line_start = query.sql[..byte].rfind('\n').map_or(0, |i| i + 1);
+                query.sql[line_start..byte]
+                    .chars()
+                    .filter(|&c| c == open)
+                    .count()
+                    % 2
+                    == 1
+            } else {
+                true
+            };
+            if prev_ok && next_ok && quote_balance_ok {
+                query.sql.insert(byte, close);
+                out.state.clone().store(&ctx, id(tab));
+            }
+        }
         query.dirty = true;
         query.assist.changed();
     }
@@ -985,11 +1102,21 @@ pub fn show(
         query.assist.menu = None;
         return;
     };
-    if !manual && !was_open && context.prefix.chars().count() < 2 && context.qualifier.is_none() {
+    let min_chars = usize::from(settings.completion_min_chars.clamp(1, 4));
+    if !manual
+        && !was_open
+        && context.prefix.chars().count() < min_chars
+        && context.qualifier.is_none()
+    {
         query.assist.menu = None;
         return;
     }
-    let found = suggestions::complete(&context, connection.map(|(_, s)| s));
+    let completion_options = CompletionOptions {
+        uppercase_keywords: settings.completion_uppercase_keywords,
+        quote_identifiers: settings.completion_quote_identifiers,
+        auto_parens: settings.completion_auto_parens,
+    };
+    let found = suggestions::complete(&context, connection.map(|(_, s)| s), completion_options);
     if let Some((profile, _)) = connection {
         for need in found.requests {
             actions.push(Action::Metadata(profile.into(), need));
@@ -1115,8 +1242,16 @@ pub fn show(
     }
 }
 
-pub(super) fn show_definition(ui: &mut Ui, tab: u64, mut sql: &str, settings: &EditorSettings) {
-    code_view(
+pub(super) fn show_definition(
+    ui: &mut Ui,
+    tab: u64,
+    mut sql: &str,
+    default_schema: Option<&str>,
+    actions: &mut Vec<Action>,
+    settings: &EditorSettings,
+) {
+    let ctx = ui.ctx().clone();
+    let out = code_view(
         ui,
         Id::new(("definition", tab)),
         &mut sql,
@@ -1126,13 +1261,70 @@ pub(super) fn show_definition(ui: &mut Ui, tab: u64, mut sql: &str, settings: &E
         false,
         settings,
     );
+    handle_ctrl_click(ui, &ctx, tab, &out, sql, default_schema, actions);
 }
 
-fn definition_at(
+fn handle_ctrl_click(
+    ui: &Ui,
+    ctx: &Context,
+    tab: u64,
+    out: &egui::text_edit::TextEditOutput,
+    sql: &str,
+    default_schema: Option<&str>,
+    actions: &mut Vec<Action>,
+) -> bool {
+    if !ctx.input(|i| i.modifiers.ctrl)
+        || !(out.response.hovered() || out.response.clicked_by(PointerButton::Primary))
+    {
+        return false;
+    }
+    let pointer = out
+        .response
+        .interact_pointer_pos()
+        .or_else(|| out.response.hover_pos());
+    let Some(pointer) = pointer else {
+        return false;
+    };
+    let Some((mut object, span)) = definition_span_at(out, sql, pointer) else {
+        return false;
+    };
+    if object.schema.is_none()
+        && let Some(schema) = default_schema
+    {
+        object.schema = Some(schema.to_owned());
+        object.fallback_all_schemas = true;
+    }
+    let start_c = sql[..span.start].chars().count();
+    let end_c = sql[..span.end].chars().count();
+    let a = out
+        .galley
+        .pos_from_cursor(CCursor::new(start_c))
+        .translate(out.galley_pos.to_vec2());
+    let b = out
+        .galley
+        .pos_from_cursor(CCursor::new(end_c))
+        .translate(out.galley_pos.to_vec2());
+    if (a.top() - b.top()).abs() < 1.0 {
+        let painter = ui.painter_at(out.text_clip_rect);
+        painter.hline(
+            a.left()..=b.left().max(a.left() + 4.0),
+            a.bottom() - 1.0,
+            Stroke::new(1.25_f32, palette().accent),
+        );
+    }
+    ctx.set_cursor_icon(CursorIcon::PointingHand);
+    if out.response.clicked_by(PointerButton::Primary) {
+        actions.push(Action::LookupDefinition(tab, object));
+        return true;
+    }
+    false
+}
+
+fn definition_span_at(
     out: &egui::text_edit::TextEditOutput,
     sql: &str,
     pointer: Pos2,
-) -> Option<crate::db::ObjectLookup> {
+) -> Option<(crate::db::ObjectLookup, Range<usize>)> {
     if !out.text_clip_rect.contains(pointer) {
         return None;
     }
@@ -1152,7 +1344,7 @@ fn definition_at(
     if pos.x < start.left() || pos.x >= end.left() || start.top() != end.top() {
         return None;
     }
-    sql::navigation::object_at(sql, sql::byte_at_char(sql, index))
+    sql::navigation::object_span_at(sql, sql::byte_at_char(sql, index))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1222,7 +1414,10 @@ fn code_view(
                 // Subtle active-line indicator, matching parentheses, and find match highlights
                 let text_painter = ui.painter_at(out.text_clip_rect);
                 if let Some(cursor_r) = out.cursor_range {
-                    if cursor_r.is_empty() && out.response.has_focus() {
+                    if settings.highlight_active_line
+                        && cursor_r.is_empty()
+                        && out.response.has_focus()
+                    {
                         let caret_box = out
                             .galley
                             .pos_from_cursor(cursor_r.primary)
@@ -1239,7 +1434,9 @@ fn code_view(
                         text_painter.rect_filled(line_band, 0, tint);
                     }
                     let sql_str = buffer.as_str();
-                    if sql_str.len() <= sql::INTERACTIVE_LIMIT {
+                    if settings.highlight_matching_brackets
+                        && sql_str.len() <= sql::INTERACTIVE_LIMIT
+                    {
                         let caret_byte = sql::byte_at_char(sql_str, cursor_r.primary.index);
                         if let Some((open_b, close_b)) = sql::matching_paren(sql_str, caret_byte) {
                             for b in [open_b, close_b] {
@@ -1869,5 +2066,106 @@ mod tests {
             modifiers: Modifiers::NONE,
         }]);
         assert_eq!(after_release, Some(after_wheel));
+    }
+
+    #[test]
+    fn ctrl_click_in_definition_viewer_jumps_to_nested_routine() {
+        let ctx = Context::default();
+        let ddl = "CREATE PROCEDURE `sp_outer`()\nBEGIN\n    CALL sp_inner(1);\n    SET @v = fn_helper(2);\nEND";
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0)));
+        let settings = EditorSettings::default();
+        let mut proc_pos = Pos2::ZERO;
+        let mut fn_pos = Pos2::ZERO;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut buf = ddl;
+                    let out = code_view(
+                        ui,
+                        Id::new(("definition", 7u64)),
+                        &mut buf,
+                        None,
+                        &[],
+                        false,
+                        false,
+                        &settings,
+                    );
+                    for (needle, slot) in [("sp_inner", &mut proc_pos), ("fn_helper", &mut fn_pos)]
+                    {
+                        let idx = ddl[..ddl.find(needle).unwrap()].chars().count();
+                        let caret = out.galley.pos_from_cursor(CCursor::new(idx));
+                        *slot = out.galley_pos + vec2(caret.left() + 4.0, caret.center().y);
+                    }
+                });
+            },
+        );
+        for (pos, expected_name, expected_kind) in [
+            (proc_pos, "sp_inner", crate::db::ObjectKind::Procedure),
+            (fn_pos, "fn_helper", crate::db::ObjectKind::Function),
+        ] {
+            let mut actions = Vec::new();
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect,
+                        modifiers: Modifiers::CTRL,
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::CTRL,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            show_definition(ui, 7, ddl, Some("erow_biz"), &mut actions, &settings);
+                        });
+                    },
+                );
+            }
+            let [Action::LookupDefinition(7, object)] = actions.as_slice() else {
+                panic!(
+                    "expected LookupDefinition for {expected_name}, got len={}",
+                    actions.len()
+                );
+            };
+            assert_eq!(object.schema.as_deref(), Some("erow_biz"));
+            assert_eq!(object.name, expected_name);
+            assert_eq!(object.kind, crate::db::LookupKind::Exact(expected_kind));
+        }
+    }
+
+    #[test]
+    fn transform_case_converts_selection_and_word_at_caret() {
+        let ctx = Context::default();
+        let mut q = query("select user_name from users;");
+        let mut state = TextEdit::load_state(&ctx, id(3)).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(16))));
+        state.store(&ctx, id(3));
+        transform_case(&ctx, 3, &mut q, true);
+        assert_eq!(q.sql, "SELECT USER_NAME from users;");
+        assert!(q.dirty);
+
+        transform_case(&ctx, 3, &mut q, false);
+        assert_eq!(q.sql, "select user_name from users;");
+
+        // With empty selection inside a word, converts that word only.
+        let mut state = TextEdit::load_state(&ctx, id(3)).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(24))));
+        state.store(&ctx, id(3));
+        transform_case(&ctx, 3, &mut q, true);
+        assert_eq!(q.sql, "select user_name from USERS;");
     }
 }

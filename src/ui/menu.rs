@@ -57,6 +57,7 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
             i.kind != db::Inspection::Definition
                 && matches!(i.results.get(&i.kind), Some(Load::Ready(_)))
         }
+        Content::Console(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -206,6 +207,22 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             "Ctrl+Shift+F",
                             enabled,
                             Action::EditSql(editor::Command::Format),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Convert to UPPERCASE"),
+                            "Ctrl+Shift+U",
+                            enabled,
+                            Action::EditSql(editor::Command::Uppercase),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Convert to lowercase"),
+                            "Ctrl+Shift+L",
+                            enabled,
+                            Action::EditSql(editor::Command::Lowercase),
                         );
                         item(
                             ui,

@@ -414,15 +414,77 @@ pub struct Choice {
     pub back: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionOptions {
+    pub uppercase_keywords: bool,
+    pub quote_identifiers: crate::preferences::IdentifierQuote,
+    pub auto_parens: bool,
+}
+
+impl Default for CompletionOptions {
+    fn default() -> Self {
+        Self {
+            uppercase_keywords: true,
+            quote_identifiers: crate::preferences::IdentifierQuote::Always,
+            auto_parens: true,
+        }
+    }
+}
+
+fn needs_backticks(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if first.is_ascii_digit() {
+        return true;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        return true;
+    }
+    in_words(name, KEYWORDS)
+}
+
+fn format_identifier(
+    name: &str,
+    mode: crate::preferences::IdentifierQuote,
+    already_quoted: bool,
+) -> String {
+    if already_quoted {
+        return identifier(name);
+    }
+    match mode {
+        crate::preferences::IdentifierQuote::Always => identifier(name),
+        crate::preferences::IdentifierQuote::Needed => {
+            if needs_backticks(name) {
+                identifier(name)
+            } else {
+                name.to_owned()
+            }
+        }
+        crate::preferences::IdentifierQuote::Never => name.to_owned(),
+    }
+}
+
 pub struct Choices<'a> {
     pub context: &'a Context,
+    options: CompletionOptions,
     entries: Vec<Choice>,
     counts: std::collections::HashMap<ChoiceKind, usize>,
 }
 impl<'a> Choices<'a> {
+    #[cfg(test)]
     pub fn new(context: &'a Context) -> Self {
+        Self::new_with_options(context, CompletionOptions::default())
+    }
+
+    pub fn new_with_options(context: &'a Context, options: CompletionOptions) -> Self {
         Self {
             context,
+            options,
             entries: Vec::new(),
             counts: Default::default(),
         }
@@ -445,9 +507,10 @@ impl<'a> Choices<'a> {
             return;
         }
         *count += 1;
-        let mut insert = identifier(name);
+        let quote_mode = self.options.quote_identifiers;
+        let mut insert = format_identifier(name, quote_mode, self.context.quoted);
         if let Some(schema) = qualified {
-            insert = format!("{}.{insert}", identifier(schema));
+            insert = format!("{}.{insert}", format_identifier(schema, quote_mode, false));
         }
         let label = qualified.map_or_else(|| name.to_owned(), |schema| format!("{schema}.{name}"));
         let mut back = 0;
@@ -457,7 +520,9 @@ impl<'a> Choices<'a> {
         {
             insert.push('.');
         }
-        if matches!(kind, ChoiceKind::Function | ChoiceKind::Procedure) && !self.context.next_paren
+        if self.options.auto_parens
+            && matches!(kind, ChoiceKind::Function | ChoiceKind::Procedure)
+            && !self.context.next_paren
         {
             insert.push_str("()");
             back = 1;
@@ -542,15 +607,18 @@ impl<'a> Choices<'a> {
                         if !self.matches(name) {
                             continue;
                         }
-                        let call = kind == ChoiceKind::BuiltIn && !self.context.next_paren;
+                        let cased = if self.options.uppercase_keywords {
+                            name.to_owned()
+                        } else {
+                            name.to_ascii_lowercase()
+                        };
+                        let call = self.options.auto_parens
+                            && kind == ChoiceKind::BuiltIn
+                            && !self.context.next_paren;
                         self.entries.push(Choice {
-                            label: name.into(),
+                            label: cased.clone(),
                             kind,
-                            insert: if call {
-                                format!("{name}()")
-                            } else {
-                                name.into()
-                            },
+                            insert: if call { format!("{cased}()") } else { cased },
                             back: usize::from(call),
                         });
                     }
@@ -561,8 +629,17 @@ impl<'a> Choices<'a> {
                     ("UPDATE … SET", "UPDATE ", "\nSET \nWHERE "),
                 ] {
                     if self.matches(name) {
+                        let (label, before, after) = if self.options.uppercase_keywords {
+                            (name.to_owned(), before.to_owned(), after.to_owned())
+                        } else {
+                            (
+                                name.to_ascii_lowercase(),
+                                before.to_ascii_lowercase(),
+                                after.to_ascii_lowercase(),
+                            )
+                        };
                         self.entries.push(Choice {
-                            label: name.into(),
+                            label,
                             kind: ChoiceKind::Snippet,
                             insert: format!("{before}{after}"),
                             back: after.chars().count(),
@@ -649,5 +726,56 @@ mod tests {
                 .iter()
                 .any(|c| c.insert == "`sum_total`()" && c.back == 1)
         );
+    }
+
+    #[test]
+    fn completion_options_control_keyword_case_backticks_and_parens() {
+        use crate::preferences::IdentifierQuote;
+
+        let ctx = Context::at("SELECT s", 8).unwrap();
+        let opts = CompletionOptions {
+            uppercase_keywords: false,
+            quote_identifiers: IdentifierQuote::Needed,
+            auto_parens: false,
+        };
+        let mut choices = Choices::new_with_options(&ctx, opts);
+        choices.identifier("status", ChoiceKind::Column, None);
+        choices.identifier("select", ChoiceKind::Column, None);
+        choices.identifier("sales report", ChoiceKind::Table, None);
+        choices.identifier("sum_total", ChoiceKind::Function, None);
+        let items = choices.finish();
+
+        // Plain identifier stays unquoted under `Needed`, while keyword & space names get backticks.
+        assert!(items.iter().any(|c| c.insert == "status"));
+        assert!(items.iter().any(|c| c.insert == "`select`"));
+        assert!(items.iter().any(|c| c.insert == "`sales report`"));
+        // Routine omits `()` when `auto_parens` is false.
+        assert!(items.iter().any(|c| c.insert == "sum_total" && c.back == 0));
+        // Keywords and built-ins are lowercase when `uppercase_keywords` is false.
+        assert!(
+            items
+                .iter()
+                .any(|c| c.kind == ChoiceKind::Keyword && c.insert == "select")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|c| c.kind == ChoiceKind::BuiltIn && c.insert == "sum" && c.back == 0)
+        );
+
+        // `Never` omits backticks even for keyword names.
+        let mut never = Choices::new_with_options(
+            &ctx,
+            CompletionOptions {
+                uppercase_keywords: true,
+                quote_identifiers: IdentifierQuote::Never,
+                auto_parens: true,
+            },
+        );
+        never.identifier("status", ChoiceKind::Column, None);
+        never.identifier("select", ChoiceKind::Column, None);
+        let never_items = never.finish();
+        assert!(never_items.iter().any(|c| c.insert == "status"));
+        assert!(never_items.iter().any(|c| c.insert == "select"));
     }
 }

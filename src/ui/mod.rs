@@ -1,6 +1,7 @@
 use locale::{msg, tr};
 #[cfg(windows)]
 mod chrome;
+mod console;
 mod dialog;
 mod editor;
 mod edits;
@@ -98,6 +99,7 @@ struct Inspector {
 enum Content {
     Query(Query),
     Object(Inspector),
+    Console(console::Console),
 }
 
 struct Tab {
@@ -230,6 +232,8 @@ enum Action {
     About,
     Exit,
     QueryWith(String, String),
+    OpenConsole(String, Option<String>),
+    ConsoleSubmit(u64),
     InsertSql(String),
     OpenFile,
     SaveFile(bool),
@@ -528,6 +532,149 @@ impl App {
 
     fn new_query(&mut self, sql: String, profile: Option<String>, path: Option<PathBuf>) {
         self.new_query_titled(None, sql, profile, path);
+    }
+
+    fn open_console(&mut self, profile_id: String, schema: Option<String>) {
+        let Some(profile) = self.get_profile(&profile_id).cloned() else {
+            return;
+        };
+        let session = self.sessions.get(&profile_id);
+        let effective_schema = schema
+            .clone()
+            .or_else(|| session.and_then(|s| s.default_schema.clone()))
+            .or_else(|| (!profile.database.is_empty()).then(|| profile.database.clone()));
+        let info = session.and_then(|s| s.info.as_ref());
+        let id = self.next;
+        self.next += 1;
+        let console = console::Console::new(&profile, info, effective_schema.clone());
+        self.tabs.push(Tab {
+            id,
+            name: msg!("CLI · {}", "命令行 · {}", profile.name),
+            profile: Some(profile_id.clone()),
+            content: Content::Console(console),
+        });
+        self.active = id;
+        self.preferred = Some(profile_id.clone());
+        if let Some(target_schema) = schema
+            && self
+                .sessions
+                .get(&profile_id)
+                .is_some_and(|s| s.default_schema.as_deref() != Some(target_schema.as_str()))
+        {
+            self.run_sql_unchecked_opts(
+                format!("USE {};", db::identifier(&target_schema)),
+                profile_id,
+                id,
+                None,
+                false,
+            );
+        }
+    }
+
+    fn console_submit(&mut self, tab_id: u64) {
+        let Some((profile_id, prompt, raw, current_schema)) =
+            self.tabs.iter_mut().find_map(|tab| match &mut tab.content {
+                Content::Console(c) if tab.id == tab_id => {
+                    let raw = std::mem::take(&mut c.input);
+                    let prompt = c.prompt();
+                    let schema = c.schema.clone();
+                    c.record_history(&raw);
+                    c.focus_input = true;
+                    Some((tab.profile.clone(), prompt, raw, schema))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let parsed = console::parse_command(&raw);
+        let trimmed = raw.trim();
+        match parsed {
+            console::ParsedCommand::Empty => {}
+            console::ParsedCommand::Clear => {
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.transcript.clear();
+                }
+            }
+            console::ParsedCommand::Exit => self.close_tab(tab_id),
+            console::ParsedCommand::Help => {
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.append(&format!("{prompt} {trimmed}\n"));
+                    c.append(&console::help_text());
+                }
+            }
+            console::ParsedCommand::Status => {
+                let profile = profile_id
+                    .as_deref()
+                    .and_then(|id| self.get_profile(id))
+                    .cloned();
+                let status = console::status_text(
+                    profile.as_ref(),
+                    profile_id.as_deref().and_then(|id| self.sessions.get(id)),
+                    current_schema.as_deref(),
+                );
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.append(&format!("{prompt} {trimmed}\n"));
+                    c.append(&status);
+                }
+            }
+            console::ParsedCommand::Use(db_name) => {
+                let Some(pid) = profile_id else {
+                    return;
+                };
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.append(&format!("{prompt} {trimmed}\n"));
+                    if !self.sessions.get(&pid).is_some_and(|s| s.info.is_some()) {
+                        c.append(&format!("ERROR: {}\n\n", tr("Connection is offline")));
+                        return;
+                    }
+                    c.pending_vertical = false;
+                    c.pending_schema = Some(db_name.clone());
+                }
+                self.run_sql_unchecked_opts(
+                    format!("USE {};", db::identifier(&db_name)),
+                    pid,
+                    tab_id,
+                    None,
+                    false,
+                );
+            }
+            console::ParsedCommand::Sql { sql, vertical } => {
+                let Some(pid) = profile_id else {
+                    return;
+                };
+                if let Some(Tab {
+                    content: Content::Console(c),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    c.append(&format!("{prompt} {trimmed}\n"));
+                    if !self.sessions.get(&pid).is_some_and(|s| s.info.is_some()) {
+                        c.append(&format!("ERROR: {}\n\n", tr("Connection is offline")));
+                        return;
+                    }
+                    c.pending_vertical = vertical;
+                    c.pending_schema = None;
+                }
+                self.run_sql_opts(sql, pid, tab_id, None, false);
+            }
+        }
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -1103,6 +1250,12 @@ impl App {
                         query.selections.clear();
                         query.history = false;
                     } else if let Some(Tab {
+                        content: Content::Console(console),
+                        ..
+                    }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
+                    {
+                        console.append_report(&report);
+                    } else if let Some(Tab {
                         content: Content::Object(inspector),
                         ..
                     }) = self.tabs.iter_mut().find(|entry| entry.id == tab)
@@ -1226,6 +1379,7 @@ impl App {
                         Self::apply_column_info_to_grid(grid, schema, table, cols);
                     }
                 }
+                Content::Console(_) => {}
             }
         }
     }
@@ -1446,6 +1600,7 @@ impl App {
     }
 
     fn save_file(&mut self, as_new: bool) {
+        let trim_trailing = self.settings.editor.trim_trailing_whitespace_on_save;
         let name = self
             .active_tab()
             .map(|t| t.name.clone())
@@ -1467,6 +1622,19 @@ impl App {
         let Some(path) = path else {
             return;
         };
+        if trim_trailing {
+            let ended_newline = query.sql.ends_with('\n');
+            let mut trimmed: String = query
+                .sql
+                .lines()
+                .map(|line| line.trim_end_matches([' ', '\t']))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if ended_newline {
+                trimmed.push('\n');
+            }
+            query.sql = trimmed;
+        }
         match fs::write(&path, &query.sql) {
             Ok(()) => {
                 query.path = Some(path.clone());
@@ -1512,6 +1680,7 @@ impl App {
                     && matches!(i.results.get(&i.kind), Some(Load::Ready(_))),
                 online && i.kind == db::Inspection::Data,
             ),
+            Content::Console(_) => (false, false),
         };
         if !has_grid {
             return;
@@ -1530,7 +1699,7 @@ impl App {
         let ext = format.extension();
         let default_name = match &tab.content {
             Content::Object(i) => format!("{}.{ext}", i.object.name),
-            Content::Query(_) => format!("results.{ext}"),
+            Content::Query(_) | Content::Console(_) => format!("results.{ext}"),
         };
         let Some(path) = rfd::FileDialog::new()
             .add_filter(format.label(), &[ext])
@@ -1541,7 +1710,7 @@ impl App {
         };
         let table_name = match &tab.content {
             Content::Object(i) => Some(i.object.qualified()),
-            Content::Query(_) => None,
+            Content::Query(_) | Content::Console(_) => None,
         };
         let cfg = db::ExportOptions {
             format,
@@ -1590,6 +1759,7 @@ impl App {
                 Some(Load::Ready(grid)) => grid,
                 _ => return,
             },
+            Content::Console(_) => return,
         };
         match db::export_grid(grid, &path, &cfg) {
             Ok(rows) => self.notice(
@@ -1675,8 +1845,13 @@ impl App {
             self.notice(tr("Connect to MySQL to view this definition."), true);
             return;
         };
+        let object_schema = self.active_tab().and_then(|t| match &t.content {
+            Content::Object(inspector) => Some(inspector.object.schema.clone()),
+            _ => None,
+        });
         if object.schema.is_none() {
-            object.schema = session.default_schema.clone();
+            object.schema = object_schema.or_else(|| session.default_schema.clone());
+            object.fallback_all_schemas = true;
         }
         self.next_lookup += 1;
         let request = self.next_lookup;
@@ -2287,6 +2462,8 @@ impl App {
             Action::About => self.dialog = Some(Dialog::About),
             Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
             Action::QueryWith(profile, sql) => self.new_query(sql, Some(profile), None),
+            Action::OpenConsole(profile, schema) => self.open_console(profile, schema),
+            Action::ConsoleSubmit(tab) => self.console_submit(tab),
             Action::InsertSql(sql) => {
                 if let Some(query) = self.active_query() {
                     query.sql = sql;

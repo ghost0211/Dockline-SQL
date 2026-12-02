@@ -184,6 +184,17 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     ui.label(text(grid::row_summary(g), 11.5, palette().muted));
                                 }
                             }
+                            Content::Console(console) => {
+                                ui.label(text(
+                                    msg!(
+                                        "CLI · {} commands in history",
+                                        "命令行 · 已记录 {} 条历史命令",
+                                        console.history.len()
+                                    ),
+                                    11.5,
+                                    palette().muted,
+                                ));
+                            }
                         }
                     }
                 });
@@ -245,6 +256,21 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         &app.settings,
                     )
                 }
+                Content::Console(console) => {
+                    let profile = tab
+                        .profile
+                        .as_deref()
+                        .and_then(|id| app.profiles.iter().find(|p| p.id == id));
+                    super::console::show(
+                        ui,
+                        tab.id,
+                        console,
+                        profile,
+                        session,
+                        actions,
+                        &app.settings,
+                    );
+                }
             }
         });
 }
@@ -288,6 +314,7 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                             let symbol = match &tab.content {
                                 Content::Query(_) => Icon::Query,
                                 Content::Object(inspector) => object_icon(inspector.object.kind),
+                                Content::Console(_) => Icon::Terminal,
                             };
                             let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
                             let online = tab
@@ -623,6 +650,18 @@ fn query_view(
                 .clicked()
             {
                 editor::format(&ctx, tab, query, &connections.settings.editor);
+            }
+            if button(ui, Some(Icon::Uppercase), "", ButtonKind::Ghost)
+                .on_hover_text(tr("Ctrl+Shift+U · Convert selection or word to UPPERCASE"))
+                .clicked()
+            {
+                editor::transform_case(&ctx, tab, query, true);
+            }
+            if button(ui, Some(Icon::Lowercase), "", ButtonKind::Ghost)
+                .on_hover_text(tr("Ctrl+Shift+L · Convert selection or word to lowercase"))
+                .clicked()
+            {
+                editor::transform_case(&ctx, tab, query, false);
             }
             if button(ui, Some(Icon::Save), tr("Save SQL"), ButtonKind::Ghost)
                 .on_hover_text(tr("Ctrl+S · Save SQL file"))
@@ -1781,7 +1820,14 @@ fn inspector_view(
                         ));
                     });
                 }
-                editor::show_definition(ui, tab, definition.text(), &settings.editor);
+                editor::show_definition(
+                    ui,
+                    tab,
+                    definition.text(),
+                    Some(object.schema.as_str()),
+                    actions,
+                    &settings.editor,
+                );
             }
             Some(Load::Ready(grid)) => {
                 let page_size = inspector

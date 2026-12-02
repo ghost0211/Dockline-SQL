@@ -162,18 +162,40 @@ pub fn sync(ctx: &Context, accent: Accent) {
 }
 
 pub fn setup(ctx: &Context) {
+    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    let fonts = FONTS.get_or_init(build_fonts);
+    ctx.set_fonts(fonts.clone());
+}
+
+fn build_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     #[cfg(windows)]
     if let Some(windows) = std::env::var_os("WINDIR") {
         let folder = std::path::PathBuf::from(windows).join("Fonts");
-        for (name, file, family) in [
-            ("Segoe UI", "segoeui.ttf", FontFamily::Proportional),
-            ("Consolas", "consola.ttf", FontFamily::Monospace),
+        for (name, file, family, tweak) in [
+            (
+                "Segoe UI",
+                "segoeui.ttf",
+                FontFamily::Proportional,
+                egui::epaint::text::FontTweak::default(),
+            ),
+            (
+                "Consolas",
+                "consola.ttf",
+                FontFamily::Monospace,
+                // epaint places Consolas's entire line_gap at the bottom of the row; nudging down
+                // half the gap centers Latin glyphs in the line box and gives CJK headroom at top.
+                egui::epaint::text::FontTweak {
+                    scale: 1.0,
+                    y_offset_factor: 0.07,
+                    y_offset: 0.0,
+                },
+            ),
         ] {
             if let Ok(bytes) = std::fs::read(folder.join(file)) {
-                fonts
-                    .font_data
-                    .insert(name.into(), FontData::from_owned(bytes).into());
+                let mut data = FontData::from_owned(bytes);
+                data.tweak = tweak;
+                fonts.font_data.insert(name.into(), data.into());
                 fonts
                     .families
                     .entry(family)
@@ -185,16 +207,129 @@ pub fn setup(ctx: &Context) {
             .into_iter()
             .find_map(|file| std::fs::read(folder.join(file)).ok())
         {
-            fonts.font_data.insert(
-                "Chinese fallback".into(),
-                FontData::from_owned(bytes).into(),
-            );
-            for names in fonts.families.values_mut() {
-                names.insert(1, "Chinese fallback".into());
+            let shared: std::sync::Arc<[u8]> = bytes.into();
+            for (fallback_name, family) in [
+                ("Chinese proportional", FontFamily::Proportional),
+                ("Chinese monospace", FontFamily::Monospace),
+            ] {
+                let mut data = FontData::from_owned(shared.to_vec());
+                fonts
+                    .font_data
+                    .insert(fallback_name.into(), data.clone().into());
+                fonts
+                    .families
+                    .entry(family.clone())
+                    .or_default()
+                    .insert(1, fallback_name.into());
+
+                if let Some(tweak) = calibrate_cjk_tweak(&fonts, fallback_name, family) {
+                    data.tweak = tweak;
+                    fonts.font_data.insert(fallback_name.into(), data.into());
+                }
             }
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+#[cfg(windows)]
+type GlyphYBounds = (f32, Vec<(char, f32, f32)>);
+
+#[cfg(windows)]
+fn measure_glyph_y_bounds(
+    defs: &FontDefinitions,
+    family: FontFamily,
+    size: f32,
+    sample: &str,
+) -> Option<GlyphYBounds> {
+    let mut fonts = egui::epaint::text::Fonts::new(
+        2048,
+        egui::epaint::AlphaFromCoverage::default(),
+        defs.clone(),
+    );
+    let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+        sample.to_owned(),
+        FontId::new(size, family),
+        Color32::WHITE,
+    );
+    let row = galley.rows.first()?;
+    let mut out = Vec::with_capacity(row.glyphs.len());
+    for g in &row.glyphs {
+        let top = g.pos.y + g.uv_rect.offset.y;
+        let bottom = top + g.uv_rect.size.y;
+        if g.uv_rect.size.y > 0.0 {
+            out.push((g.chr, top, bottom));
+        }
+    }
+    Some((row.size.y, out))
+}
+
+#[cfg(windows)]
+fn calibrate_cjk_tweak(
+    defs: &FontDefinitions,
+    fallback_name: &str,
+    family: FontFamily,
+) -> Option<egui::epaint::text::FontTweak> {
+    const SAMPLE_SIZE: f32 = 64.0;
+    const SAMPLE: &str = "H0ae国测试【，";
+    let (_, bounds) = measure_glyph_y_bounds(defs, family.clone(), SAMPLE_SIZE, SAMPLE)?;
+    let avg_range = |chars: &[char], list: &[(char, f32, f32)]| -> Option<(f32, f32)> {
+        let matched: Vec<_> = list.iter().filter(|(c, _, _)| chars.contains(c)).collect();
+        if matched.is_empty() {
+            return None;
+        }
+        let n = matched.len() as f32;
+        let top = matched.iter().map(|(_, t, _)| *t).sum::<f32>() / n;
+        let bottom = matched.iter().map(|(_, _, b)| *b).sum::<f32>() / n;
+        Some((top, bottom))
+    };
+    let (cap_top, cap_bottom) = avg_range(&['H', '0'], &bounds)?;
+    let (cjk_top, cjk_bottom) = avg_range(&['国', '测'], &bounds)?;
+    let cap_h = (cap_bottom - cap_top).max(1.0);
+    let cjk_h = (cjk_bottom - cjk_top).max(1.0);
+
+    // Match CJK visual height harmoniously to Latin cap height so mixed lines read evenly.
+    let scale = if cjk_h > cap_h * 1.28 {
+        (cap_h * 1.26 / cjk_h).clamp(0.90, 1.0)
+    } else {
+        1.0
+    };
+
+    let mut scaled_defs = defs.clone();
+    if let Some(entry) = scaled_defs.font_data.get_mut(fallback_name) {
+        std::sync::Arc::make_mut(entry).tweak = egui::epaint::text::FontTweak {
+            scale,
+            y_offset_factor: 0.0,
+            y_offset: 0.0,
+        };
+    }
+    let (row_h, scaled_bounds) = measure_glyph_y_bounds(&scaled_defs, family, SAMPLE_SIZE, SAMPLE)?;
+    let (latin_top, latin_bottom) = avg_range(&['H', '0', 'a', 'e'], &scaled_bounds)?;
+    let (cjk_top, cjk_bottom) = avg_range(&['国', '测'], &scaled_bounds)?;
+    let latin_center = 0.5 * (latin_top + latin_bottom);
+    let cjk_center = 0.5 * (cjk_top + cjk_bottom);
+
+    let cjk_min_top = scaled_bounds
+        .iter()
+        .filter(|(c, _, _)| !c.is_ascii())
+        .map(|(_, t, _)| *t)
+        .fold(f32::INFINITY, f32::min);
+    let cjk_max_bottom = scaled_bounds
+        .iter()
+        .filter(|(c, _, _)| !c.is_ascii())
+        .map(|(_, _, b)| *b)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let margin = 6.0;
+    let min_shift = (margin - cjk_min_top).min(0.0);
+    let max_shift = (row_h - margin - cjk_max_bottom).max(0.0);
+    let shift = (latin_center - cjk_center).clamp(min_shift, max_shift);
+
+    Some(egui::epaint::text::FontTweak {
+        scale,
+        y_offset_factor: shift / (SAMPLE_SIZE * scale),
+        y_offset: 0.0,
+    })
 }
 
 pub fn frame(fill: Color32, x: i8, y: i8) -> Frame {
@@ -400,6 +535,9 @@ pub enum Icon {
     Shield,
     Sliders,
     Download,
+    Uppercase,
+    Lowercase,
+    Terminal,
 }
 
 impl Icon {
@@ -642,6 +780,33 @@ impl Icon {
                 path(&[(-3.2, -0.8), (0.0, 2.4), (3.2, -0.8)]);
                 path(&[(-5.2, 5.2), (5.2, 5.2)]);
             }
+            Self::Uppercase => {
+                painter.text(
+                    point(-2.6, 0.4),
+                    Align2::CENTER_CENTER,
+                    "A",
+                    FontId::proportional(size * 0.78),
+                    color,
+                );
+                path(&[(4.2, 4.2), (4.2, -4.0)]);
+                path(&[(2.1, -1.8), (4.2, -4.0), (6.3, -1.8)]);
+            }
+            Self::Lowercase => {
+                painter.text(
+                    point(-2.6, 0.2),
+                    Align2::CENTER_CENTER,
+                    "a",
+                    FontId::proportional(size * 0.8),
+                    color,
+                );
+                path(&[(4.2, -4.0), (4.2, 4.2)]);
+                path(&[(2.1, 2.0), (4.2, 4.2), (6.3, 2.0)]);
+            }
+            Self::Terminal => {
+                square(rect(-6.2, -5.0, 6.2, 5.0), 2);
+                path(&[(-3.6, -2.0), (-1.0, 0.2), (-3.6, 2.4)]);
+                path(&[(0.4, 2.4), (3.6, 2.4)]);
+            }
         }
     }
 }
@@ -711,4 +876,44 @@ pub fn empty(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
         palette().muted,
     );
     ui.allocate_space(rect.size());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cjk_and_latin_glyphs_align_vertically_without_clipping() {
+    let defs = build_fonts();
+    for family in [FontFamily::Monospace, FontFamily::Proportional] {
+        for size in [12.0_f32, 15.0, 22.0] {
+            let (row_h, bounds) = measure_glyph_y_bounds(
+                &defs,
+                family.clone(),
+                size,
+                "125 SELECT abc gyp_ 测试库 中文",
+            )
+            .expect("expected glyph bounds");
+            let avg_center = |pred: fn(char) -> bool| -> f32 {
+                let items: Vec<f32> = bounds
+                    .iter()
+                    .filter(|(c, _, _)| pred(*c))
+                    .map(|(_, t, b)| 0.5 * (t + b))
+                    .collect();
+                assert!(!items.is_empty());
+                items.iter().sum::<f32>() / items.len() as f32
+            };
+            let latin_c =
+                avg_center(|c| c.is_ascii_alphanumeric() && !matches!(c, 'g' | 'y' | 'p'));
+            let cjk_c = avg_center(|c| !c.is_ascii());
+            let max_diff = (size * 0.06).max(1.0);
+            assert!(
+                (latin_c - cjk_c).abs() <= max_diff,
+                "family={family:?} size={size}: latin_center={latin_c:.2} vs cjk_center={cjk_c:.2}, row_h={row_h:.2}"
+            );
+            for (c, top, bottom) in &bounds {
+                assert!(
+                    *top >= 0.0 && *bottom <= row_h,
+                    "glyph {c:?} clipped at size={size}: [{top:.2}, {bottom:.2}] vs [0, {row_h:.2}]"
+                );
+            }
+        }
+    }
 }
