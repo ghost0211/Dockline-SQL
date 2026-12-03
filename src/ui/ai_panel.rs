@@ -3,10 +3,11 @@ use super::{Action, App, Content, Load, editor, menu, style::*};
 use crate::{
     ai::{self, ChatMessage, ChatRole},
     db,
-    preferences::{AiEngine, LocalAgentKind},
+    preferences::{AiEngine, AiSettings, LocalAgentKind, ThinkingEffort},
 };
 use eframe::egui::*;
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool, mpsc},
 };
@@ -30,9 +31,25 @@ pub(super) struct AiPanelState {
     pub active_job: Option<ActiveAiJob>,
     pub error: Option<String>,
     pub last_sync_sig: u64,
+    pub model_catalogs: HashMap<String, ai::ModelCatalog>,
+    pub model_fetch_attempted: HashSet<String>,
+    pub model_fetch_key: Option<String>,
+    pub model_fetch_rx: Option<mpsc::Receiver<Result<ai::ModelCatalog, String>>>,
+    pub model_fetch_error: Option<String>,
+    pub model_search: String,
 }
 
 impl AiPanelState {
+    pub(super) fn current_catalog(&self, settings: &AiSettings) -> Option<&ai::ModelCatalog> {
+        let key = ai::backend_cache_key(settings);
+        self.model_catalogs.get(&key)
+    }
+
+    pub(super) fn is_fetching_models(&self, settings: &AiSettings) -> bool {
+        let key = ai::backend_cache_key(settings);
+        self.model_fetch_rx.is_some() && self.model_fetch_key.as_deref() == Some(key.as_str())
+    }
+
     pub(super) fn target_tab_id(&self, app: &App) -> Option<u64> {
         if let Some(locked) = self.lock_tab
             && app
@@ -613,19 +630,342 @@ pub(super) fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                     }
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let engine_hint = match app.settings.ai.engine {
-                            AiEngine::DirectApi => app.settings.ai.model.clone(),
-                            AiEngine::LocalAgent => {
-                                let name = app.settings.ai.agent_kind.label();
-                                if app.settings.ai.agent_allow_file_edit {
-                                    msg!("{name} · File edit on", "{name} · 允许改文件")
-                                } else {
-                                    name.to_owned()
+                    // Model & Thinking Effort selectors directly below the input box
+                    let current_model_id = match app.settings.ai.engine {
+                        AiEngine::DirectApi => app.settings.ai.model.clone(),
+                        AiEngine::LocalAgent => app.settings.ai.agent_model.clone(),
+                    };
+                    let catalog_snapshot = app.ai_panel.current_catalog(&app.settings.ai).cloned();
+                    let fetching_models = app.ai_panel.is_fetching_models(&app.settings.ai);
+                    let active_model_info = catalog_snapshot
+                        .as_ref()
+                        .and_then(|c| c.find_model(&current_model_id))
+                        .cloned();
+                    let model_btn_label = if let Some(info) = &active_model_info {
+                        if current_model_id.trim().is_empty() {
+                            msg!("Default ({})", "默认 ({})", info.short_label())
+                        } else {
+                            info.short_label().to_owned()
+                        }
+                    } else if !current_model_id.trim().is_empty() {
+                        current_model_id.clone()
+                    } else if let Some(def) = catalog_snapshot
+                        .as_ref()
+                        .and_then(|c| c.default_model.as_deref())
+                    {
+                        msg!("Default ({def})", "默认 ({def})")
+                    } else {
+                        tr("Default model").to_owned()
+                    };
+                    let model_btn_short: String = if model_btn_label.chars().count() > 22 {
+                        format!("{}…", model_btn_label.chars().take(21).collect::<String>())
+                    } else {
+                        model_btn_label.clone()
+                    };
+                    let model_hover = if let Some(info) = &active_model_info {
+                        let mut lines = vec![format!("{} ({})", info.short_label(), info.id)];
+                        let meta = info.metadata_line();
+                        if !meta.is_empty() {
+                            lines.push(meta);
+                        }
+                        if !info.description.is_empty() && info.description != info.display_name {
+                            lines.push(info.description.clone());
+                        }
+                        if !info.supported_efforts.is_empty() {
+                            let lv: Vec<&str> = info
+                                .supported_efforts
+                                .iter()
+                                .map(|e| tr(e.short_label()))
+                                .collect();
+                            lines.push(msg!(
+                                "Thinking tiers: {}",
+                                "支持思考档位：{}",
+                                lv.join(" / ")
+                            ));
+                        }
+                        lines.join("\n")
+                    } else {
+                        msg!(
+                            "Model: {}\nClick to choose from auto-fetched models",
+                            "当前模型：{}\n点击从自动获取的模型列表中切换",
+                            model_btn_label
+                        )
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let menu_resp = ui.menu_button(
+                            text(
+                                msg!("Model: {model_btn_short}", "模型: {model_btn_short}"),
+                                11.5,
+                                palette().ink,
+                            ),
+                            |ui| {
+                                ui.set_min_width(276.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut app.ai_panel.model_search)
+                                            .desired_width(208.0)
+                                            .hint_text(tr("Filter models…")),
+                                    );
+                                    if button(ui, Some(Icon::Refresh), "", ButtonKind::Ghost)
+                                        .on_hover_text(tr("Refresh model list"))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::AiRefreshModels);
+                                    }
+                                });
+                                ui.separator();
+                                if app.settings.ai.engine == AiEngine::LocalAgent {
+                                    let def_label = catalog_snapshot
+                                        .as_ref()
+                                        .and_then(|c| c.default_model.as_deref())
+                                        .map_or_else(
+                                            || tr("Use agent default").to_owned(),
+                                            |d| msg!("Use agent default ({d})", "使用 Agent 默认 ({d})"),
+                                        );
+                                    if ui
+                                        .selectable_label(
+                                            current_model_id.trim().is_empty(),
+                                            def_label,
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::AiSelectModel(String::new()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                 }
+                                if fetching_models {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(text(
+                                            tr("Fetching models…"),
+                                            11.5,
+                                            palette().muted,
+                                        ));
+                                    });
+                                } else if let Some(catalog) = &catalog_snapshot {
+                                    let needle = app.ai_panel.model_search.trim().to_ascii_lowercase();
+                                    let matched: Vec<&ai::ModelInfo> = catalog
+                                        .models
+                                        .iter()
+                                        .filter(|m| {
+                                            needle.is_empty()
+                                                || m.id.to_ascii_lowercase().contains(&needle)
+                                                || m.display_name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&needle)
+                                                || m.provider.to_ascii_lowercase().contains(&needle)
+                                        })
+                                        .collect();
+                                    if matched.is_empty() {
+                                        ui.label(text(
+                                            tr("No matching models"),
+                                            11.5,
+                                            palette().muted,
+                                        ));
+                                    } else {
+                                        ScrollArea::vertical()
+                                            .id_salt("ai_panel_model_picker_scroll")
+                                            .max_height(260.0)
+                                            .show(ui, |ui| {
+                                                for m in matched {
+                                                    let selected =
+                                                        current_model_id.eq_ignore_ascii_case(&m.id);
+                                                    let meta = m.metadata_line();
+                                                    let resp = frame(
+                                                        if selected {
+                                                            palette().selection
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        },
+                                                        6,
+                                                        4,
+                                                    )
+                                                    .corner_radius(4)
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                                            ui.label(
+                                                                text(
+                                                                    m.short_label(),
+                                                                    12.0,
+                                                                    if selected {
+                                                                        palette().accent
+                                                                    } else {
+                                                                        palette().ink
+                                                                    },
+                                                                )
+                                                                .strong(),
+                                                            );
+                                                            let sub = if meta.is_empty() {
+                                                                m.id.clone()
+                                                            } else {
+                                                                meta
+                                                            };
+                                                            ui.label(text(
+                                                                sub,
+                                                                10.5,
+                                                                palette().muted,
+                                                            ));
+                                                        });
+                                                    })
+                                                    .response
+                                                    .interact(Sense::click())
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                    let resp = if m.description.is_empty() {
+                                                        resp.on_hover_text(&m.id)
+                                                    } else {
+                                                        resp.on_hover_text(format!(
+                                                            "{}\n{}",
+                                                            m.id, m.description
+                                                        ))
+                                                    };
+                                                    if resp.clicked() {
+                                                        actions.push(Action::AiSelectModel(
+                                                            m.id.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    if !catalog.source.is_empty() {
+                                        ui.separator();
+                                        ui.label(text(
+                                            msg!(
+                                                "{} models · {}",
+                                                "共 {} 个模型 · {}",
+                                                catalog.models.len(),
+                                                catalog.source
+                                            ),
+                                            10.5,
+                                            palette().muted,
+                                        ));
+                                    }
+                                } else {
+                                    if let Some(err) = &app.ai_panel.model_fetch_error {
+                                        ui.add(
+                                            Label::new(text(err, 11.0, palette().error)).wrap(),
+                                        );
+                                    } else {
+                                        ui.label(text(
+                                            tr("Model list not loaded yet"),
+                                            11.5,
+                                            palette().muted,
+                                        ));
+                                    }
+                                    if button(
+                                        ui,
+                                        Some(Icon::Refresh),
+                                        tr("Fetch models"),
+                                        ButtonKind::Outline,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::AiRefreshModels);
+                                    }
+                                }
+                            },
+                        );
+                        menu_resp.response.on_hover_text(model_hover);
+
+                        if fetching_models {
+                            ui.spinner();
+                        }
+
+                        // Thinking Effort selector
+                        let effort_choices = ai::effort_options_for(
+                            &app.settings.ai,
+                            active_model_info.as_ref(),
+                        );
+                        let current_effort = app.settings.ai.thinking_effort;
+                        let effort_text = msg!(
+                            "Think: {}",
+                            "思考: {}",
+                            tr(current_effort.short_label())
+                        );
+                        let effort_tip = if current_effort == ThinkingEffort::Auto {
+                            let def = active_model_info
+                                .as_ref()
+                                .and_then(|m| m.default_effort)
+                                .or_else(|| catalog_snapshot.as_ref().and_then(|c| c.default_effort));
+                            if let Some(d) = def {
+                                msg!(
+                                    "Thinking effort: Auto (model default: {})",
+                                    "思考档位：自动（模型默认：{}）",
+                                    tr(d.short_label())
+                                )
+                            } else {
+                                tr("Thinking effort: Auto (use model / agent default)").to_owned()
                             }
+                        } else {
+                            msg!(
+                                "Thinking effort: {}",
+                                "当前思考档位：{}",
+                                tr(current_effort.label())
+                            )
                         };
-                        ui.add(Label::new(text(engine_hint, 11.0, palette().muted)).truncate());
+                        let mut picked_effort = current_effort;
+                        ComboBox::from_id_salt("ai_panel_thinking_effort")
+                            .width(96.0)
+                            .selected_text(text(effort_text, 11.5, palette().ink))
+                            .show_ui(ui, |ui| {
+                                for option in effort_choices {
+                                    if ui
+                                        .selectable_value(
+                                            &mut picked_effort,
+                                            option,
+                                            tr(option.label()),
+                                        )
+                                        .clicked()
+                                        && option != current_effort
+                                    {
+                                        actions.push(Action::AiSelectThinking(option));
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(effort_tip);
+                    });
+
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let meta_hint = if let Some(info) = &active_model_info {
+                            let line = info.metadata_line();
+                            if app.settings.ai.engine == AiEngine::LocalAgent
+                                && app.settings.ai.agent_allow_file_edit
+                            {
+                                if line.is_empty() {
+                                    tr("File edit on").to_owned()
+                                } else {
+                                    msg!("{line} · File edit on", "{line} · 允许改文件")
+                                }
+                            } else {
+                                line
+                            }
+                        } else if let Some(err) = &app.ai_panel.model_fetch_error {
+                            msg!("Model list: {err}", "模型列表：{err}")
+                        } else if app.settings.ai.engine == AiEngine::LocalAgent
+                            && app.settings.ai.agent_allow_file_edit
+                        {
+                            tr("File edit on").to_owned()
+                        } else {
+                            String::new()
+                        };
+                        if !meta_hint.is_empty() {
+                            let color = if active_model_info.is_none()
+                                && app.ai_panel.model_fetch_error.is_some()
+                            {
+                                palette().warn
+                            } else {
+                                palette().muted
+                            };
+                            ui.add(Label::new(text(&meta_hint, 10.5, color)).truncate())
+                                .on_hover_text(&meta_hint);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if is_running {
                                 if button(ui, Some(Icon::Stop), tr("Stop"), ButtonKind::Outline)

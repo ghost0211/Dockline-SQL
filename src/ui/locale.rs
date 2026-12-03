@@ -1260,6 +1260,39 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "Active context manifest:" => "活动上下文清单：",
         "Copy path" => "复制路径",
+        "Re-detect" => "重新检测",
+        "Auto-detect models from the local CLI agent, or type a custom model ID" => {
+            "自动从本地 CLI Agent 读取可用模型与规格，也可手动输入模型 ID"
+        }
+        "Auto-fetch models via GET /models, or type a custom model ID" => {
+            "自动通过 GET /models 拉取可用模型与信息，也可手动输入模型 ID"
+        }
+        "Control reasoning / thinking depth (also switchable below the AI input box)" => {
+            "控制模型推理思考深度（在 AI 对话输入框下方也可随时切换）"
+        }
+        "Default model" => "默认模型",
+        "Fetch models" => "获取模型列表",
+        "Fetching available models…" => "正在自动获取模型列表…",
+        "Fetching models…" => "正在加载模型…",
+        "File edit on" => "允许改文件",
+        "Filter models…" => "搜索筛选模型…",
+        "Model list not loaded yet" => "尚未加载模型列表",
+        "No matching models" => "没有匹配的模型",
+        "Refresh model list" => "刷新模型列表",
+        "Select model…" => "选择模型…",
+        "Thinking effort" => "思考档位",
+        "Thinking effort: Auto (use model / agent default)" => {
+            "思考档位：自动（使用模型或 Agent 默认档位）"
+        }
+        "Auto (default)" => "自动（默认）",
+        "Auto" => "自动",
+        "Off" => "关闭",
+        "Minimal" => "极低",
+        "Low" => "低",
+        "Medium" => "中",
+        "High" => "高",
+        "XHigh" => "极高",
+        "Max" => "最大",
         _ => text,
     }
 }

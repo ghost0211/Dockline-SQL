@@ -385,6 +385,121 @@ impl LocalAgentKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingEffort {
+    #[default]
+    Auto,
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ThinkingEffort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (default)",
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn parse_level(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "off" | "none" | "disabled" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::XHigh),
+            "max" | "maximum" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn cli_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Off => Some("off"),
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    pub fn agy_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Auto | Self::Off => None,
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    pub fn codex_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Off => Some("none"),
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    pub fn openai_reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Auto | Self::Off => None,
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh | Self::Max => Some("xhigh"),
+        }
+    }
+
+    pub fn anthropic_budget_tokens(self) -> Option<u32> {
+        match self {
+            Self::Auto | Self::Off => None,
+            Self::Minimal => Some(1024),
+            Self::Low => Some(2048),
+            Self::Medium => Some(8192),
+            Self::High => Some(16384),
+            Self::XHigh => Some(24576),
+            Self::Max => Some(32768),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct AiSettings {
@@ -395,6 +510,7 @@ pub struct AiSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_credential_id: Option<String>,
     pub temperature: f32,
+    pub thinking_effort: ThinkingEffort,
     pub system_prompt: String,
     pub agent_kind: LocalAgentKind,
     pub agent_custom_path: String,
@@ -416,6 +532,7 @@ impl Default for AiSettings {
             model: "gpt-4o-mini".into(),
             api_key_credential_id: None,
             temperature: 0.2,
+            thinking_effort: ThinkingEffort::Auto,
             system_prompt: String::new(),
             agent_kind: LocalAgentKind::Agy,
             agent_custom_path: String::new(),

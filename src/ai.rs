@@ -1,5 +1,5 @@
 use crate::{
-    preferences::{AiEngine, AiSettings, ApiProtocol, LocalAgentKind},
+    preferences::{AiEngine, AiSettings, ApiProtocol, LocalAgentKind, ThinkingEffort},
     profiles,
 };
 use eframe::egui::Context;
@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -127,6 +127,849 @@ pub struct DetectedAgent {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub provider: String,
+    pub description: String,
+    pub context_window: Option<String>,
+    pub max_output: Option<String>,
+    pub supports_thinking: bool,
+    pub supported_efforts: Vec<ThinkingEffort>,
+    pub default_effort: Option<ThinkingEffort>,
+    pub supports_images: bool,
+}
+
+impl ModelInfo {
+    pub fn short_label(&self) -> &str {
+        if self.display_name.trim().is_empty() {
+            &self.id
+        } else {
+            &self.display_name
+        }
+    }
+
+    pub fn metadata_line(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.provider.is_empty() {
+            parts.push(self.provider.clone());
+        }
+        if let Some(ctx) = &self.context_window {
+            parts.push(format!("{ctx} ctx"));
+        }
+        if let Some(out) = &self.max_output {
+            parts.push(format!("{out} out"));
+        }
+        if self.supports_thinking {
+            parts.push("thinking".to_owned());
+        }
+        if self.supports_images {
+            parts.push("vision".to_owned());
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelCatalog {
+    pub models: Vec<ModelInfo>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<ThinkingEffort>,
+    pub source: String,
+}
+
+impl ModelCatalog {
+    pub fn find_model(&self, id: &str) -> Option<&ModelInfo> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return self
+                .default_model
+                .as_deref()
+                .and_then(|d| self.models.iter().find(|m| m.id.eq_ignore_ascii_case(d)));
+        }
+        self.models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                // Allow matching suffix when provider prefix was omitted (e.g. Pi defaultModel).
+                self.models.iter().find(|m| {
+                    m.id.ends_with(&format!("/{trimmed}"))
+                        || m.display_name.eq_ignore_ascii_case(trimmed)
+                })
+            })
+    }
+}
+
+pub fn backend_cache_key(settings: &AiSettings) -> String {
+    match settings.engine {
+        AiEngine::DirectApi => format!(
+            "api:{:?}:{}:{}",
+            settings.protocol,
+            settings.base_url.trim().trim_end_matches('/'),
+            settings.api_key_credential_id.as_deref().unwrap_or("")
+        ),
+        AiEngine::LocalAgent => format!(
+            "agent:{:?}:{}",
+            settings.agent_kind,
+            settings.agent_custom_path.trim()
+        ),
+    }
+}
+
+pub fn effort_options_for(settings: &AiSettings, model: Option<&ModelInfo>) -> Vec<ThinkingEffort> {
+    let mut out = vec![ThinkingEffort::Auto];
+    if let Some(info) = model
+        && !info.supported_efforts.is_empty()
+    {
+        for &e in &info.supported_efforts {
+            if e != ThinkingEffort::Auto && !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        return out;
+    }
+    let defaults: &[ThinkingEffort] = match settings.engine {
+        AiEngine::DirectApi => match settings.protocol {
+            ApiProtocol::OpenAiCompatible => &[
+                ThinkingEffort::Off,
+                ThinkingEffort::Minimal,
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+            ],
+            ApiProtocol::Anthropic => &[
+                ThinkingEffort::Off,
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::Max,
+            ],
+        },
+        AiEngine::LocalAgent => match settings.agent_kind {
+            LocalAgentKind::Agy => &[
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+                ThinkingEffort::Max,
+            ],
+            LocalAgentKind::Codex => &[
+                ThinkingEffort::Off,
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+                ThinkingEffort::Max,
+            ],
+            LocalAgentKind::Pi => &[
+                ThinkingEffort::Off,
+                ThinkingEffort::Minimal,
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+                ThinkingEffort::Max,
+            ],
+        },
+    };
+    out.extend_from_slice(defaults);
+    out
+}
+
+pub fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}K", k.round() as u64)
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn fetch_models_async(
+    ctx: Context,
+    settings: AiSettings,
+    api_key: String,
+) -> Receiver<Result<ModelCatalog, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = match settings.engine {
+            AiEngine::DirectApi => fetch_direct_api_models(&settings, &api_key),
+            AiEngine::LocalAgent => fetch_local_agent_models(&settings),
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn fetch_direct_api_models(settings: &AiSettings, api_key: &str) -> Result<ModelCatalog, String> {
+    let base = settings.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("Base URL cannot be empty.".into());
+    }
+    let root = base
+        .strip_suffix("/chat/completions")
+        .or_else(|| base.strip_suffix("/messages"))
+        .unwrap_or(base);
+    let models_url = if root.ends_with("/models") {
+        root.to_owned()
+    } else {
+        format!("{root}/models")
+    };
+    let headers: Vec<(&str, String)> = match settings.protocol {
+        ApiProtocol::OpenAiCompatible => {
+            let mut h = vec![("Accept", "application/json".to_owned())];
+            if !api_key.trim().is_empty() {
+                h.push(("Authorization", format!("Bearer {}", api_key.trim())));
+            }
+            h
+        }
+        ApiProtocol::Anthropic => vec![
+            ("Accept", "application/json".to_owned()),
+            ("x-api-key", api_key.trim().to_owned()),
+            ("anthropic-version", "2023-06-01".to_owned()),
+        ],
+    };
+
+    let primary = http_get_bytes(&models_url, &headers);
+    match primary {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let mut catalog = parse_api_models_json(&text, settings.protocol)?;
+            catalog.source = models_url;
+            Ok(catalog)
+        }
+        Err(primary_err) => {
+            // Fallback for local Ollama servers (/api/tags)
+            if settings.protocol == ApiProtocol::OpenAiCompatible
+                && (root.contains("127.0.0.1") || root.contains("localhost"))
+            {
+                let ollama_origin = root.strip_suffix("/v1").unwrap_or(root);
+                let tags_url = format!("{ollama_origin}/api/tags");
+                if let Ok(bytes) =
+                    http_get_bytes(&tags_url, &[("Accept", "application/json".into())])
+                    && let Ok(mut catalog) =
+                        parse_ollama_tags_json(&String::from_utf8_lossy(&bytes))
+                {
+                    catalog.source = tags_url;
+                    return Ok(catalog);
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+fn infer_api_model_thinking(id: &str, protocol: ApiProtocol) -> (bool, Vec<ThinkingEffort>) {
+    let lower = id.to_ascii_lowercase();
+    match protocol {
+        ApiProtocol::Anthropic => {
+            let supports = lower.contains("claude-3-7")
+                || lower.contains("claude-3.7")
+                || lower.contains("claude-4")
+                || lower.contains("claude-5")
+                || lower.contains("sonnet-4")
+                || lower.contains("opus-4")
+                || lower.contains("sonnet-5")
+                || lower.contains("opus-5");
+            if supports {
+                (
+                    true,
+                    vec![
+                        ThinkingEffort::Off,
+                        ThinkingEffort::Low,
+                        ThinkingEffort::Medium,
+                        ThinkingEffort::High,
+                        ThinkingEffort::Max,
+                    ],
+                )
+            } else {
+                (false, vec![ThinkingEffort::Off])
+            }
+        }
+        ApiProtocol::OpenAiCompatible => {
+            let supports = lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.contains("/o1")
+                || lower.contains("/o3")
+                || lower.contains("/o4")
+                || lower.contains("gpt-5")
+                || lower.contains("gpt-6")
+                || lower.contains("reasoner")
+                || lower.contains("thinking")
+                || lower.contains("deepseek-r")
+                || lower.contains("deepseek-v4")
+                || lower.contains("qwq")
+                || lower.contains("qwen3")
+                || lower.contains("gemini-2.5")
+                || lower.contains("gemini-3")
+                || lower.contains("gemini-4")
+                || lower.contains("claude-3.7")
+                || lower.contains("claude-4")
+                || lower.contains("claude-5")
+                || lower.contains("glm-4.5")
+                || lower.contains("glm-5");
+            if supports {
+                (
+                    true,
+                    vec![
+                        ThinkingEffort::Off,
+                        ThinkingEffort::Minimal,
+                        ThinkingEffort::Low,
+                        ThinkingEffort::Medium,
+                        ThinkingEffort::High,
+                        ThinkingEffort::XHigh,
+                    ],
+                )
+            } else {
+                (false, vec![ThinkingEffort::Off])
+            }
+        }
+    }
+}
+
+pub fn parse_api_models_json(body: &str, protocol: ApiProtocol) -> Result<ModelCatalog, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid /models JSON: {e}"))?;
+    let arr = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("models").and_then(|v| v.as_array()))
+        .or_else(|| val.as_array())
+        .ok_or_else(|| "API response does not contain a model list.".to_owned())?;
+
+    let mut models = Vec::new();
+    for item in arr {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("slug"))
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let provider = item
+            .get("owned_by")
+            .or_else(|| item.get("provider"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let ctx_num = item
+            .get("context_window")
+            .or_else(|| item.get("context_length"))
+            .or_else(|| item.get("max_context_length"))
+            .or_else(|| item.get("max_input_tokens"))
+            .or_else(|| {
+                item.get("top_provider")
+                    .and_then(|t| t.get("context_length"))
+            })
+            .and_then(|v| v.as_u64());
+        let out_num = item
+            .get("max_output_tokens")
+            .or_else(|| item.get("max_completion_tokens"))
+            .or_else(|| item.get("max_tokens"))
+            .or_else(|| {
+                item.get("top_provider")
+                    .and_then(|t| t.get("max_completion_tokens"))
+            })
+            .and_then(|v| v.as_u64());
+
+        let mut supported_efforts = Vec::new();
+        if let Some(levels) = item
+            .get("supported_reasoning_levels")
+            .and_then(|v| v.as_array())
+        {
+            for lv in levels {
+                let raw = lv
+                    .as_str()
+                    .or_else(|| lv.get("effort").and_then(|e| e.as_str()));
+                if let Some(eff) = raw.and_then(ThinkingEffort::parse_level)
+                    && !supported_efforts.contains(&eff)
+                {
+                    supported_efforts.push(eff);
+                }
+            }
+        }
+        let (supports_thinking, supported_efforts) = if !supported_efforts.is_empty() {
+            let has_think = supported_efforts.iter().any(|&e| e != ThinkingEffort::Off);
+            (has_think, supported_efforts)
+        } else {
+            infer_api_model_thinking(id, protocol)
+        };
+        let default_effort = item
+            .get("default_reasoning_level")
+            .and_then(|v| v.as_str())
+            .and_then(ThinkingEffort::parse_level);
+        let supports_images = item
+            .get("input_modalities")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+            });
+
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            display_name,
+            provider,
+            description,
+            context_window: ctx_num.map(format_token_count),
+            max_output: out_num.map(format_token_count),
+            supports_thinking,
+            supported_efforts,
+            default_effort,
+            supports_images,
+        });
+    }
+
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
+    Ok(ModelCatalog {
+        models,
+        default_model: None,
+        default_effort: None,
+        source: String::new(),
+    })
+}
+
+pub fn parse_ollama_tags_json(body: &str) -> Result<ModelCatalog, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid Ollama /api/tags JSON: {e}"))?;
+    let arr = val
+        .get("models")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Ollama response missing models array.".to_owned())?;
+    let mut models = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let details = item.get("details");
+        let family = details
+            .and_then(|d| d.get("family"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("ollama");
+        let param_size = details
+            .and_then(|d| d.get("parameter_size"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let (supports_thinking, supported_efforts) =
+            infer_api_model_thinking(name, ApiProtocol::OpenAiCompatible);
+        models.push(ModelInfo {
+            id: name.to_owned(),
+            display_name: name.to_owned(),
+            provider: family.to_owned(),
+            description: param_size.to_owned(),
+            context_window: None,
+            max_output: None,
+            supports_thinking,
+            supported_efforts,
+            default_effort: None,
+            supports_images: false,
+        });
+    }
+    Ok(ModelCatalog {
+        models,
+        default_model: None,
+        default_effort: None,
+        source: String::new(),
+    })
+}
+
+fn fetch_local_agent_models(settings: &AiSettings) -> Result<ModelCatalog, String> {
+    match settings.agent_kind {
+        LocalAgentKind::Codex => fetch_codex_models(),
+        LocalAgentKind::Agy => fetch_agy_models(settings),
+        LocalAgentKind::Pi => fetch_pi_models(settings),
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(std::env::home_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::home_dir()
+    }
+}
+
+fn parse_top_level_toml_string(toml: &str, key: &str) -> Option<String> {
+    for raw in toml.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            let val = v.split('#').next().unwrap_or("").trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn fetch_codex_models() -> Result<ModelCatalog, String> {
+    let home = home_dir().ok_or_else(|| "Could not determine user home directory.".to_owned())?;
+    let codex_dir = home.join(".codex");
+    let config_toml = fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+    let default_model = parse_top_level_toml_string(&config_toml, "model");
+    let default_effort = parse_top_level_toml_string(&config_toml, "model_reasoning_effort")
+        .and_then(|s| ThinkingEffort::parse_level(&s));
+
+    let cache_path = codex_dir.join("models_cache.json");
+    if let Ok(raw) = fs::read_to_string(&cache_path) {
+        let mut catalog = parse_codex_models_cache_json(&raw)?;
+        catalog.default_model = default_model;
+        catalog.default_effort = default_effort;
+        catalog.source = cache_path.display().to_string();
+        return Ok(catalog);
+    }
+
+    if let Some(model_id) = default_model.clone() {
+        return Ok(ModelCatalog {
+            models: vec![ModelInfo {
+                id: model_id.clone(),
+                display_name: model_id,
+                provider: "codex".into(),
+                description: String::new(),
+                context_window: None,
+                max_output: None,
+                supports_thinking: true,
+                supported_efforts: vec![
+                    ThinkingEffort::Low,
+                    ThinkingEffort::Medium,
+                    ThinkingEffort::High,
+                    ThinkingEffort::XHigh,
+                    ThinkingEffort::Max,
+                ],
+                default_effort,
+                supports_images: true,
+            }],
+            default_model,
+            default_effort,
+            source: codex_dir.join("config.toml").display().to_string(),
+        });
+    }
+
+    Err("Codex models_cache.json not found. Run `codex` once to populate the model cache.".into())
+}
+
+pub fn parse_codex_models_cache_json(raw: &str) -> Result<ModelCatalog, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid Codex models_cache.json: {e}"))?;
+    let arr = val
+        .get("models")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Codex models_cache.json missing models array.".to_owned())?;
+
+    let mut models = Vec::new();
+    for item in arr {
+        if item.get("visibility").and_then(|v| v.as_str()) == Some("hide") {
+            continue;
+        }
+        let Some(slug) = item.get("slug").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let display_name = item
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(slug)
+            .to_owned();
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let provider = slug
+            .split_once('/')
+            .map_or_else(|| "codex".to_owned(), |(p, _)| p.to_owned());
+        let ctx_num = item
+            .get("context_window")
+            .or_else(|| item.get("max_context_window"))
+            .and_then(|v| v.as_u64());
+        let default_effort = item
+            .get("default_reasoning_level")
+            .and_then(|v| v.as_str())
+            .and_then(ThinkingEffort::parse_level);
+        let mut supported_efforts = Vec::new();
+        if let Some(levels) = item
+            .get("supported_reasoning_levels")
+            .and_then(|v| v.as_array())
+        {
+            for lv in levels {
+                if let Some(eff_str) = lv.get("effort").and_then(|v| v.as_str())
+                    && let Some(eff) = ThinkingEffort::parse_level(eff_str)
+                    && !supported_efforts.contains(&eff)
+                {
+                    supported_efforts.push(eff);
+                }
+            }
+        }
+        let supports_thinking = supported_efforts.iter().any(|&e| e != ThinkingEffort::Off);
+        let supports_images = item
+            .get("input_modalities")
+            .and_then(|v| v.as_array())
+            .is_some_and(|mods| {
+                mods.iter()
+                    .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+            });
+        models.push(ModelInfo {
+            id: slug.to_owned(),
+            display_name,
+            provider,
+            description,
+            context_window: ctx_num.map(format_token_count),
+            max_output: None,
+            supports_thinking,
+            supported_efforts,
+            default_effort,
+            supports_images,
+        });
+    }
+
+    Ok(ModelCatalog {
+        models,
+        default_model: None,
+        default_effort: None,
+        source: String::new(),
+    })
+}
+
+fn fetch_agy_models(settings: &AiSettings) -> Result<ModelCatalog, String> {
+    let bin = resolve_agent_binary(LocalAgentKind::Agy, &settings.agent_custom_path)
+        .ok_or_else(|| "Could not find AGY CLI executable.".to_owned())?;
+    let mut cmd = build_cli_command(&bin);
+    cmd.arg("models");
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run agy models: {e}"))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut catalog = parse_agy_models_output(&combined)?;
+    catalog.source = "agy models".into();
+    Ok(catalog)
+}
+
+pub fn parse_agy_models_output(output: &str) -> Result<ModelCatalog, String> {
+    let mut models = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("Fetching ")
+            || line.starts_with("Usage:")
+            || line.starts_with("Warning:")
+        {
+            continue;
+        }
+        let Some((id, label)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let label = label.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let default_effort = if id.ends_with("-xhigh") {
+            Some(ThinkingEffort::XHigh)
+        } else if id.ends_with("-high") {
+            Some(ThinkingEffort::High)
+        } else if id.ends_with("-medium") {
+            Some(ThinkingEffort::Medium)
+        } else if id.ends_with("-low") {
+            Some(ThinkingEffort::Low)
+        } else {
+            None
+        };
+        let provider = if id.starts_with("gemini") {
+            "Google"
+        } else if id.starts_with("claude") {
+            "Anthropic"
+        } else {
+            "AGY"
+        };
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            display_name: if label.is_empty() {
+                id.to_owned()
+            } else {
+                label.to_owned()
+            },
+            provider: provider.to_owned(),
+            description: String::new(),
+            context_window: None,
+            max_output: None,
+            supports_thinking: true,
+            supported_efforts: vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+                ThinkingEffort::Max,
+            ],
+            default_effort,
+            supports_images: true,
+        });
+    }
+    if models.is_empty() {
+        return Err("No models returned by `agy models`.".into());
+    }
+    Ok(ModelCatalog {
+        models,
+        default_model: None,
+        default_effort: None,
+        source: String::new(),
+    })
+}
+
+fn fetch_pi_models(settings: &AiSettings) -> Result<ModelCatalog, String> {
+    let bin = resolve_agent_binary(LocalAgentKind::Pi, &settings.agent_custom_path)
+        .ok_or_else(|| "Could not find Pi CLI executable.".to_owned())?;
+    let mut cmd = build_cli_command(&bin);
+    cmd.arg("--list-models");
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run pi --list-models: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut catalog = parse_pi_models_output(&stdout)?;
+    if let Some(home) = home_dir()
+        && let Ok(raw) = fs::read_to_string(home.join(".pi").join("agent").join("settings.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let def_prov = val.get("defaultProvider").and_then(|v| v.as_str());
+        let def_model = val.get("defaultModel").and_then(|v| v.as_str());
+        catalog.default_model = match (def_prov, def_model) {
+            (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => Some(format!("{p}/{m}")),
+            (_, Some(m)) if !m.is_empty() => Some(m.to_owned()),
+            _ => None,
+        };
+        catalog.default_effort = val
+            .get("defaultThinkingLevel")
+            .and_then(|v| v.as_str())
+            .and_then(ThinkingEffort::parse_level);
+    }
+    catalog.source = "pi --list-models".into();
+    Ok(catalog)
+}
+
+pub fn parse_pi_models_output(output: &str) -> Result<ModelCatalog, String> {
+    let mut models = Vec::new();
+    let mut seen_header = false;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Warning:") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if !seen_header {
+            if cols.len() >= 5
+                && cols[0].eq_ignore_ascii_case("provider")
+                && cols[1].eq_ignore_ascii_case("model")
+            {
+                seen_header = true;
+            }
+            continue;
+        }
+        if cols.len() < 6 {
+            continue;
+        }
+        let provider = cols[0];
+        let images = cols[cols.len() - 1];
+        let thinking = cols[cols.len() - 2];
+        let max_out = cols[cols.len() - 3];
+        let context = cols[cols.len() - 4];
+        let model_name = cols[1..cols.len() - 4].join(" ");
+        if model_name.is_empty() {
+            continue;
+        }
+        let full_id = format!("{provider}/{model_name}");
+        let supports_thinking = thinking.eq_ignore_ascii_case("yes");
+        let supports_images = images.eq_ignore_ascii_case("yes");
+        let supported_efforts = if supports_thinking {
+            vec![
+                ThinkingEffort::Off,
+                ThinkingEffort::Minimal,
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::XHigh,
+                ThinkingEffort::Max,
+            ]
+        } else {
+            vec![ThinkingEffort::Off]
+        };
+        models.push(ModelInfo {
+            id: full_id,
+            display_name: model_name,
+            provider: provider.to_owned(),
+            description: String::new(),
+            context_window: Some(context.to_owned()),
+            max_output: Some(max_out.to_owned()),
+            supports_thinking,
+            supported_efforts,
+            default_effort: None,
+            supports_images,
+        });
+    }
+    if models.is_empty() {
+        return Err("No models returned by `pi --list-models`.".into());
+    }
+    Ok(ModelCatalog {
+        models,
+        default_model: None,
+        default_effort: None,
+        source: String::new(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub enum AiEvent {
     Delta(String),
@@ -215,12 +1058,36 @@ pub fn save_api_key(settings: &mut AiSettings, key: &str) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_existing_file(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    // Fallback to Win32 GetFileAttributesW so endpoint-security Detours hooks on CreateFileW
+    // (for example on chained NTFS junctions) cannot cause false negatives.
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let attr = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+#[cfg(not(windows))]
+fn is_existing_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 fn find_executable_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_existing_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -228,17 +1095,101 @@ fn find_executable_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn parse_release_version(name: &str) -> (u32, u32, u32) {
+    let ver = name.split('-').next().unwrap_or(name);
+    let mut parts = ver.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[cfg(windows)]
+fn find_latest_codex_standalone_release(home: &Path) -> Option<PathBuf> {
+    let standalone = home.join(".codex").join("packages").join("standalone");
+    let releases = standalone.join("releases");
+    // 1. Prefer the exact active version recorded in auto-update-version (avoids NTFS junctions).
+    if let Ok(active) = fs::read_to_string(standalone.join("auto-update-version")) {
+        let trimmed = active.trim();
+        if !trimmed.is_empty() {
+            let direct = releases.join(trimmed).join("bin").join("codex.exe");
+            if is_existing_file(&direct) {
+                return Some(direct);
+            }
+        }
+    }
+    // 2. Otherwise pick the highest semver release directory directly (zero junctions).
+    let mut found: Vec<((u32, u32, u32), String, PathBuf)> = fs::read_dir(&releases)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let exe = entry.path().join("bin").join("codex.exe");
+            is_existing_file(&exe).then(|| (parse_release_version(&name), name, exe))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().next().map(|(_, _, p)| p)
+}
+
+#[cfg(all(windows, not(test)))]
+fn find_via_where_exe(binary_name: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("where.exe")
+        .arg(binary_name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut fallback: Option<PathBuf> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !is_existing_file(&path) {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "ps1") {
+            return Some(path);
+        }
+        fallback.get_or_insert(path);
+    }
+    fallback
+}
+
 pub fn resolve_agent_binary(kind: LocalAgentKind, custom_path: &str) -> Option<PathBuf> {
     let custom = custom_path.trim();
     if !custom.is_empty() {
         let p = PathBuf::from(custom);
-        if p.is_file() {
+        if is_existing_file(&p) {
             return Some(p);
         }
     }
     #[cfg(windows)]
     {
         let mut candidates: Vec<PathBuf> = Vec::new();
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(std::env::home_dir);
+        if let Some(home) = &home
+            && kind == LocalAgentKind::Codex
+            && let Some(direct) = find_latest_codex_standalone_release(home)
+        {
+            // Prefer the concrete standalone release path directly (avoids chained NTFS junctions).
+            candidates.push(direct);
+        }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local = PathBuf::from(local);
             match kind {
@@ -258,24 +1209,62 @@ pub fn resolve_agent_binary(kind: LocalAgentKind, custom_path: &str) -> Option<P
                 LocalAgentKind::Pi => {}
             }
         }
-        if let Some(appdata) = std::env::var_os("APPDATA")
-            && kind == LocalAgentKind::Pi
-        {
+        if let Some(home) = &home {
+            match kind {
+                LocalAgentKind::Codex => {
+                    candidates.push(
+                        home.join(".codex")
+                            .join("packages")
+                            .join("standalone")
+                            .join("current")
+                            .join("bin")
+                            .join("codex.exe"),
+                    );
+                    candidates.push(home.join(".cargo").join("bin").join("codex.exe"));
+                    candidates.push(home.join("scoop").join("shims").join("codex.exe"));
+                }
+                LocalAgentKind::Agy => {
+                    candidates.push(home.join("scoop").join("shims").join("agy.exe"));
+                }
+                LocalAgentKind::Pi => {
+                    candidates.push(home.join("scoop").join("shims").join("pi.cmd"));
+                }
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
             let npm = PathBuf::from(appdata).join("npm");
-            candidates.push(npm.join("pi.cmd"));
-            candidates.push(npm.join("pi.ps1"));
+            match kind {
+                LocalAgentKind::Pi => {
+                    candidates.push(npm.join("pi.cmd"));
+                    candidates.push(npm.join("pi.ps1"));
+                }
+                LocalAgentKind::Codex => {
+                    candidates.push(npm.join("codex.cmd"));
+                    candidates.push(npm.join("codex.ps1"));
+                }
+                LocalAgentKind::Agy => {
+                    candidates.push(npm.join("agy.cmd"));
+                }
+            }
         }
         for c in candidates {
-            if c.is_file() {
+            if is_existing_file(&c) {
                 return Some(c);
             }
         }
         let path_names: &[&str] = match kind {
             LocalAgentKind::Agy => &["agy.exe", "agy.cmd", "agy"],
-            LocalAgentKind::Codex => &["codex.exe", "codex.cmd", "codex"],
+            LocalAgentKind::Codex => &["codex.exe", "codex.cmd", "codex.ps1", "codex"],
             LocalAgentKind::Pi => &["pi.cmd", "pi.exe", "pi.ps1", "pi"],
         };
-        find_executable_in_path(path_names)
+        if let Some(found) = find_executable_in_path(path_names) {
+            return Some(found);
+        }
+        #[cfg(not(test))]
+        if let Some(found) = find_via_where_exe(kind.binary_name()) {
+            return Some(found);
+        }
+        None
     }
     #[cfg(not(windows))]
     {
@@ -283,17 +1272,40 @@ pub fn resolve_agent_binary(kind: LocalAgentKind, custom_path: &str) -> Option<P
     }
 }
 
-pub fn detected_agents() -> &'static [DetectedAgent] {
-    static DETECTED: OnceLock<Vec<DetectedAgent>> = OnceLock::new();
-    DETECTED.get_or_init(|| {
-        LocalAgentKind::ALL
-            .iter()
-            .map(|&kind| DetectedAgent {
-                kind,
-                path: resolve_agent_binary(kind, ""),
-            })
-            .collect()
-    })
+fn scan_detected_agents() -> Vec<DetectedAgent> {
+    LocalAgentKind::ALL
+        .iter()
+        .map(|&kind| DetectedAgent {
+            kind,
+            path: resolve_agent_binary(kind, ""),
+        })
+        .collect()
+}
+
+fn detected_cache() -> &'static RwLock<Option<Vec<DetectedAgent>>> {
+    static DETECTED: OnceLock<RwLock<Option<Vec<DetectedAgent>>>> = OnceLock::new();
+    DETECTED.get_or_init(|| RwLock::new(None))
+}
+
+pub fn detected_agents() -> Vec<DetectedAgent> {
+    if let Ok(guard) = detected_cache().read()
+        && let Some(list) = guard.as_ref()
+    {
+        return list.clone();
+    }
+    let fresh = scan_detected_agents();
+    if let Ok(mut guard) = detected_cache().write() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+pub fn refresh_detected_agents() -> Vec<DetectedAgent> {
+    let fresh = scan_detected_agents();
+    if let Ok(mut guard) = detected_cache().write() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
 }
 
 pub fn extract_sql_blocks(markdown: &str) -> Vec<String> {
@@ -684,12 +1696,17 @@ fn run_direct_api(
                 msgs.push(serde_json::json!({ "role": role, "content": m.text }));
             }
             msgs.push(serde_json::json!({ "role": "user", "content": user_full }));
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "model": settings.model.trim(),
                 "messages": msgs,
                 "temperature": settings.temperature,
                 "stream": true
             });
+            if let Some(effort) = settings.thinking_effort.openai_reasoning_effort()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("reasoning_effort".into(), serde_json::json!(effort));
+            }
             (url, headers, payload.to_string())
         }
         ApiProtocol::Anthropic => {
@@ -712,14 +1729,25 @@ fn run_direct_api(
                 msgs.push(serde_json::json!({ "role": role, "content": m.text }));
             }
             msgs.push(serde_json::json!({ "role": "user", "content": user_full }));
-            let payload = serde_json::json!({
-                "model": settings.model.trim(),
-                "system": system_msg,
-                "max_tokens": 4096,
-                "temperature": settings.temperature,
-                "messages": msgs,
-                "stream": true
-            });
+            let payload = if let Some(budget) = settings.thinking_effort.anthropic_budget_tokens() {
+                serde_json::json!({
+                    "model": settings.model.trim(),
+                    "system": system_msg,
+                    "max_tokens": budget + 4096,
+                    "thinking": { "type": "enabled", "budget_tokens": budget },
+                    "messages": msgs,
+                    "stream": true
+                })
+            } else {
+                serde_json::json!({
+                    "model": settings.model.trim(),
+                    "system": system_msg,
+                    "max_tokens": 4096,
+                    "temperature": settings.temperature,
+                    "messages": msgs,
+                    "stream": true
+                })
+            };
             (url, headers, payload.to_string())
         }
     };
@@ -914,9 +1942,23 @@ fn run_local_agent(
 
     let use_stdin = match settings.agent_kind {
         LocalAgentKind::Codex => {
-            cmd.arg("exec");
+            cmd.args([
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--color",
+                "never",
+            ]);
+            if settings.agent_allow_file_edit {
+                cmd.args(["-s", "workspace-write"]);
+            } else {
+                cmd.args(["-s", "read-only"]);
+            }
             if !settings.agent_model.trim().is_empty() {
-                cmd.args(["-c", &format!("model=\"{}\"", settings.agent_model.trim())]);
+                cmd.args(["-m", settings.agent_model.trim()]);
+            }
+            if let Some(effort) = settings.thinking_effort.codex_effort() {
+                cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
             }
             for extra in settings.agent_extra_args.split_whitespace() {
                 cmd.arg(extra);
@@ -938,6 +1980,9 @@ fn run_local_agent(
             if !settings.agent_model.trim().is_empty() {
                 cmd.args(["--model", settings.agent_model.trim()]);
             }
+            if let Some(effort) = settings.thinking_effort.agy_effort() {
+                cmd.args(["--effort", effort]);
+            }
             for extra in settings.agent_extra_args.split_whitespace() {
                 cmd.arg(extra);
             }
@@ -951,6 +1996,9 @@ fn run_local_agent(
             }
             if !settings.agent_model.trim().is_empty() {
                 cmd.args(["--model", settings.agent_model.trim()]);
+            }
+            if let Some(level) = settings.thinking_effort.cli_value() {
+                cmd.args(["--thinking", level]);
             }
             for extra in settings.agent_extra_args.split_whitespace() {
                 cmd.arg(extra);
@@ -1067,11 +2115,32 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((secure, host, port, path.to_owned()))
 }
 
-#[cfg(windows)]
+fn http_get_bytes(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>, String> {
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    http_request_stream("GET", url, headers, None, &cancel, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 fn http_post_stream(
     url: &str,
     headers: &[(&str, String)],
     body: &[u8],
+    cancel: &AtomicBool,
+    on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    http_request_stream("POST", url, headers, Some(body), cancel, on_chunk)
+}
+
+#[cfg(windows)]
+fn http_request_stream(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
     cancel: &AtomicBool,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1126,7 +2195,7 @@ fn http_post_stream(
     }
     let conn = Handle(conn_raw);
 
-    let verb_w = wide("POST");
+    let verb_w = wide(method);
     let path_w = wide(&path);
     let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
     let req_raw = unsafe {
@@ -1150,17 +2219,19 @@ fn http_post_stream(
         hdr_block.push_str(&format!("{k}: {v}\r\n"));
     }
     let hdr_w = wide(&hdr_block);
-    let sent = unsafe {
-        WinHttpSendRequest(
-            req.0,
-            hdr_w.as_ptr(),
-            (hdr_w.len() - 1) as u32,
-            body.as_ptr() as *mut core::ffi::c_void,
-            body.len() as u32,
-            body.len() as u32,
-            0,
-        )
+    let (hdr_ptr, hdr_len) = if hdr_block.is_empty() {
+        (ptr::null(), 0u32)
+    } else {
+        (hdr_w.as_ptr(), (hdr_w.len() - 1) as u32)
     };
+    let (body_ptr, body_len) = match body {
+        Some(bytes) if !bytes.is_empty() => {
+            (bytes.as_ptr() as *mut core::ffi::c_void, bytes.len() as u32)
+        }
+        _ => (ptr::null_mut(), 0u32),
+    };
+    let sent =
+        unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, body_ptr, body_len, body_len, 0) };
     if sent == 0 {
         return Err(format!("HTTP request failed to {host}:{port}."));
     }
@@ -1237,27 +2308,30 @@ fn http_post_stream(
 }
 
 #[cfg(not(windows))]
-fn http_post_stream(
+fn http_request_stream(
+    method: &str,
     url: &str,
     headers: &[(&str, String)],
-    body: &[u8],
+    body: Option<&[u8]>,
     cancel: &AtomicBool,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-N", "-X", "POST", url]);
+    cmd.args(["-sS", "-N", "-X", method, url]);
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
-    cmd.args(["--data-binary", "@-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not launch curl for AI request: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body);
+    if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {
+        let _ = stdin.write_all(bytes);
     }
     let stdout = child
         .stdout
@@ -1441,5 +2515,123 @@ mod tests {
             summary.contains("`orders` (`order_id` bigint PK /*订单号*/)"),
             "{summary}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_codex_standalone_release_directly_without_junctions() {
+        let root = std::env::temp_dir().join(format!(
+            "dockline_codex_probe_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let standalone = root.join(".codex").join("packages").join("standalone");
+        let old_bin = standalone
+            .join("releases")
+            .join("0.159.2-x86_64-pc-windows-msvc")
+            .join("bin");
+        let new_bin = standalone
+            .join("releases")
+            .join("0.172.0-x86_64-pc-windows-msvc")
+            .join("bin");
+        fs::create_dir_all(&old_bin).unwrap();
+        fs::create_dir_all(&new_bin).unwrap();
+        fs::write(old_bin.join("codex.exe"), b"old").unwrap();
+        fs::write(new_bin.join("codex.exe"), b"new").unwrap();
+
+        let picked = find_latest_codex_standalone_release(&root).unwrap();
+        assert_eq!(picked, new_bin.join("codex.exe"));
+
+        fs::write(
+            standalone.join("auto-update-version"),
+            "0.159.2-x86_64-pc-windows-msvc\n",
+        )
+        .unwrap();
+        let pinned = find_latest_codex_standalone_release(&root).unwrap();
+        assert_eq!(pinned, old_bin.join("codex.exe"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_model_catalogs_for_api_codex_agy_and_pi() {
+        // Direct API /models
+        let api_json = r#"{
+            "data": [
+                {
+                    "id": "deepseek-reasoner",
+                    "owned_by": "deepseek",
+                    "context_length": 131072,
+                    "max_output_tokens": 32768
+                },
+                {
+                    "id": "gpt-4o-mini",
+                    "owned_by": "openai",
+                    "context_window": 128000
+                }
+            ]
+        }"#;
+        let api_cat = parse_api_models_json(api_json, ApiProtocol::OpenAiCompatible).unwrap();
+        assert_eq!(api_cat.models.len(), 2);
+        let ds = api_cat.find_model("deepseek-reasoner").unwrap();
+        assert_eq!(ds.context_window.as_deref(), Some("131.1K"));
+        assert_eq!(ds.max_output.as_deref(), Some("32.8K"));
+        assert!(ds.supports_thinking);
+
+        // Ollama /api/tags
+        let ollama_json = r#"{"models":[{"name":"qwen3:14b","details":{"family":"qwen3","parameter_size":"14B"}}]}"#;
+        let ol = parse_ollama_tags_json(ollama_json).unwrap();
+        assert_eq!(ol.models.len(), 1);
+        assert_eq!(ol.models[0].id, "qwen3:14b");
+        assert!(ol.models[0].supports_thinking);
+
+        // Codex models_cache.json
+        let codex_json = r#"{
+            "models": [
+                {
+                    "slug": "codex/gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Fast reasoning model",
+                    "context_window": 500000,
+                    "visibility": "list",
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}, {"effort": "max"}
+                    ],
+                    "input_modalities": ["text", "image"]
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                }
+            ]
+        }"#;
+        let cx = parse_codex_models_cache_json(codex_json).unwrap();
+        assert_eq!(cx.models.len(), 1);
+        assert_eq!(cx.models[0].display_name, "GPT-6.2-Sol");
+        assert_eq!(cx.models[0].context_window.as_deref(), Some("500K"));
+        assert_eq!(cx.models[0].default_effort, Some(ThinkingEffort::Low));
+        assert_eq!(cx.models[0].supported_efforts.len(), 5);
+        assert!(cx.models[0].supports_images);
+
+        // AGY models
+        let agy_out = "Fetching available models...\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
+        let agy = parse_agy_models_output(agy_out).unwrap();
+        assert_eq!(agy.models.len(), 2);
+        assert_eq!(agy.models[0].id, "gemini-4-neon-xhigh");
+        assert_eq!(agy.models[0].default_effort, Some(ThinkingEffort::XHigh));
+        assert_eq!(agy.models[1].provider, "Anthropic");
+
+        // Pi --list-models
+        let pi_out = "Warning: No models match pattern \"x\"\nprovider      model              context  max-out  thinking  images\nagy-router    codex/gpt-6.2-sol  500K     65.5K    yes       yes\nopencode-go   glm-5.3            1M       131.1K   no        no\n";
+        let pi = parse_pi_models_output(pi_out).unwrap();
+        assert_eq!(pi.models.len(), 2);
+        assert_eq!(pi.models[0].id, "agy-router/codex/gpt-6.2-sol");
+        assert_eq!(pi.models[0].context_window.as_deref(), Some("500K"));
+        assert_eq!(pi.models[0].max_output.as_deref(), Some("65.5K"));
+        assert!(pi.models[0].supports_thinking);
+        assert!(!pi.models[1].supports_thinking);
     }
 }

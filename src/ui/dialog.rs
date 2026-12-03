@@ -12,6 +12,7 @@ use crate::{
 };
 use eframe::egui::*;
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::Ordering,
@@ -26,20 +27,105 @@ pub struct AiSettingsDraft {
     pub show_api_key: bool,
     pub testing: Option<Receiver<Result<String, String>>>,
     pub test_feedback: Option<(String, bool)>,
+    pub model_catalogs: HashMap<String, ai::ModelCatalog>,
+    pub models_attempted: HashSet<String>,
+    pub models_key: Option<String>,
+    pub models_rx: Option<Receiver<Result<ai::ModelCatalog, String>>>,
+    pub models_error: Option<String>,
+    pub model_filter: String,
 }
 
 impl AiSettingsDraft {
     pub fn from_settings(settings: &AiSettings) -> Self {
+        let _ = ai::refresh_detected_agents();
         Self {
             api_key: ai::load_api_key(settings),
             api_key_dirty: false,
             show_api_key: false,
             testing: None,
             test_feedback: None,
+            model_catalogs: HashMap::new(),
+            models_attempted: HashSet::new(),
+            models_key: None,
+            models_rx: None,
+            models_error: None,
+            model_filter: String::new(),
         }
     }
 
+    fn cache_key(&self, draft: &AiSettings) -> String {
+        match draft.engine {
+            AiEngine::DirectApi => format!(
+                "api:{:?}:{}:{}",
+                draft.protocol,
+                draft.base_url.trim().trim_end_matches('/'),
+                !self.api_key.trim().is_empty()
+            ),
+            AiEngine::LocalAgent => ai::backend_cache_key(draft),
+        }
+    }
+
+    fn current_catalog(&self, draft: &AiSettings) -> Option<&ai::ModelCatalog> {
+        let key = self.cache_key(draft);
+        self.model_catalogs.get(&key)
+    }
+
+    fn ensure_models(&mut self, ctx: &Context, draft: &AiSettings, force: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let key = self.cache_key(draft);
+        if force {
+            self.models_attempted.remove(&key);
+            self.models_error = None;
+        } else if self.model_catalogs.contains_key(&key)
+            || self.models_attempted.contains(&key)
+            || self.models_key.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        if draft.engine == AiEngine::DirectApi {
+            let base = draft.base_url.trim();
+            let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            if base.is_empty() || (!force && self.api_key.trim().is_empty() && !is_local) {
+                return;
+            }
+        }
+        self.models_attempted.insert(key.clone());
+        self.models_key = Some(key);
+        self.models_error = None;
+        self.models_rx = Some(ai::fetch_models_async(
+            ctx.clone(),
+            draft.clone(),
+            self.api_key.clone(),
+        ));
+    }
+
     fn poll(&mut self) {
+        if let Some(rx) = &self.models_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let key = self.models_key.take();
+                    self.models_rx = None;
+                    match res {
+                        Ok(catalog) => {
+                            if let Some(k) = key {
+                                self.model_catalogs.insert(k, catalog);
+                            }
+                            self.models_error = None;
+                        }
+                        Err(err) => {
+                            self.models_error = Some(err);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.models_rx = None;
+                    self.models_key = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.testing else {
             return;
         };
@@ -1611,6 +1697,18 @@ fn settings(
                                 });
                             }
                             SettingsPage::Ai => {
+                                ai_draft.ensure_models(ctx, &draft.ai, false);
+                                let fetched_catalog = ai_draft.current_catalog(&draft.ai).cloned();
+                                let models_loading = ai_draft.models_rx.is_some();
+                                let selected_model_id = match draft.ai.engine {
+                                    AiEngine::DirectApi => draft.ai.model.clone(),
+                                    AiEngine::LocalAgent => draft.ai.agent_model.clone(),
+                                };
+                                let selected_model_info = fetched_catalog
+                                    .as_ref()
+                                    .and_then(|c| c.find_model(&selected_model_id))
+                                    .cloned();
+
                                 settings_card(ui, tr("AI engine & connection"), |ui| {
                                     setting_row(
                                         ui,
@@ -1635,9 +1733,17 @@ fn settings(
                                         for agent in ai::detected_agents() {
                                             let found = agent.path.is_some();
                                             let badge = if found {
-                                                msg!("{} ✓", "{} ✓", agent.kind.label())
+                                                msg!(
+                                                    "{} · Ready",
+                                                    "{} · 已检测到",
+                                                    agent.kind.label()
+                                                )
                                             } else {
-                                                msg!("{} (not found)", "{}（未检测到）", agent.kind.label())
+                                                msg!(
+                                                    "{} (not found)",
+                                                    "{}（未检测到）",
+                                                    agent.kind.label()
+                                                )
                                             };
                                             let resp = pill(
                                                 ui,
@@ -1656,6 +1762,16 @@ fn settings(
                                             if let Some(p) = &agent.path {
                                                 resp.on_hover_text(p.display().to_string());
                                             }
+                                        }
+                                        if button(
+                                            ui,
+                                            Some(Icon::Refresh),
+                                            tr("Re-detect"),
+                                            ButtonKind::Ghost,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = ai::refresh_detected_agents();
                                         }
                                     });
                                     ui.add_space(6.0);
@@ -1773,19 +1889,6 @@ fn settings(
                                             );
                                             setting_row_sized(
                                                 ui,
-                                                tr("Model"),
-                                                tr("Model identifier sent to the API"),
-                                                240.0,
-                                                |ui| {
-                                                    ui.add(
-                                                        TextEdit::singleline(&mut draft.ai.model)
-                                                            .desired_width(236.0)
-                                                            .hint_text("gpt-4o-mini"),
-                                                    );
-                                                },
-                                            );
-                                            setting_row_sized(
-                                                ui,
                                                 tr("API Key"),
                                                 tr("Stored encrypted in Windows Credential Manager (never plaintext)"),
                                                 240.0,
@@ -1819,6 +1922,16 @@ fn settings(
                                                         ai_draft.api_key_dirty = true;
                                                     }
                                                 },
+                                            );
+                                            render_settings_model_selector(
+                                                ui,
+                                                ctx,
+                                                &mut draft.ai,
+                                                ai_draft,
+                                                fetched_catalog.as_ref(),
+                                                selected_model_info.as_ref(),
+                                                models_loading,
+                                                false,
                                             );
                                             setting_slider(
                                                 ui,
@@ -1892,20 +2005,15 @@ fn settings(
                                                     );
                                                 },
                                             );
-                                            setting_row_sized(
+                                            render_settings_model_selector(
                                                 ui,
-                                                tr("Model override"),
-                                                tr("Optional --model flag passed to the local CLI agent"),
-                                                240.0,
-                                                |ui| {
-                                                    ui.add(
-                                                        TextEdit::singleline(
-                                                            &mut draft.ai.agent_model,
-                                                        )
-                                                        .desired_width(236.0)
-                                                        .hint_text(tr("Use agent default")),
-                                                    );
-                                                },
+                                                ctx,
+                                                &mut draft.ai,
+                                                ai_draft,
+                                                fetched_catalog.as_ref(),
+                                                selected_model_info.as_ref(),
+                                                models_loading,
+                                                true,
                                             );
                                             setting_row_sized(
                                                 ui,
@@ -2080,6 +2188,10 @@ fn settings(
         }
         match app.save_settings(ctx, draft.clone()) {
             Ok(()) => {
+                if let Some(catalog) = ai_draft.current_catalog(&draft.ai).cloned() {
+                    let key = ai::backend_cache_key(&draft.ai);
+                    app.ai_panel.model_catalogs.insert(key, catalog);
+                }
                 app.notice(tr("Settings saved"), false);
                 return false;
             }
@@ -2092,6 +2204,229 @@ fn settings(
         }
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_model_selector(
+    ui: &mut Ui,
+    ctx: &Context,
+    ai_cfg: &mut AiSettings,
+    ai_draft: &mut AiSettingsDraft,
+    catalog: Option<&ai::ModelCatalog>,
+    selected_info: Option<&ai::ModelInfo>,
+    loading: bool,
+    is_local_agent: bool,
+) {
+    let mut trigger_refresh = false;
+    let subtitle = if let Some(c) = catalog {
+        msg!(
+            "Auto-fetched {} models from {}",
+            "已自动获取 {} 个模型（来源：{}）",
+            c.models.len(),
+            c.source
+        )
+    } else if loading {
+        tr("Fetching available models…").to_owned()
+    } else if is_local_agent {
+        tr("Auto-detect models from the local CLI agent, or type a custom model ID").to_owned()
+    } else {
+        tr("Auto-fetch models via GET /models, or type a custom model ID").to_owned()
+    };
+
+    let current_id = if is_local_agent {
+        ai_cfg.agent_model.clone()
+    } else {
+        ai_cfg.model.clone()
+    };
+    let selected_label = if let Some(info) = selected_info {
+        if current_id.trim().is_empty() {
+            msg!("Default ({})", "默认 ({})", info.short_label())
+        } else {
+            info.short_label().to_owned()
+        }
+    } else if !current_id.trim().is_empty() {
+        current_id.clone()
+    } else if is_local_agent {
+        catalog
+            .and_then(|c| c.default_model.as_deref())
+            .map_or_else(
+                || tr("Use agent default").to_owned(),
+                |d| msg!("Use agent default ({d})", "使用 Agent 默认 ({d})"),
+            )
+    } else {
+        tr("Select model…").to_owned()
+    };
+
+    setting_row_sized(ui, tr("Model"), &subtitle, 240.0, |ui| {
+        if loading {
+            ui.spinner();
+        } else if button(ui, Some(Icon::Refresh), "", ButtonKind::Outline)
+            .on_hover_text(tr("Refresh model list"))
+            .clicked()
+        {
+            trigger_refresh = true;
+        }
+        let target_field = if is_local_agent {
+            &mut ai_cfg.agent_model
+        } else {
+            &mut ai_cfg.model
+        };
+        if let Some(c) = catalog
+            && !c.models.is_empty()
+        {
+            let short_sel: String = if selected_label.chars().count() > 24 {
+                format!("{}…", selected_label.chars().take(23).collect::<String>())
+            } else {
+                selected_label.clone()
+            };
+            ui.menu_button(text(short_sel, 12.5, palette().ink), |ui| {
+                ui.set_min_width(290.0);
+                ui.add(
+                    TextEdit::singleline(&mut ai_draft.model_filter)
+                        .desired_width(276.0)
+                        .hint_text(tr("Filter models…")),
+                );
+                ui.separator();
+                if is_local_agent {
+                    let def_label = c.default_model.as_deref().map_or_else(
+                        || tr("Use agent default").to_owned(),
+                        |d| msg!("Use agent default ({d})", "使用 Agent 默认 ({d})"),
+                    );
+                    if ui
+                        .selectable_label(target_field.trim().is_empty(), def_label)
+                        .clicked()
+                    {
+                        target_field.clear();
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                let needle = ai_draft.model_filter.trim().to_ascii_lowercase();
+                ScrollArea::vertical()
+                    .id_salt(("settings_model_list", is_local_agent))
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for m in &c.models {
+                            if !needle.is_empty()
+                                && !m.id.to_ascii_lowercase().contains(&needle)
+                                && !m.display_name.to_ascii_lowercase().contains(&needle)
+                                && !m.provider.to_ascii_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            let active = target_field.eq_ignore_ascii_case(&m.id);
+                            let meta = m.metadata_line();
+                            let title = if meta.is_empty() {
+                                m.short_label().to_owned()
+                            } else {
+                                format!("{}  ·  {meta}", m.short_label())
+                            };
+                            let resp = ui.selectable_label(active, title);
+                            let resp = if m.description.is_empty() {
+                                resp.on_hover_text(&m.id)
+                            } else {
+                                resp.on_hover_text(format!("{}\n{}", m.id, m.description))
+                            };
+                            if resp.clicked() {
+                                *target_field = m.id.clone();
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        } else {
+            ui.add(
+                TextEdit::singleline(target_field)
+                    .desired_width(198.0)
+                    .hint_text(if is_local_agent {
+                        tr("Use agent default")
+                    } else {
+                        "gpt-4o-mini"
+                    }),
+            );
+        }
+    });
+
+    if let Some(err) = &ai_draft.models_error {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(text(
+                msg!(
+                    "Could not fetch models: {err}",
+                    "未能自动获取模型列表：{err}"
+                ),
+                11.5,
+                palette().warn,
+            ));
+        });
+        ui.add_space(4.0);
+    }
+
+    if let Some(info) = selected_info {
+        frame(palette().surface, 8, 6)
+            .corner_radius(6)
+            .stroke(Stroke::new(1.0_f32, palette().border))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text(info.short_label(), 12.0, palette().ink).strong());
+                    if info.id != info.display_name {
+                        ui.label(text(&info.id, 11.0, palette().muted).monospace());
+                    }
+                });
+                let meta = info.metadata_line();
+                if !meta.is_empty() {
+                    ui.label(text(meta, 11.5, palette().accent));
+                }
+                if !info.supported_efforts.is_empty() {
+                    let tiers: Vec<&str> = info
+                        .supported_efforts
+                        .iter()
+                        .map(|e| tr(e.short_label()))
+                        .collect();
+                    ui.label(text(
+                        msg!(
+                            "Supported thinking tiers: {}",
+                            "支持的思考档位：{}",
+                            tiers.join(" / ")
+                        ),
+                        11.0,
+                        palette().muted,
+                    ));
+                }
+                if !info.description.is_empty() && info.description != info.display_name {
+                    ui.add(Label::new(text(&info.description, 11.0, palette().muted)).wrap());
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    let effort_options = ai::effort_options_for(ai_cfg, selected_info);
+    let default_hint = selected_info
+        .and_then(|m| m.default_effort)
+        .or_else(|| catalog.and_then(|c| c.default_effort));
+    let effort_sub = if let Some(d) = default_hint {
+        msg!(
+            "Reasoning / thinking depth (model default: {})",
+            "控制模型推理思考深度（当前默认：{}），也可在 AI 输入框下方快速切换",
+            tr(d.short_label())
+        )
+    } else {
+        tr("Control reasoning / thinking depth (also switchable below the AI input box)").to_owned()
+    };
+    setting_row(ui, tr("Thinking effort"), &effort_sub, |ui| {
+        ComboBox::from_id_salt(("settings_ai_thinking_effort", is_local_agent))
+            .width(160.0)
+            .selected_text(tr(ai_cfg.thinking_effort.label()))
+            .show_ui(ui, |ui| {
+                for option in effort_options {
+                    ui.selectable_value(&mut ai_cfg.thinking_effort, option, tr(option.label()));
+                }
+            });
+    });
+
+    if trigger_refresh {
+        ai_draft.ensure_models(ctx, ai_cfg, true);
+    }
 }
 
 fn about(ctx: &Context, app: &mut App) -> bool {

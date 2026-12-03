@@ -20,7 +20,9 @@ mod workspace;
 
 use crate::{
     ai, db,
-    preferences::{AiEngine, Language, LocalAgentKind, Preferences, Theme as ThemeSetting},
+    preferences::{
+        AiEngine, Language, LocalAgentKind, Preferences, Theme as ThemeSetting, ThinkingEffort,
+    },
     profiles::{self, Profile},
     session_store, updater,
 };
@@ -285,6 +287,9 @@ enum Action {
         engine: AiEngine,
         agent: Option<LocalAgentKind>,
     },
+    AiSelectModel(String),
+    AiSelectThinking(ThinkingEffort),
+    AiRefreshModels,
     Language(Language),
     Theme(ThemeSetting),
     Find,
@@ -2681,7 +2686,78 @@ impl App {
         });
     }
 
+    fn ensure_ai_models(&mut self, ctx: &Context, force: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let key = ai::backend_cache_key(&self.settings.ai);
+        if force {
+            self.ai_panel.model_fetch_attempted.remove(&key);
+            self.ai_panel.model_fetch_error = None;
+        } else if self.ai_panel.model_catalogs.contains_key(&key)
+            || self.ai_panel.model_fetch_attempted.contains(&key)
+            || self.ai_panel.model_fetch_key.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        if self.settings.ai.engine == AiEngine::DirectApi {
+            let base = self.settings.ai.base_url.trim();
+            let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            if base.is_empty()
+                || (!force && self.settings.ai.api_key_credential_id.is_none() && !is_local)
+            {
+                return;
+            }
+        }
+        self.ai_panel.model_fetch_attempted.insert(key.clone());
+        self.ai_panel.model_fetch_key = Some(key);
+        self.ai_panel.model_fetch_error = None;
+        let api_key = ai::load_api_key(&self.settings.ai);
+        self.ai_panel.model_fetch_rx = Some(ai::fetch_models_async(
+            ctx.clone(),
+            self.settings.ai.clone(),
+            api_key,
+        ));
+    }
+
     fn poll_ai(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.ai_panel.model_fetch_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let key = self.ai_panel.model_fetch_key.take();
+                    self.ai_panel.model_fetch_rx = None;
+                    match result {
+                        Ok(catalog) => {
+                            let first_model = catalog.models.first().map(|m| m.id.clone());
+                            if let Some(k) = key {
+                                self.ai_panel.model_catalogs.insert(k, catalog);
+                            }
+                            self.ai_panel.model_fetch_error = None;
+                            if self.settings.ai.engine == AiEngine::DirectApi
+                                && self.settings.ai.model.trim().is_empty()
+                                && let Some(first) = first_model
+                            {
+                                let mut draft = self.settings.clone();
+                                draft.ai.model = first;
+                                let _ = self.save_settings(ctx, draft);
+                            }
+                        }
+                        Err(err) => {
+                            self.ai_panel.model_fetch_error = Some(err);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ai_panel.model_fetch_rx = None;
+                    self.ai_panel.model_fetch_key = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.settings.ai_panel {
+            self.ensure_ai_models(ctx, false);
+        }
+
         let mut finished: Option<ai::AiEvent> = None;
         let mut inline_delta: Option<(u64, String)> = None;
         if let Some(job) = &mut self.ai_panel.active_job {
@@ -3378,8 +3454,34 @@ impl App {
                         msg!("Could not save settings: {error}", "无法保存设置：{error}"),
                         true,
                     );
+                } else {
+                    self.ensure_ai_models(ctx, false);
                 }
             }
+            Action::AiSelectModel(model_id) => {
+                let mut draft = self.settings.clone();
+                match draft.ai.engine {
+                    AiEngine::DirectApi => draft.ai.model = model_id,
+                    AiEngine::LocalAgent => draft.ai.agent_model = model_id,
+                }
+                if let Err(error) = self.save_settings(ctx, draft) {
+                    self.notice(
+                        msg!("Could not save settings: {error}", "无法保存设置：{error}"),
+                        true,
+                    );
+                }
+            }
+            Action::AiSelectThinking(effort) => {
+                let mut draft = self.settings.clone();
+                draft.ai.thinking_effort = effort;
+                if let Err(error) = self.save_settings(ctx, draft) {
+                    self.notice(
+                        msg!("Could not save settings: {error}", "无法保存设置：{error}"),
+                        true,
+                    );
+                }
+            }
+            Action::AiRefreshModels => self.ensure_ai_models(ctx, true),
             Action::Language(language) => {
                 let mut settings = self.settings.clone();
                 settings.language = language;
