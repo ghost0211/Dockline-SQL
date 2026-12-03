@@ -79,11 +79,14 @@ impl Console {
     pub(super) fn append(&mut self, text: &str) {
         self.transcript.push_str(text);
         if self.transcript.len() > MAX_TRANSCRIPT_BYTES {
-            let cut = self.transcript.len() - MAX_TRANSCRIPT_BYTES;
+            let mut cut = self.transcript.len() - MAX_TRANSCRIPT_BYTES;
+            while cut < self.transcript.len() && !self.transcript.is_char_boundary(cut) {
+                cut += 1;
+            }
             let boundary = self.transcript[cut..]
                 .find('\n')
                 .map_or(cut, |off| cut + off + 1);
-            if self.transcript.is_char_boundary(boundary) {
+            if boundary <= self.transcript.len() && self.transcript.is_char_boundary(boundary) {
                 self.transcript.drain(..boundary);
             }
         }
@@ -239,29 +242,42 @@ pub(super) fn status_text(
     let mut out = String::new();
     if let Some(p) = profile {
         out.push_str(&format!(
-            "Connection:      {} ({}:{})\n",
-            p.name, p.host, p.port
+            "{:<17}{} ({}:{})\n",
+            tr("Connection:"),
+            p.name,
+            p.host,
+            p.port
         ));
-        out.push_str(&format!("User:            {}\n", p.user));
+        out.push_str(&format!("{:<17}{}\n", tr("User:"), p.user));
         out.push_str(&format!(
-            "TLS / SSH:       {} / {}\n",
-            p.tls_mode().label(),
+            "{:<17}{} / {}\n",
+            tr("TLS / SSH:"),
+            tr(p.tls_mode().label()),
             if p.ssh.as_ref().is_some_and(|s| s.enabled) {
-                "SSH tunnel"
+                tr("SSH tunnel")
             } else {
-                "Direct"
+                tr("Direct")
             }
         ));
     }
     if let Some(info) = session.and_then(|s| s.info.as_ref()) {
-        out.push_str(&format!("Server version:  MySQL {}\n", info.version));
-        out.push_str(&format!("Connection ID:   {}\n", info.id));
+        out.push_str(&format!(
+            "{:<17}MySQL {}\n",
+            tr("Server version:"),
+            info.version
+        ));
+        out.push_str(&format!("{:<17}{}\n", tr("Connection ID:"), info.id));
     } else {
-        out.push_str("Session state:   Disconnected\n");
+        out.push_str(&format!(
+            "{:<17}{}\n",
+            tr("Session state:"),
+            tr("Disconnected")
+        ));
     }
     out.push_str(&format!(
-        "Active schema:   {}\n\n",
-        schema.filter(|s| !s.is_empty()).unwrap_or("(none)")
+        "{:<17}{}\n\n",
+        tr("Active schema:"),
+        schema.filter(|s| !s.is_empty()).unwrap_or(tr("(none)"))
     ));
     out
 }
@@ -447,9 +463,20 @@ fn format_grid_vertical(grid: &db::Grid, elapsed: Duration) -> String {
             idx + 1
         ));
         for (c, col) in grid.columns.iter().enumerate() {
-            let val = match row.get(c) {
+            const MAX_VERTICAL_CELL_CHARS: usize = 2000;
+            let raw = match row.get(c) {
                 None | Some(db::Cell::Null) => "NULL",
                 Some(cell) => cell.text(),
+            };
+            let cleaned = raw.replace('\t', "    ").replace('\r', "");
+            let val: std::borrow::Cow<'_, str> = if cleaned.chars().count()
+                > MAX_VERTICAL_CELL_CHARS
+            {
+                let mut truncated: String = cleaned.chars().take(MAX_VERTICAL_CELL_CHARS).collect();
+                truncated.push('…');
+                std::borrow::Cow::Owned(truncated)
+            } else {
+                std::borrow::Cow::Borrowed(&cleaned)
             };
             let pad = " ".repeat(label_width.saturating_sub(display_width(col)));
             out.push_str(&format!("{pad}{col}: {val}\n"));
@@ -551,10 +578,14 @@ pub(super) fn show(
             let mut move_cursor_end = false;
             if input_focused && !busy {
                 let single_line = !console.input.contains('\n');
-                if ui
-                    .ctx()
-                    .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-                {
+                let plain_enter = ui.ctx().input_mut(|i| {
+                    !i.modifiers.shift
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.alt
+                        && !i.modifiers.command
+                        && i.consume_key(Modifiers::NONE, Key::Enter)
+                });
+                if plain_enter {
                     submit = true;
                 } else if ui
                     .ctx()
@@ -563,16 +594,22 @@ pub(super) fn show(
                     console.transcript.clear();
                     console.scroll_to_bottom = true;
                 } else if single_line
-                    && ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                    && ui.ctx().input_mut(|i| {
+                        !i.modifiers.shift
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                    })
                 {
                     console.history_prev();
                     move_cursor_end = true;
                 } else if single_line
-                    && ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+                    && ui.ctx().input_mut(|i| {
+                        !i.modifiers.shift
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                    })
                 {
                     console.history_next();
                     move_cursor_end = true;
@@ -750,6 +787,8 @@ mod tests {
             failure: None,
             omitted_sets: 0,
             server_page: None,
+            in_transaction: None,
+            no_backslash_escapes: false,
         };
 
         let table = format_report(&report, false);
@@ -765,5 +804,18 @@ mod tests {
         assert!(vertical.contains("1. row"));
         assert!(vertical.contains("name: 测试"));
         assert!(vertical.contains("name: NULL"));
+    }
+
+    #[test]
+    fn append_truncates_large_multibyte_transcript_on_char_boundary() {
+        let profile = Profile::default();
+        let mut console = Console::new(&profile, None, None);
+        // Append > 512 KiB of 3-byte Chinese characters so truncation hits inside a multi-byte char
+        let chunk = "中文测试行数据记录\n".repeat(4_000);
+        for _ in 0..8 {
+            console.append(&chunk);
+        }
+        assert!(console.transcript.len() <= 512 * 1024 + 64);
+        assert!(console.transcript.contains("中文测试行数据记录"));
     }
 }

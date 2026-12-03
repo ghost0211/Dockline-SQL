@@ -112,6 +112,7 @@ impl Catalog<'_> {
 pub(super) fn complete(
     context: &Context,
     session: Option<&Session>,
+    tab_schema: Option<&str>,
     options: CompletionOptions,
 ) -> Matches {
     let choices = Choices::new_with_options(context, options);
@@ -129,6 +130,7 @@ pub(super) fn complete(
     let default = context
         .schema
         .as_deref()
+        .or(tab_schema)
         .or(session.default_schema.as_deref());
     let schemas = match &session.schemas {
         Load::Ready(names) => names.as_slice(),
@@ -248,7 +250,7 @@ mod tests {
             loop {
                 app.process_events();
                 let session = app.sessions.get("fixture").expect("connection failed");
-                let result = complete(&cursor, Some(session), CompletionOptions::default());
+                let result = complete(&cursor, Some(session), None, CompletionOptions::default());
                 if result.items.iter().any(|item| item.insert == expected) {
                     break;
                 }

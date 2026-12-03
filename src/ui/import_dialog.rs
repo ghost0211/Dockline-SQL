@@ -3,12 +3,20 @@ use super::{App, Load, style::*, suggestions};
 use crate::{
     db,
     import::{
-        self, CsvDelimiter, ExistingColumnMapping, ImportJob, ImportMode, ImportProgress,
-        LoadedFile, NewColumnSpec, TargetMode,
+        self, CsvDelimiter, CsvEncoding, ExistingColumnMapping, ImportJob, ImportMode,
+        ImportProgress, LoadedFile, NewColumnSpec, TargetMode,
     },
 };
 use eframe::egui::*;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
 
 const COMMON_TYPES: &[&str] = &[
     "INT",
@@ -35,17 +43,21 @@ pub(super) struct ImportDialog {
     pub add_auto_id: bool,
     pub import_mode: ImportMode,
     pub delimiter: CsvDelimiter,
+    pub encoding: CsvEncoding,
     pub first_row_header: bool,
     pub empty_as_null: bool,
     pub literal_null_as_null: bool,
     pub continue_on_error: bool,
-    pub loaded: Option<LoadedFile>,
+    pub use_transaction: bool,
+    pub loaded: Option<Arc<LoadedFile>>,
+    pub cached_headers: Vec<String>,
+    pub loading_file: Option<(PathBuf, Receiver<Result<LoadedFile, String>>)>,
     pub selected_sheet: usize,
     pub new_columns: Vec<NewColumnSpec>,
     pub existing_mappings: Vec<ExistingColumnMapping>,
     pub mapped_for_table: Option<(String, String)>,
     pub error: Option<String>,
-    pub running: Option<Receiver<ImportProgress>>,
+    pub running: Option<(Receiver<ImportProgress>, Arc<AtomicBool>)>,
     pub last_progress: Option<ImportProgress>,
 }
 
@@ -64,11 +76,15 @@ impl ImportDialog {
             add_auto_id: false,
             import_mode: ImportMode::Insert,
             delimiter: CsvDelimiter::Auto,
+            encoding: CsvEncoding::Auto,
             first_row_header: true,
             empty_as_null: true,
             literal_null_as_null: true,
             continue_on_error: false,
+            use_transaction: true,
             loaded: None,
+            cached_headers: Vec::new(),
+            loading_file: None,
             selected_sheet: 0,
             new_columns: Vec::new(),
             existing_mappings: Vec::new(),
@@ -79,8 +95,64 @@ impl ImportDialog {
         }
     }
 
+    pub(super) fn load_file_path(
+        &mut self,
+        path: &std::path::Path,
+        _target_cols: Option<&[db::ColumnInfo]>,
+    ) {
+        self.start_load_file(path.to_path_buf(), None);
+    }
+
+    fn start_load_file(&mut self, path: PathBuf, wake: Option<Context>) {
+        self.error = None;
+        self.last_progress = None;
+        self.new_table_name.clear();
+        self.loaded = None;
+        self.cached_headers.clear();
+        self.new_columns.clear();
+        self.existing_mappings.clear();
+        self.mapped_for_table = None;
+        let delim = self.delimiter;
+        let encoding = self.encoding;
+        let (tx, rx) = mpsc::channel();
+        let p = path.clone();
+        thread::spawn(move || {
+            let res = import::load_file_with_encoding(&p, delim, encoding);
+            let _ = tx.send(res);
+            if let Some(ctx) = wake {
+                ctx.request_repaint();
+            }
+        });
+        self.loading_file = Some((path, rx));
+    }
+
+    fn poll_loading(&mut self, target_cols: Option<&[db::ColumnInfo]>) {
+        let Some((_, rx)) = &self.loading_file else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(file)) => {
+                self.loading_file = None;
+                self.loaded = Some(Arc::new(file));
+                self.selected_sheet = 0;
+                self.reload_sheet_specs(target_cols);
+            }
+            Ok(Err(err)) => {
+                self.loading_file = None;
+                self.loaded = None;
+                self.error = Some(err);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.loading_file = None;
+                self.error = Some(tr("Failed to load file in background.").into());
+            }
+        }
+    }
+
     fn reload_sheet_specs(&mut self, target_cols: Option<&[db::ColumnInfo]>) {
-        let Some(loaded) = &self.loaded else {
+        let Some(loaded) = self.loaded.as_ref().map(Arc::clone) else {
+            self.cached_headers.clear();
             self.new_columns.clear();
             self.existing_mappings.clear();
             return;
@@ -112,20 +184,21 @@ impl ImportDialog {
             self.mapped_for_table = Some((self.schema.clone(), self.existing_table.clone()));
         } else {
             self.existing_mappings = headers
-                .into_iter()
+                .iter()
                 .enumerate()
                 .map(|(source_idx, source_name)| ExistingColumnMapping {
                     source_idx,
-                    source_name,
+                    source_name: source_name.clone(),
                     target_column: None,
                 })
                 .collect();
             self.mapped_for_table = None;
         }
+        self.cached_headers = headers;
     }
 
     fn poll_progress(&mut self) -> Option<bool> {
-        let rx = self.running.as_ref()?;
+        let (rx, _) = self.running.as_ref()?;
         let mut finished_new_table = None;
         loop {
             match rx.try_recv() {
@@ -254,6 +327,12 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
         None
     };
 
+    // Poll background file loading once target_cols is known.
+    state.poll_loading(target_cols.as_deref());
+    if state.loading_file.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+
     // Re-run auto column mapping once target table columns finish loading.
     if state.target_mode == TargetMode::ExistingTable
         && let Some(cols) = target_cols.as_deref()
@@ -261,18 +340,16 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
         && state.mapped_for_table.as_ref()
             != Some(&(state.schema.clone(), state.existing_table.clone()))
     {
-        let sheet_idx = state.selected_sheet;
-        if let Some(sheet) = state.loaded.as_ref().and_then(|l| l.sheets.get(sheet_idx)) {
-            let (headers, _) = import::extract_headers_and_rows(sheet, state.first_row_header);
-            state.existing_mappings = import::auto_map_existing_columns(&headers, cols);
-            state.mapped_for_table = Some((state.schema.clone(), state.existing_table.clone()));
-        }
+        state.existing_mappings = import::auto_map_existing_columns(&state.cached_headers, cols);
+        state.mapped_for_table = Some((state.schema.clone(), state.existing_table.clone()));
     }
 
     let is_running = state.running.is_some();
+    let is_loading_file = state.loading_file.is_some();
     let modal_w = (ctx.content_rect().width() - 64.0).clamp(620.0, 840.0);
     let body_h = (ctx.content_rect().height() - 175.0).clamp(320.0, 520.0);
     let mut start_import = false;
+    let mut cancel_import = false;
     let mut close_dialog = false;
 
     let response = modal("data import wizard").show(ctx, |ui| {
@@ -298,7 +375,7 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                 // 1. Source File Card.
                 import_card(ui, tr("1. Source file (Excel / CSV)"), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let pick_enabled = !is_running;
+                        let pick_enabled = !is_running && !is_loading_file;
                         if ui
                             .add_enabled_ui(pick_enabled, |ui| {
                                 button(ui, Some(Icon::Open), tr("Choose file…"), ButtonKind::Outline)
@@ -312,37 +389,40 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                                 )
                                 .pick_file()
                         {
-                            state.error = None;
-                            state.last_progress = None;
-                            state.new_table_name.clear();
-                            match import::load_file(&path, state.delimiter) {
-                                Ok(file) => {
-                                    state.loaded = Some(file);
-                                    state.selected_sheet = 0;
-                                    state.reload_sheet_specs(target_cols.as_deref());
-                                }
-                                Err(err) => {
-                                    state.loaded = None;
-                                    state.error = Some(err);
-                                }
-                            }
+                            state.start_load_file(path, Some(ctx.clone()));
                         }
 
-                        if let Some(loaded) = &state.loaded {
+                        if let Some((loading_path, _)) = &state.loading_file {
+                            ui.add(Spinner::new().size(13.0).color(palette().accent));
+                            let fname = loading_path
+                                .file_name()
+                                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            ui.label(text(
+                                msg!("Reading {fname}…", "正在读取 {fname}…"),
+                                12.0,
+                                palette().muted,
+                            ));
+                        } else if let Some(loaded) = &state.loaded {
                             let fname = loaded
                                 .path
                                 .file_name()
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                             ui.label(text(fname, 12.5, palette().ink).strong());
                             if let Some(sheet) = loaded.sheets.get(state.selected_sheet) {
-                                let (_, rows) =
-                                    import::extract_headers_and_rows(sheet, state.first_row_header);
+                                let row_count = if state.first_row_header {
+                                    sheet.rows.len().saturating_sub(1)
+                                } else {
+                                    sheet.rows.len()
+                                };
                                 pill(
                                     ui,
-                                    &msg!("{} rows", "{} 行数据", rows.len()),
+                                    &msg!("{row_count} rows", "{row_count} 行数据"),
                                     palette().soft,
                                     palette().accent,
                                 );
+                            }
+                            if let Some(enc) = loaded.detected_encoding {
+                                pill(ui, enc, palette().surface, palette().muted);
                             }
                         } else {
                             ui.label(text(
@@ -353,7 +433,7 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                         }
                     });
 
-                    if let Some(loaded) = state.loaded.clone() {
+                    if let Some(loaded) = state.loaded.as_ref().map(Arc::clone) {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if loaded.is_excel && loaded.sheets.len() > 1 {
@@ -384,7 +464,7 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                                 ui.label(text(tr("Delimiter"), 12.0, palette().muted));
                                 let prev_delim = state.delimiter;
                                 ComboBox::from_id_salt("import_csv_delim")
-                                    .width(130.0)
+                                    .width(120.0)
                                     .selected_text(tr(state.delimiter.label()))
                                     .show_ui(ui, |ui| {
                                         for d in CsvDelimiter::ALL {
@@ -395,12 +475,22 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                                             );
                                         }
                                     });
-                                if state.delimiter != prev_delim
-                                    && let Ok(reloaded) =
-                                        import::load_file(&loaded.path, state.delimiter)
-                                {
-                                    state.loaded = Some(reloaded);
-                                    state.reload_sheet_specs(target_cols.as_deref());
+                                ui.label(text(tr("Encoding"), 12.0, palette().muted));
+                                let prev_enc = state.encoding;
+                                ComboBox::from_id_salt("import_csv_encoding")
+                                    .width(145.0)
+                                    .selected_text(tr(state.encoding.label()))
+                                    .show_ui(ui, |ui| {
+                                        for e in CsvEncoding::ALL {
+                                            ui.selectable_value(
+                                                &mut state.encoding,
+                                                e,
+                                                tr(e.label()),
+                                            );
+                                        }
+                                    });
+                                if state.delimiter != prev_delim || state.encoding != prev_enc {
+                                    state.start_load_file(loaded.path.clone(), Some(ctx.clone()));
                                 }
                             }
                             if ui
@@ -483,15 +573,21 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                             });
                             if state.import_mode == ImportMode::TruncateThenInsert {
                                 ui.label(text(
-                                    tr("Warning: TRUNCATE will erase all existing rows in the target table before importing."),
+                                    tr("Warning: existing rows in the target table will be cleared before importing (wrapped in a transaction when enabled)."),
                                     11.5,
                                     palette().error,
                                 ));
                             }
-                            ui.checkbox(
-                                &mut state.continue_on_error,
-                                tr("Continue on row errors (skip failed rows and report summary)"),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut state.use_transaction,
+                                    tr("Wrap in transaction (roll back on failure or cancel)"),
+                                );
+                                ui.checkbox(
+                                    &mut state.continue_on_error,
+                                    tr("Continue on row errors (skip failed rows and report summary)"),
+                                );
+                            });
                         }
                         TargetMode::NewTable => {
                             ui.horizontal_wrapped(|ui| {
@@ -506,6 +602,10 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                                     tr("Add AUTO_INCREMENT primary key (id)"),
                                 );
                                 ui.checkbox(
+                                    &mut state.use_transaction,
+                                    tr("Wrap in transaction"),
+                                );
+                                ui.checkbox(
                                     &mut state.continue_on_error,
                                     tr("Continue on row errors"),
                                 );
@@ -518,8 +618,11 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                 if let Some(loaded) = &state.loaded
                     && let Some(sheet) = loaded.sheets.get(state.selected_sheet)
                 {
-                    let (_, sample_rows) =
-                        import::extract_headers_and_rows(sheet, state.first_row_header);
+                    let sample_rows: &[Vec<String>] = if state.first_row_header {
+                        sheet.rows.get(1..).unwrap_or(&[])
+                    } else {
+                        sheet.rows.as_slice()
+                    };
                     let first_row = sample_rows.first();
 
                     match state.target_mode {
@@ -679,9 +782,7 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                     // 4. Data Preview Strip (first 5 rows).
                     if !sample_rows.is_empty() {
                         import_card(ui, tr("Data preview (first 5 rows)"), |ui| {
-                            let (headers, _) =
-                                import::extract_headers_and_rows(sheet, state.first_row_header);
-                            let col_count = headers.len().min(10);
+                            let col_count = state.cached_headers.len().min(10);
                             ScrollArea::horizontal()
                                 .id_salt("import_preview_h")
                                 .show(ui, |ui| {
@@ -690,7 +791,7 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                                         .spacing([12.0, 3.0])
                                         .striped(true)
                                         .show(ui, |ui| {
-                                            for h in headers.iter().take(col_count) {
+                                            for h in state.cached_headers.iter().take(col_count) {
                                                 ui.label(text(h, 11.5, palette().accent).strong());
                                             }
                                             ui.end_row();
@@ -747,30 +848,44 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                             imported,
                             failed,
                             total,
+                            rolled_back,
+                            cancelled,
                             errors,
                         } => {
-                            let bg = if *failed == 0 {
+                            let ok_clean = *failed == 0 && !*rolled_back && !*cancelled;
+                            let bg = if ok_clean {
                                 palette().soft
                             } else {
                                 palette().error_bg
                             };
-                            let fg = if *failed == 0 {
+                            let fg = if ok_clean {
                                 palette().accent
                             } else {
                                 palette().error
                             };
                             frame(bg, 10, 8).corner_radius(6).show(ui, |ui| {
-                                ui.label(
-                                    text(
-                                        msg!(
-                                            "Import finished: {imported} / {total} rows imported, {failed} failed.",
-                                            "导入完成：成功 {imported} / {total} 行，失败 {failed} 行。"
-                                        ),
-                                        12.5,
-                                        fg,
+                                let summary = if *cancelled && *rolled_back {
+                                    msg!(
+                                        "Import cancelled and rolled back (0 / {total} rows committed).",
+                                        "导入已取消并回滚（已提交 0 / {total} 行）。"
                                     )
-                                    .strong(),
-                                );
+                                } else if *cancelled {
+                                    msg!(
+                                        "Import cancelled: {imported} / {total} rows imported before stop.",
+                                        "导入已取消：停止前已导入 {imported} / {total} 行。"
+                                    )
+                                } else if *rolled_back {
+                                    msg!(
+                                        "Import failed and rolled back all changes (0 / {total} rows committed).",
+                                        "导入失败并已全部回滚（已提交 0 / {total} 行）。"
+                                    )
+                                } else {
+                                    msg!(
+                                        "Import finished: {imported} / {total} rows imported, {failed} failed.",
+                                        "导入完成：成功 {imported} / {total} 行，失败 {failed} 行。"
+                                    )
+                                };
+                                ui.label(text(summary, 12.5, fg).strong());
                                 for e in errors.iter().take(6) {
                                     ui.label(text(e, 11.5, palette().error));
                                 }
@@ -791,8 +906,13 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
         ui.separator();
         ui.add_space(6.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let can_start = !is_running && !read_only && state.loaded.is_some();
-            if ui
+            let can_start = !is_running && !is_loading_file && !read_only && state.loaded.is_some();
+            if is_running {
+                if button(ui, Some(Icon::Stop), tr("Cancel import"), ButtonKind::Outline).clicked()
+                {
+                    cancel_import = true;
+                }
+            } else if ui
                 .add_enabled_ui(can_start, |ui| {
                     button(ui, Some(Icon::Import), tr("Start import"), ButtonKind::Primary)
                 })
@@ -802,6 +922,9 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                 start_import = true;
             }
             if button(ui, None, tr("Close"), ButtonKind::Ghost).clicked() {
+                if is_running {
+                    cancel_import = true;
+                }
                 close_dialog = true;
             }
             if read_only {
@@ -814,11 +937,16 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
         });
     });
 
+    if cancel_import && let Some((_, flag)) = &state.running {
+        flag.store(true, Ordering::Relaxed);
+    }
+
     if start_import && let Some(loaded) = &state.loaded {
         state.error = None;
         state.last_progress = None;
         let sheet = &loaded.sheets[state.selected_sheet];
         let (_, data_rows) = import::extract_headers_and_rows(sheet, state.first_row_header);
+        let shared_rows: Arc<[Vec<String>]> = Arc::from(data_rows);
 
         let build_result: Result<ImportJob, String> = match state.target_mode {
             TargetMode::ExistingTable => {
@@ -844,10 +972,11 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                             import_mode: state.import_mode,
                             create_table_sql: None,
                             mappings,
-                            rows: data_rows.to_vec(),
+                            rows: shared_rows,
                             empty_as_null: state.empty_as_null,
                             literal_null_as_null: state.literal_null_as_null,
                             continue_on_error: state.continue_on_error,
+                            use_transaction: state.use_transaction,
                         })
                     }
                 }
@@ -872,10 +1001,11 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
                     import_mode: ImportMode::Insert,
                     create_table_sql: Some(ddl),
                     mappings,
-                    rows: data_rows.to_vec(),
+                    rows: shared_rows,
                     empty_as_null: state.empty_as_null,
                     literal_null_as_null: state.literal_null_as_null,
                     continue_on_error: state.continue_on_error,
+                    use_transaction: state.use_transaction,
                 }
             }),
         };
@@ -883,8 +1013,9 @@ pub(super) fn show(ctx: &Context, app: &mut App, state: &mut ImportDialog) -> bo
         match build_result {
             Ok(job) => {
                 if let Some(session) = app.sessions.get(&state.profile_id) {
-                    match session.workers.start_import(job) {
-                        Ok(rx) => state.running = Some(rx),
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    match session.workers.start_import(job, Arc::clone(&cancel_flag)) {
+                        Ok(rx) => state.running = Some((rx, cancel_flag)),
                         Err(err) => state.error = Some(err),
                     }
                 } else {

@@ -3,8 +3,151 @@ use mysql::{Conn, Opts, Value, prelude::Queryable};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
 };
+
+const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CsvEncoding {
+    #[default]
+    Auto,
+    Utf8,
+    Gbk,
+}
+
+impl CsvEncoding {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Utf8, Self::Gbk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (UTF-8 / GBK)",
+            Self::Utf8 => "UTF-8",
+            Self::Gbk => "GB18030 / GBK",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32, strict: bool) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).map_err(|_| "File is too large to decode.".to_owned())?;
+    let flags = if strict { MB_ERR_INVALID_CHARS } else { 0 };
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return Err(format!(
+            "Failed to decode file using Windows code page {codepage}."
+        ));
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return Err(format!(
+            "Failed to decode file using Windows code page {codepage}."
+        ));
+    }
+    Ok(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+fn decode_csv_bytes(raw: &[u8], encoding: CsvEncoding) -> Result<(String, &'static str), String> {
+    if let Some(rest) = raw.strip_prefix(b"\xEF\xBB\xBF") {
+        let text = std::str::from_utf8(rest)
+            .map_err(|_| "File has a UTF-8 BOM but contains invalid UTF-8 bytes.".to_owned())?;
+        return Ok((text.to_owned(), "UTF-8 (BOM)"));
+    }
+    if let Some(rest) = raw.strip_prefix(b"\xFF\xFE") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return Ok((String::from_utf16_lossy(&units), "UTF-16 LE"));
+    }
+    if let Some(rest) = raw.strip_prefix(b"\xFE\xFF") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return Ok((String::from_utf16_lossy(&units), "UTF-16 BE"));
+    }
+    match encoding {
+        CsvEncoding::Utf8 => {
+            let text = std::str::from_utf8(raw).map_err(|_| {
+                "File is not valid UTF-8. Try switching CSV encoding to Auto or GB18030 / GBK."
+                    .to_owned()
+            })?;
+            Ok((text.to_owned(), "UTF-8"))
+        }
+        CsvEncoding::Gbk => {
+            #[cfg(windows)]
+            {
+                let text = decode_windows_codepage(raw, 54936, true)
+                    .or_else(|_| decode_windows_codepage(raw, 936, false))?;
+                Ok((text, "GB18030 / GBK"))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("GBK decoding is only supported on Windows.".into())
+            }
+        }
+        CsvEncoding::Auto => {
+            if let Ok(text) = std::str::from_utf8(raw) {
+                return Ok((text.to_owned(), "UTF-8"));
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(text) = decode_windows_codepage(raw, 54936, true) {
+                    return Ok((text, "GB18030"));
+                }
+                if let Ok(text) = decode_windows_codepage(raw, 936, true) {
+                    return Ok((text, "GBK"));
+                }
+            }
+            Err(
+                "Could not decode CSV as UTF-8 or GB18030/GBK. Save the file as UTF-8 or select its encoding explicitly."
+                    .into(),
+            )
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CsvDelimiter {
@@ -75,6 +218,7 @@ impl ImportMode {
 pub struct LoadedFile {
     pub path: PathBuf,
     pub is_excel: bool,
+    pub detected_encoding: Option<&'static str>,
     pub sheets: Vec<excel::SheetData>,
 }
 
@@ -103,10 +247,11 @@ pub struct ImportJob {
     pub create_table_sql: Option<String>,
     /// Pairs of `(source_col_index, target_mysql_column_name)`.
     pub mappings: Vec<(usize, String)>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Arc<[Vec<String>]>,
     pub empty_as_null: bool,
     pub literal_null_as_null: bool,
     pub continue_on_error: bool,
+    pub use_transaction: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +265,8 @@ pub enum ImportProgress {
         imported: usize,
         failed: usize,
         total: usize,
+        rolled_back: bool,
+        cancelled: bool,
         errors: Vec<String>,
     },
     Fatal(String),
@@ -144,7 +291,23 @@ fn detect_delimiter(sample: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub fn load_file(path: &Path, delimiter: CsvDelimiter) -> Result<LoadedFile, String> {
+    load_file_with_encoding(path, delimiter, CsvEncoding::Auto)
+}
+
+pub fn load_file_with_encoding(
+    path: &Path,
+    delimiter: CsvDelimiter,
+    encoding: CsvEncoding,
+) -> Result<LoadedFile, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not inspect file: {e}"))?;
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(format!(
+            "File is {:.1} MiB, which exceeds the 256 MiB import limit.",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -155,13 +318,13 @@ pub fn load_file(path: &Path, delimiter: CsvDelimiter) -> Result<LoadedFile, Str
         return Ok(LoadedFile {
             path: path.to_path_buf(),
             is_excel: true,
+            detected_encoding: None,
             sheets,
         });
     }
 
     let raw = std::fs::read(path).map_err(|e| format!("Could not read file: {e}"))?;
-    let content = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-    let text = String::from_utf8_lossy(content);
+    let (text, detected) = decode_csv_bytes(&raw, encoding)?;
     let delim = delimiter.byte().unwrap_or_else(|| {
         if ext == "tsv" {
             b'\t'
@@ -199,6 +362,7 @@ pub fn load_file(path: &Path, delimiter: CsvDelimiter) -> Result<LoadedFile, Str
     Ok(LoadedFile {
         path: path.to_path_buf(),
         is_excel: false,
+        detected_encoding: Some(detected),
         sheets: vec![excel::SheetData {
             name: sheet_name,
             rows,
@@ -223,13 +387,14 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
         }
     }
     let cleaned = out.trim_matches('_').to_owned();
-    if cleaned.is_empty() {
+    let candidate = if cleaned.is_empty() {
         fallback.to_owned()
     } else if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("c_{cleaned}")
     } else {
-        cleaned.chars().take(60).collect()
-    }
+        cleaned
+    };
+    candidate.chars().take(60).collect()
 }
 
 pub fn extract_headers_and_rows(
@@ -270,6 +435,7 @@ fn looks_like_date(s: &str) -> bool {
 fn looks_like_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 19
+        && b[..19].is_ascii()
         && looks_like_date(&s[..10])
         && matches!(b[10], b' ' | b'T')
         && b[11..13].iter().all(u8::is_ascii_digit)
@@ -279,7 +445,29 @@ fn looks_like_datetime(s: &str) -> bool {
         && b[17..19].iter().all(u8::is_ascii_digit)
 }
 
-fn infer_column_type(samples: &[&str]) -> String {
+fn decimal_digits(s: &str) -> Option<(usize, usize)> {
+    let unsigned = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    if unsigned.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (unsigned, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_digits = int_part.trim_start_matches('0').len().max(1);
+    Some((int_digits, frac_part.len()))
+}
+
+fn infer_column_type<'a>(samples: impl Iterator<Item = &'a str>) -> String {
     let mut non_empty = 0usize;
     let mut all_i32 = true;
     let mut all_i64 = true;
@@ -288,6 +476,8 @@ fn infer_column_type(samples: &[&str]) -> String {
     let mut all_datetime = true;
     let mut has_leading_zero_code = false;
     let mut max_chars = 0usize;
+    let mut max_int_digits = 0usize;
+    let mut max_frac_digits = 0usize;
 
     for raw in samples {
         let s = raw.trim();
@@ -300,19 +490,24 @@ fn infer_column_type(samples: &[&str]) -> String {
         if unsigned.len() > 1 && unsigned.starts_with('0') && !unsigned.starts_with("0.") {
             has_leading_zero_code = true;
         }
-        if s.parse::<i32>().is_err() {
+        if all_i32 && s.parse::<i32>().is_err() {
             all_i32 = false;
         }
-        if s.parse::<i64>().is_err() {
+        if all_i64 && s.parse::<i64>().is_err() {
             all_i64 = false;
         }
-        if s.parse::<f64>().is_err() || s.contains(['e', 'E']) {
-            all_decimal = false;
+        if all_decimal {
+            if let Some((i_d, f_d)) = decimal_digits(s) {
+                max_int_digits = max_int_digits.max(i_d);
+                max_frac_digits = max_frac_digits.max(f_d);
+            } else {
+                all_decimal = false;
+            }
         }
-        if !looks_like_date(s) {
+        if all_date && !looks_like_date(s) {
             all_date = false;
         }
-        if !looks_like_datetime(s) {
+        if all_datetime && !looks_like_datetime(s) {
             all_datetime = false;
         }
     }
@@ -328,7 +523,11 @@ fn infer_column_type(samples: &[&str]) -> String {
             return "BIGINT".into();
         }
         if all_decimal {
-            return "DECIMAL(18, 4)".into();
+            let scale = max_frac_digits.clamp(4, 30);
+            let precision = (max_int_digits + scale).clamp(18, 65);
+            if max_int_digits + scale <= 65 {
+                return format!("DECIMAL({precision}, {scale})");
+            }
         }
     }
     if all_date {
@@ -350,7 +549,6 @@ fn infer_column_type(samples: &[&str]) -> String {
 
 pub fn infer_new_columns(headers: &[String], rows: &[Vec<String>]) -> Vec<NewColumnSpec> {
     let mut used = HashSet::<String>::new();
-    let sample_limit = rows.len().min(200);
     headers
         .iter()
         .enumerate()
@@ -359,14 +557,16 @@ pub fn infer_new_columns(headers: &[String], rows: &[Vec<String>]) -> Vec<NewCol
             let mut unique = base.clone();
             let mut suffix = 2usize;
             while !used.insert(unique.to_ascii_lowercase()) {
-                unique = format!("{base}_{suffix}");
+                let tail = format!("_{suffix}");
+                let prefix: String = base
+                    .chars()
+                    .take(60usize.saturating_sub(tail.len()))
+                    .collect();
+                unique = format!("{prefix}{tail}");
                 suffix += 1;
             }
-            let samples: Vec<&str> = rows[..sample_limit]
-                .iter()
-                .filter_map(|r| r.get(idx).map(String::as_str))
-                .collect();
-            let sql_type = infer_column_type(&samples);
+            let sql_type =
+                infer_column_type(rows.iter().filter_map(|r| r.get(idx).map(String::as_str)));
             NewColumnSpec {
                 source_idx: idx,
                 include: true,
@@ -490,6 +690,7 @@ pub fn run_import(
     job: ImportJob,
     tx: Sender<ImportProgress>,
     wake: eframe::egui::Context,
+    cancel: Arc<AtomicBool>,
 ) {
     let send = |msg: ImportProgress| {
         let _ = tx.send(msg);
@@ -525,12 +726,33 @@ pub fn run_import(
         return;
     }
 
+    let in_tx = if job.use_transaction {
+        if let Err(err) = conn.query_drop("START TRANSACTION") {
+            send(ImportProgress::Fatal(db::Failure::from(err).display_text()));
+            return;
+        }
+        true
+    } else {
+        false
+    };
+
     if job.target_mode == TargetMode::ExistingTable
         && job.import_mode == ImportMode::TruncateThenInsert
-        && let Err(err) = conn.query_drop(format!("TRUNCATE TABLE {qualified_table}"))
     {
-        send(ImportProgress::Fatal(db::Failure::from(err).display_text()));
-        return;
+        // Use DELETE inside a transaction so failures or cancellations roll back cleanly
+        // instead of TRUNCATE TABLE's implicit commit leaving an empty table.
+        let clear_sql = if in_tx {
+            format!("DELETE FROM {qualified_table}")
+        } else {
+            format!("TRUNCATE TABLE {qualified_table}")
+        };
+        if let Err(err) = conn.query_drop(clear_sql) {
+            if in_tx {
+                let _ = conn.query_drop("ROLLBACK");
+            }
+            send(ImportProgress::Fatal(db::Failure::from(err).display_text()));
+            return;
+        }
     }
 
     let verb = match job.import_mode {
@@ -560,6 +782,18 @@ pub fn run_import(
     });
 
     for (batch_idx, chunk) in job.rows.chunks(BATCH_SIZE).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let rolled_back = in_tx && conn.query_drop("ROLLBACK").is_ok();
+            send(ImportProgress::Done {
+                imported: if rolled_back { 0 } else { imported },
+                failed: total.saturating_sub(if rolled_back { 0 } else { imported }),
+                total,
+                rolled_back,
+                cancelled: true,
+                errors: vec!["Import cancelled by user.".into()],
+            });
+            return;
+        }
         let row_base = batch_idx * BATCH_SIZE + 1;
         let placeholders = vec![single_placeholders.as_str(); chunk.len()].join(", ");
         let batch_sql = format!("{verb} {qualified_table} ({col_list}) VALUES {placeholders}");
@@ -581,16 +815,31 @@ pub fn run_import(
             Err(batch_err) => {
                 if !job.continue_on_error {
                     let msg = db::Failure::from(batch_err).display_text();
+                    let rolled_back = in_tx && conn.query_drop("ROLLBACK").is_ok();
                     send(ImportProgress::Done {
-                        imported,
-                        failed: total.saturating_sub(imported),
+                        imported: if rolled_back { 0 } else { imported },
+                        failed: total.saturating_sub(if rolled_back { 0 } else { imported }),
                         total,
+                        rolled_back,
+                        cancelled: false,
                         errors: vec![format!("Batch starting at row {row_base}: {msg}")],
                     });
                     return;
                 }
                 // Fall back to row-by-row inserts so valid rows still succeed.
                 for (offset, row) in chunk.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        let rolled_back = in_tx && conn.query_drop("ROLLBACK").is_ok();
+                        send(ImportProgress::Done {
+                            imported: if rolled_back { 0 } else { imported },
+                            failed: total.saturating_sub(if rolled_back { 0 } else { imported }),
+                            total,
+                            rolled_back,
+                            cancelled: true,
+                            errors: vec!["Import cancelled by user.".into()],
+                        });
+                        return;
+                    }
                     let row_params: Vec<Value> = job
                         .mappings
                         .iter()
@@ -622,10 +871,21 @@ pub fn run_import(
         });
     }
 
+    if in_tx && let Err(err) = conn.query_drop("COMMIT") {
+        let _ = conn.query_drop("ROLLBACK");
+        send(ImportProgress::Fatal(format!(
+            "Failed to commit import transaction: {}",
+            db::Failure::from(err).display_text()
+        )));
+        return;
+    }
+
     send(ImportProgress::Done {
         imported,
         failed,
         total,
+        rolled_back: false,
+        cancelled: false,
         errors,
     });
 }
@@ -703,5 +963,49 @@ mod tests {
         assert_eq!(mapped[0].target_column.as_deref(), Some("user_id"));
         assert_eq!(mapped[1].target_column.as_deref(), Some("name"));
         assert_eq!(mapped[2].target_column, None);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_full_row_scan_dynamic_decimal_and_long_identifiers() {
+        // Regression test: >= 19 bytes of CJK text must not panic inside looks_like_datetime
+        let headers = vec!["title".into(), "mixed".into(), "precise".into()];
+        let mut rows: Vec<Vec<String>> = (0..250)
+            .map(|i| {
+                vec![
+                    "这是一个超过十九字节的中文描述文本".into(),
+                    i.to_string(),
+                    "1234567890123456.123456".into(),
+                ]
+            })
+            .collect();
+        // Put a non-integer string past row 200 to verify full-dataset inference
+        rows[240][1] = "not_an_int".into();
+
+        let cols = infer_new_columns(&headers, &rows);
+        assert_eq!(cols[0].sql_type, "VARCHAR(128)");
+        assert_eq!(cols[1].sql_type, "VARCHAR(128)");
+        assert_eq!(cols[2].sql_type, "DECIMAL(22, 6)");
+
+        // Digit-prefixed identifier longer than 60 chars must stay <= 60 chars
+        let long_digit_name = format!("1{}", "a".repeat(70));
+        let sanitized = sanitize_identifier(&long_digit_name, "col");
+        assert!(sanitized.starts_with("c_"));
+        assert!(sanitized.chars().count() <= 60);
+
+        #[cfg(windows)]
+        {
+            // GBK bytes for "姓名,年龄\r\n张三,30\r\n"
+            let gbk_bytes: &[u8] = &[
+                0xD0, 0xD5, 0xC3, 0xFB, b',', 0xC4, 0xEA, 0xC1, 0xE4, b'\r', b'\n', 0xD5, 0xC5,
+                0xC8, 0xFD, b',', b'3', b'0', b'\r', b'\n',
+            ];
+            let path = std::env::temp_dir().join("dockline_gbk_test.csv");
+            std::fs::write(&path, gbk_bytes).unwrap();
+            let loaded =
+                load_file_with_encoding(&path, CsvDelimiter::Auto, CsvEncoding::Auto).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(loaded.sheets[0].rows[0], vec!["姓名", "年龄"]);
+            assert_eq!(loaded.sheets[0].rows[1], vec!["张三", "30"]);
+        }
     }
 }

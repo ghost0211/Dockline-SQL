@@ -110,6 +110,8 @@ pub(super) struct Monitor {
     pub data: Load<db::Grid>,
     pub loading: bool,
     pub last_updated: Option<Instant>,
+    pub last_attempt: Option<Instant>,
+    pub consecutive_errors: u32,
     pub prev_status: Option<(Instant, HashMap<String, f64>)>,
     pub curr_status: Option<(Instant, HashMap<String, f64>)>,
     pub auto_refresh_secs: u64,
@@ -137,6 +139,8 @@ impl Monitor {
             data: Load::Loading,
             loading: true,
             last_updated: None,
+            last_attempt: None,
+            consecutive_errors: 0,
             prev_status: None,
             curr_status: None,
             auto_refresh_secs: if kind == db::MonitorKind::Processes {
@@ -168,8 +172,10 @@ impl Monitor {
         }
         self.loading = false;
         let now = Instant::now();
+        self.last_attempt = Some(now);
         if let Ok(grid) = &result {
             self.last_updated = Some(now);
+            self.consecutive_errors = 0;
             if kind == db::MonitorKind::Status {
                 let map = extract_numeric_kv(grid);
                 if let Some(prev) = self.curr_status.take() {
@@ -177,6 +183,8 @@ impl Monitor {
                 }
                 self.curr_status = Some((now, map));
             }
+        } else {
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1).min(6);
         }
         self.data = result.into();
     }
@@ -189,6 +197,8 @@ impl Monitor {
         self.data = Load::Loading;
         self.loading = true;
         self.last_updated = None;
+        self.last_attempt = None;
+        self.consecutive_errors = 0;
         self.prev_status = None;
         self.curr_status = None;
         self.selected_key = None;
@@ -356,10 +366,18 @@ pub(super) fn show(
         .and_then(|s| s.info.as_ref())
         .map(|i| u64::from(i.id));
 
-    // Auto-refresh scheduling (only when online and not already loading).
+    // Auto-refresh scheduling with exponential backoff on errors (only when online and not already loading).
     if online && monitor.auto_refresh_secs > 0 && monitor.kind != db::MonitorKind::Variables {
-        let interval = Duration::from_secs(monitor.auto_refresh_secs);
-        if let Some(last) = monitor.last_updated {
+        let backoff_mult = 1u64
+            .checked_shl(monitor.consecutive_errors.min(4))
+            .unwrap_or(16);
+        let interval = Duration::from_secs(
+            monitor
+                .auto_refresh_secs
+                .saturating_mul(backoff_mult)
+                .min(60),
+        );
+        if let Some(last) = monitor.last_attempt.or(monitor.last_updated) {
             let elapsed = last.elapsed();
             if !monitor.loading && elapsed >= interval {
                 monitor.loading = true;
@@ -987,7 +1005,8 @@ fn show_variables(
                     }
                 });
 
-            if let Some(sel) = monitor.selected_key.as_deref()
+            if monitor.global
+                && let Some(sel) = monitor.selected_key.as_deref()
                 && let Some(row) = grid.rows.iter().find(|r| cell_text(r, 0) == sel)
             {
                 let cur_val = cell_text(row, 1).to_owned();
@@ -996,7 +1015,7 @@ fn show_variables(
                         button(
                             ui,
                             Some(Icon::Sliders),
-                            tr("Edit value…"),
+                            tr("Edit GLOBAL value…"),
                             ButtonKind::Outline,
                         )
                     })
@@ -1004,20 +1023,27 @@ fn show_variables(
                     .on_hover_text(if read_only {
                         tr("Disabled on read-only connections")
                     } else {
-                        tr("Modify this MySQL variable dynamically (SET GLOBAL/SESSION)")
+                        tr("Modify this MySQL GLOBAL variable dynamically (SET GLOBAL)")
                     })
                     .clicked()
                 {
                     monitor.editing_var = Some(EditingVar {
                         name: sel.to_owned(),
                         value: cur_val,
-                        global: monitor.global,
+                        global: true,
                     });
                 }
+            } else if !monitor.global {
+                ui.label(text(
+                    tr("SESSION variables are read-only here (use SET SESSION in a query tab)"),
+                    11.5,
+                    palette().muted,
+                ));
             }
         });
 
         if let Some(mut edit) = monitor.editing_var.clone() {
+            edit.global = true;
             ui.add_space(6.0);
             let mut keep = true;
             frame(palette().canvas, 10, 8)
@@ -1032,8 +1058,7 @@ fn show_variables(
                                 .strong()
                                 .color(palette().ink),
                         );
-                        ui.selectable_value(&mut edit.global, true, "GLOBAL");
-                        ui.selectable_value(&mut edit.global, false, "SESSION");
+                        pill(ui, "GLOBAL", palette().soft, palette().accent);
                         ui.add(
                             TextEdit::singleline(&mut edit.value)
                                 .font(TextStyle::Monospace)
@@ -1044,7 +1069,7 @@ fn show_variables(
                                 tab: tab_id,
                                 name: edit.name.clone(),
                                 value: edit.value.clone(),
-                                global: edit.global,
+                                global: true,
                             });
                             keep = false;
                         }

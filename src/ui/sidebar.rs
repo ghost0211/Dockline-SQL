@@ -569,6 +569,18 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
         });
 }
 
+fn contains_lower(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schema_tree(
     ui: &mut Ui,
@@ -584,7 +596,7 @@ fn schema_tree(
     if schemas.is_empty() {
         ui.label(text(tr("No visible schemas"), 12.0, palette().nav_muted));
     }
-    let matches_filter = |name: &str| filter.is_empty() || name.to_lowercase().contains(filter);
+    let matches_filter = |name: &str| contains_lower(name, filter);
     let has_match = |group: &ObjectGroup| {
         matches!(&group.objects,
         Some(Load::Ready(objects)) if objects.iter().any(|object| matches_filter(&object.name)))
@@ -626,11 +638,8 @@ fn schema_tree(
                     actions.push(Action::UseSchema(id.into(), schema.clone()));
                     ui.close();
                 }
-                if ui.button(tr("Use schema in a new query")).clicked() {
-                    actions.push(Action::QueryWith(
-                        id.into(),
-                        format!("USE {};\n", db::identifier(schema)),
-                    ));
+                if ui.button(tr("New query")).clicked() {
+                    actions.push(Action::NewQueryInSchema(id.into(), schema.clone()));
                     ui.close();
                 }
                 if ui.button(tr("Command-line console")).clicked() {
@@ -727,21 +736,63 @@ fn schema_tree(
                             loading_label(ui, tr("No visible objects"), 44.0)
                         }
                         Some(Load::Ready(objects)) => {
-                            for object in objects
-                                .iter()
-                                .filter(|object| schema_matches || matches_filter(&object.name))
-                            {
-                                ui.push_id(&object.name, |ui| {
-                                    object_row(
-                                        ui,
-                                        id,
-                                        session,
-                                        object,
-                                        selected == Some(object),
-                                        results,
-                                        actions,
-                                    )
-                                });
+                            let has_expanded = kind.has_rows()
+                                && session.expanded_tables.iter().any(|(s, _)| s == schema);
+                            if !has_expanded && objects.len() > 60 {
+                                // Fast viewport culling for large flat object lists without expanded child columns.
+                                let matching: Vec<&db::SchemaObject> = objects
+                                    .iter()
+                                    .filter(|object| schema_matches || matches_filter(&object.name))
+                                    .collect();
+                                let row_h = 24.0 + ui.spacing().item_spacing.y;
+                                let top_y = ui.cursor().top();
+                                let clip = ui.clip_rect();
+                                let first = if clip.top() > top_y {
+                                    (((clip.top() - top_y) / row_h).floor() as usize)
+                                        .saturating_sub(2)
+                                        .min(matching.len())
+                                } else {
+                                    0
+                                };
+                                let visible_budget =
+                                    ((clip.height() / row_h).ceil() as usize).saturating_add(5);
+                                let last = (first + visible_budget).min(matching.len());
+                                if first > 0 {
+                                    ui.add_space(first as f32 * row_h);
+                                }
+                                for object in &matching[first..last] {
+                                    ui.push_id(&object.name, |ui| {
+                                        object_row(
+                                            ui,
+                                            id,
+                                            session,
+                                            object,
+                                            selected == Some(*object),
+                                            results,
+                                            actions,
+                                        )
+                                    });
+                                }
+                                if last < matching.len() {
+                                    ui.add_space((matching.len() - last) as f32 * row_h);
+                                }
+                            } else {
+                                for object in objects
+                                    .iter()
+                                    .filter(|object| schema_matches || matches_filter(&object.name))
+                                {
+                                    ui.push_id(&object.name, |ui| {
+                                        object_row(
+                                            ui,
+                                            id,
+                                            session,
+                                            object,
+                                            selected == Some(object),
+                                            results,
+                                            actions,
+                                        )
+                                    });
+                                }
                             }
                         }
                         Some(Load::Error(error)) => loading_label(ui, error, 44.0),
@@ -770,7 +821,8 @@ fn object_row(
     let expanded = expandable
         && session
             .expanded_tables
-            .contains(&(object.schema.clone(), object.name.clone()));
+            .iter()
+            .any(|(s, n)| s == &object.schema && n == &object.name);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     let arrow_rect = expandable.then(|| {
         Rect::from_min_size(
@@ -1132,10 +1184,12 @@ mod tests {
                     version: "8.0.36".into(),
                     id: 1,
                     cancel_token: None,
+                    tls_tunnel_downgraded: false,
                 }),
                 running: None,
                 cancelling: false,
                 in_transaction: false,
+                no_backslash_escapes: false,
                 schemas: Load::Ready(vec!["shop".into()]),
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
@@ -1276,10 +1330,12 @@ mod tests {
                     version: "8.0.36".into(),
                     id: 1,
                     cancel_token: None,
+                    tls_tunnel_downgraded: false,
                 }),
                 running: None,
                 cancelling: false,
                 in_transaction: false,
+                no_backslash_escapes: false,
                 schemas: Load::Ready(vec!["shop".into()]),
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
@@ -1363,5 +1419,168 @@ mod tests {
         assert_eq!(groups[1].1, vec![3, 2]);
         assert_eq!(groups[2].0.as_deref(), Some(""));
         assert_eq!(groups[2].1, vec![5, 4]);
+    }
+
+    #[test]
+    fn schema_context_menu_new_query_selects_schema_without_injecting_use_sql() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.profiles = vec![Profile {
+            id: "srv-1".into(),
+            name: "Unified Dev".into(),
+            ..Profile::default()
+        }];
+        app.sessions.insert(
+            "srv-1".into(),
+            Session {
+                default_schema: None,
+                columns: HashMap::new(),
+                expanded_tables: HashSet::new(),
+                workers: db::Workers::dummy(ctx.clone()),
+                info: Some(db::SessionInfo {
+                    version: "8.0.43".into(),
+                    id: 1,
+                    cancel_token: None,
+                    tls_tunnel_downgraded: false,
+                }),
+                running: None,
+                cancelling: false,
+                in_transaction: false,
+                no_backslash_escapes: false,
+                schemas: Load::Ready(vec!["app".into(), "erow_biz".into()]),
+                expanded: HashSet::new(),
+                groups: HashMap::new(),
+            },
+        );
+
+        let render = |app: &mut App, events: Vec<Event>| {
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, app, &mut actions);
+                },
+            );
+            (output, actions)
+        };
+
+        fn find_text_center(shape: &Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == needle => Some(t.pos + t.galley.size() * 0.5),
+                Shape::Vec(list) => list.iter().find_map(|s| find_text_center(s, needle)),
+                _ => None,
+            }
+        }
+
+        let (initial, _) = render(&mut app, vec![]);
+        let pos = initial
+            .shapes
+            .iter()
+            .find_map(|s| find_text_center(&s.shape, "erow_biz"))
+            .expect("erow_biz schema row should be visible");
+
+        let _ = render(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = render(
+            &mut app,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let (opened, _) = render(&mut app, vec![]);
+        let btn_pos = opened
+            .shapes
+            .iter()
+            .find_map(|s| {
+                find_text_center(&s.shape, "New query")
+                    .or_else(|| find_text_center(&s.shape, "新建查询"))
+            })
+            .expect("schema context menu should display 'New query' / '新建查询'");
+        assert!(
+            !opened.shapes.iter().any(|s| {
+                has_text(&s.shape, "Use schema in a new query")
+                    || has_text(&s.shape, "在新建查询中使用此数据库")
+            }),
+            "schema context menu should no longer display old verbose label"
+        );
+        let _ = render(
+            &mut app,
+            vec![
+                Event::PointerMoved(btn_pos),
+                Event::PointerButton {
+                    pos: btn_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (_, actions) = render(
+            &mut app,
+            vec![Event::PointerButton {
+                pos: btn_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::NewQueryInSchema(p, s) if p == "srv-1" && s == "erow_biz"
+            )),
+            "clicking 'New query' on schema should emit Action::NewQueryInSchema"
+        );
+
+        let before = app.tabs.len();
+        for act in actions {
+            app.action(&ctx, act);
+        }
+        assert_eq!(app.tabs.len(), before + 1);
+        let tab = app.active_tab().expect("new query tab should be active");
+        assert_eq!(tab.profile.as_deref(), Some("srv-1"));
+        match &tab.content {
+            Content::Query(q) => {
+                assert!(
+                    q.sql.is_empty(),
+                    "new query SQL should be empty, got: {}",
+                    q.sql
+                );
+                assert_eq!(q.schema.as_deref(), Some("erow_biz"));
+            }
+            _ => panic!("expected query tab"),
+        }
+
+        // Opening another tab from a different schema should keep each tab's schema distinct.
+        let erow_tab_id = tab.id;
+        app.action(&ctx, Action::NewQueryInSchema("srv-1".into(), "app".into()));
+        let app_tab = app.active_tab().expect("second query tab should be active");
+        assert!(matches!(
+            &app_tab.content,
+            Content::Query(q) if q.schema.as_deref() == Some("app") && q.sql.is_empty()
+        ));
+        app.action(&ctx, Action::Activate(erow_tab_id));
+        let switched = app.active_tab().expect("first query tab should be active");
+        assert!(matches!(
+            &switched.content,
+            Content::Query(q) if q.schema.as_deref() == Some("erow_biz")
+        ));
     }
 }

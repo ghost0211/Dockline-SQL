@@ -77,10 +77,35 @@ pub const API_PRESETS: &[ApiPreset] = &[
     },
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub enum TraceItem {
+    Thinking {
+        text: String,
+        summary: Option<String>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        input: String,
+        output: String,
+        status: ToolStatus,
+        duration_ms: Option<u64>,
+    },
+    Note(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
+    pub trace: Vec<TraceItem>,
     pub updated_file: Option<PathBuf>,
 }
 
@@ -786,14 +811,13 @@ fn fetch_agy_models(settings: &AiSettings) -> Result<ModelCatalog, String> {
         .ok_or_else(|| "Could not find AGY CLI executable.".to_owned())?;
     let mut cmd = build_cli_command(&bin);
     cmd.arg("models");
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run agy models: {e}"))?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let (_, stdout, stderr) = run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(20),
+        256 * 1024,
+        "agy models",
+    )?;
+    let combined = format!("{stdout}\n{stderr}");
     let mut catalog = parse_agy_models_output(&combined)?;
     catalog.source = "agy models".into();
     Ok(catalog)
@@ -875,10 +899,12 @@ fn fetch_pi_models(settings: &AiSettings) -> Result<ModelCatalog, String> {
         .ok_or_else(|| "Could not find Pi CLI executable.".to_owned())?;
     let mut cmd = build_cli_command(&bin);
     cmd.arg("--list-models");
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run pi --list-models: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (_, stdout, _) = run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(20),
+        256 * 1024,
+        "pi --list-models",
+    )?;
     let mut catalog = parse_pi_models_output(&stdout)?;
     if let Some(home) = home_dir()
         && let Ok(raw) = fs::read_to_string(home.join(".pi").join("agent").join("settings.json"))
@@ -972,6 +998,21 @@ pub fn parse_pi_models_output(output: &str) -> Result<ModelCatalog, String> {
 
 #[derive(Clone, Debug)]
 pub enum AiEvent {
+    Status(String),
+    ThinkingDelta(String),
+    ThinkingSummary(String),
+    ToolStart {
+        id: String,
+        name: String,
+        input: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        output: String,
+        failed: bool,
+        duration_ms: Option<u64>,
+    },
     Delta(String),
     Done {
         full_text: String,
@@ -1028,6 +1069,44 @@ pub fn sync_tab_backing_file(
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     profiles::write_atomic(&active_context_path(), &bytes).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Deletes a tab's temporary draft mirror file from `drafts/` if present.
+pub fn remove_draft_file(tab_id: u64) {
+    let _ = fs::remove_file(draft_path(tab_id));
+}
+
+/// Removes all temporary draft mirror files from `drafts/` (e.g. on exit).
+pub fn cleanup_draft_files() {
+    let dir = config_dir().join("drafts");
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "sql") {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let _ = fs::remove_file(active_context_path());
+}
+
+/// Asynchronously mirrors the active tab context for AI tooling on a coalescing background thread
+/// so keystrokes on the UI thread never block on disk I/O.
+pub fn sync_tab_backing_file_async(snapshot: TabContextSnapshot) {
+    static TX: OnceLock<Sender<TabContextSnapshot>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<TabContextSnapshot>();
+        thread::spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let _ = sync_tab_backing_file(&latest, false);
+            }
+        });
+        tx
+    });
+    let _ = tx.send(snapshot);
 }
 
 pub fn detect_external_file_update(backing_file: &Path, before_sql: &str) -> Option<String> {
@@ -1293,11 +1372,10 @@ pub fn detected_agents() -> Vec<DetectedAgent> {
     {
         return list.clone();
     }
-    let fresh = scan_detected_agents();
-    if let Ok(mut guard) = detected_cache().write() {
-        *guard = Some(fresh.clone());
-    }
-    fresh
+    LocalAgentKind::ALL
+        .iter()
+        .map(|&kind| DetectedAgent { kind, path: None })
+        .collect()
 }
 
 pub fn refresh_detected_agents() -> Vec<DetectedAgent> {
@@ -1306,6 +1384,49 @@ pub fn refresh_detected_agents() -> Vec<DetectedAgent> {
         *guard = Some(fresh.clone());
     }
     fresh
+}
+
+pub fn refresh_detected_agents_async(ctx: Context) {
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+    if REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || {
+        let _ = refresh_detected_agents();
+        REFRESHING.store(false, Ordering::Release);
+        ctx.request_repaint();
+    });
+}
+
+/// Non-blocking agent binary lookup for UI rendering: uses cached auto-detection results
+/// (triggering a background scan if uninitialized) instead of spawning `where.exe` per frame.
+pub fn resolve_agent_binary_cached(
+    kind: LocalAgentKind,
+    custom_path: &str,
+    ctx: &Context,
+) -> Option<PathBuf> {
+    let custom = custom_path.trim();
+    if !custom.is_empty() {
+        let p = PathBuf::from(custom);
+        if is_existing_file(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(guard) = detected_cache().read()
+        && let Some(list) = guard.as_ref()
+    {
+        return list
+            .iter()
+            .find(|a| a.kind == kind)
+            .and_then(|a| a.path.clone());
+    }
+    if !cfg!(test) {
+        refresh_detected_agents_async(ctx.clone());
+    }
+    None
 }
 
 pub fn extract_sql_blocks(markdown: &str) -> Vec<String> {
@@ -1430,7 +1551,7 @@ fn build_context_block(
     if for_local_agent {
         if settings.agent_allow_file_edit {
             ctx.push_str(
-                "- File access note: If the user asks to edit the current SQL file directly, you may edit the Backing SQL file path above; otherwise return SQL inside a ```sql code block.\n",
+                "- File access note: If the user asks to edit the active SQL directly, edit ONLY the sandboxed `active.sql` file in the current working directory; otherwise return SQL inside a ```sql code block.\n",
             );
         } else {
             ctx.push_str(
@@ -1443,26 +1564,56 @@ fn build_context_block(
         ctx.push_str(snapshot.schema_summary.trim());
         ctx.push('\n');
     }
-    if !snapshot.selection.trim().is_empty() {
-        ctx.push_str("\n[Selected SQL in Active Tab]\n```sql\n");
-        ctx.push_str(snapshot.selection.trim());
-        ctx.push_str("\n```\n");
-    }
-    if settings.include_editor_sql && !snapshot.full_sql.trim().is_empty() {
-        ctx.push_str("\n[Current Tab SQL Content]\n```sql\n");
-        ctx.push_str(&truncate_sql_around_line(
-            &snapshot.full_sql,
-            snapshot.cursor_line,
-            8_000,
-        ));
-        ctx.push_str("\n```\n");
-    }
-    if let Some(err) = &snapshot.last_error {
-        ctx.push_str("\n[Latest MySQL Error]\n");
-        ctx.push_str(err);
-        ctx.push('\n');
+    if settings.include_editor_sql {
+        if !snapshot.selection.trim().is_empty() {
+            ctx.push_str("\n[Selected SQL in Active Tab]\n```sql\n");
+            ctx.push_str(snapshot.selection.trim());
+            ctx.push_str("\n```\n");
+        }
+        if !snapshot.full_sql.trim().is_empty() {
+            ctx.push_str("\n[Current Tab SQL Content]\n```sql\n");
+            ctx.push_str(&truncate_sql_around_line(
+                &snapshot.full_sql,
+                snapshot.cursor_line,
+                8_000,
+            ));
+            ctx.push_str("\n```\n");
+        }
+        if let Some(err) = &snapshot.last_error {
+            ctx.push_str("\n[Latest MySQL Error]\n");
+            ctx.push_str(err);
+            ctx.push('\n');
+        }
     }
     ctx
+}
+
+/// RAII temporary sandbox directory so local CLI agents only ever see a single isolated copy
+/// of the active SQL buffer and never receive write access to the user's real workspace folder.
+struct AgentSandbox {
+    dir: PathBuf,
+    sql_file: PathBuf,
+}
+
+impl AgentSandbox {
+    fn create(snapshot: &TabContextSnapshot, include_sql: bool) -> Result<Self, String> {
+        let dir = config_dir()
+            .join("agent_sandbox")
+            .join(format!("run-{}", profiles::new_id()));
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not create agent sandbox: {e}"))?;
+        let sql_file = dir.join("active.sql");
+        if include_sql {
+            fs::write(&sql_file, &snapshot.full_sql)
+                .map_err(|e| format!("Could not stage SQL copy in sandbox: {e}"))?;
+        }
+        Ok(Self { dir, sql_file })
+    }
+}
+
+impl Drop for AgentSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1485,60 +1636,77 @@ pub fn start_request(
             ctx.request_repaint();
         };
 
-        let sync_real = settings.engine == AiEngine::LocalAgent && settings.agent_allow_file_edit;
-        if let Err(err) = sync_tab_backing_file(&snapshot, sync_real) {
-            // Non-fatal for Direct API, warn only for Local Agent if file sync failed.
-            if settings.engine == AiEngine::LocalAgent {
-                send(AiEvent::Error(format!(
-                    "Could not sync active tab backing file: {err}"
-                )));
-                return;
-            }
-        }
-
         let before_sql = snapshot.full_sql.clone();
-        let result = match settings.engine {
-            AiEngine::DirectApi => run_direct_api(
-                &settings,
-                &api_key,
-                &snapshot,
-                &history,
-                &user_prompt,
-                sql_only,
-                &tx,
-                &ctx,
-                &cancel_worker,
-            ),
-            AiEngine::LocalAgent => run_local_agent(
-                &settings,
-                &snapshot,
-                &history,
-                &user_prompt,
-                sql_only,
-                &tx,
-                &ctx,
-                &cancel_worker,
-            ),
-        };
-
-        match result {
-            Ok(full_text) => {
-                let updated_file_content =
-                    if settings.engine == AiEngine::LocalAgent && settings.agent_allow_file_edit {
-                        detect_external_file_update(&snapshot.backing_file, &before_sql)
-                    } else {
-                        None
-                    };
-                send(AiEvent::Done {
-                    full_text,
-                    updated_file_content,
-                });
+        match settings.engine {
+            AiEngine::DirectApi => {
+                let result = run_direct_api(
+                    &settings,
+                    &api_key,
+                    &snapshot,
+                    &history,
+                    &user_prompt,
+                    sql_only,
+                    &tx,
+                    &ctx,
+                    &cancel_worker,
+                );
+                match result {
+                    Ok(full_text) => send(AiEvent::Done {
+                        full_text,
+                        updated_file_content: None,
+                    }),
+                    Err(err) => {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            send(AiEvent::Error("Generation cancelled.".into()));
+                        } else {
+                            send(AiEvent::Error(err));
+                        }
+                    }
+                }
             }
-            Err(err) => {
-                if cancel_worker.load(Ordering::Relaxed) {
-                    send(AiEvent::Error("Generation cancelled.".into()));
-                } else {
-                    send(AiEvent::Error(err));
+            AiEngine::LocalAgent => {
+                let include_copy = settings.include_editor_sql || settings.agent_allow_file_edit;
+                let sandbox = match AgentSandbox::create(&snapshot, include_copy) {
+                    Ok(sb) => sb,
+                    Err(err) => {
+                        send(AiEvent::Error(err));
+                        return;
+                    }
+                };
+                let mut isolated_snapshot = snapshot.clone();
+                isolated_snapshot.backing_file = sandbox.sql_file.clone();
+                isolated_snapshot.is_draft = true;
+
+                let result = run_local_agent(
+                    &settings,
+                    &isolated_snapshot,
+                    &sandbox,
+                    &history,
+                    &user_prompt,
+                    sql_only,
+                    &tx,
+                    &ctx,
+                    &cancel_worker,
+                );
+                match result {
+                    Ok(full_text) => {
+                        let updated_file_content = if settings.agent_allow_file_edit {
+                            detect_external_file_update(&sandbox.sql_file, &before_sql)
+                        } else {
+                            None
+                        };
+                        send(AiEvent::Done {
+                            full_text,
+                            updated_file_content,
+                        });
+                    }
+                    Err(err) => {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            send(AiEvent::Error("Generation cancelled.".into()));
+                        } else {
+                            send(AiEvent::Error(err));
+                        }
+                    }
                 }
             }
         }
@@ -1575,19 +1743,16 @@ fn test_local_agent(settings: &AiSettings) -> Result<String, String> {
     )?;
     let mut cmd = build_cli_command(&bin);
     cmd.arg("--version");
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run {}: {e}", bin.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let (ok, stdout, stderr) = run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(15),
+        64 * 1024,
+        &bin.display().to_string(),
+    )?;
+    if !ok {
         return Err(format!("Agent exited with error: {}", stderr.trim()));
     }
-    let ver = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("ok")
-        .trim()
-        .to_owned();
+    let ver = stdout.lines().next().unwrap_or("ok").trim().to_owned();
     Ok(format!("{} · {ver}", bin.display()))
 }
 
@@ -1752,6 +1917,9 @@ fn run_direct_api(
         }
     };
 
+    let _ = tx.send(AiEvent::Status("Waiting for API response…".into()));
+    ctx.request_repaint();
+
     let mut full_text = String::new();
     let mut sse_buf = String::new();
     let mut raw_fallback = Vec::new();
@@ -1763,11 +1931,11 @@ fn run_direct_api(
         while let Some(pos) = sse_buf.find('\n') {
             let line = sse_buf[..pos].trim().to_owned();
             sse_buf.drain(..=pos);
-            if let Some(delta) = parse_sse_line(&line, protocol)
-                && !delta.is_empty()
-            {
-                full_text.push_str(&delta);
-                let _ = tx.send(AiEvent::Delta(delta));
+            for ev in parse_sse_events(&line, protocol) {
+                if let AiEvent::Delta(ref delta) = ev {
+                    full_text.push_str(delta);
+                }
+                let _ = tx.send(ev);
                 ctx.request_repaint();
             }
         }
@@ -1788,28 +1956,67 @@ fn run_direct_api(
     Ok(full_text)
 }
 
-pub fn parse_sse_line(line: &str, protocol: ApiProtocol) -> Option<String> {
-    let data = line.strip_prefix("data:")?.trim();
+pub fn parse_sse_events(line: &str, protocol: ApiProtocol) -> Vec<AiEvent> {
+    let mut events = Vec::new();
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return events;
+    };
     if data.is_empty() || data == "[DONE]" {
-        return None;
+        return events;
     }
-    let val: serde_json::Value = serde_json::from_str(data).ok()?;
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+        return events;
+    };
     match protocol {
-        ApiProtocol::OpenAiCompatible => val
-            .get("choices")?
-            .get(0)?
-            .get("delta")?
-            .get("content")?
-            .as_str()
-            .map(str::to_owned),
+        ApiProtocol::OpenAiCompatible => {
+            if let Some(delta) = val
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("delta"))
+            {
+                if let Some(thinking) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                    && !thinking.is_empty()
+                {
+                    events.push(AiEvent::ThinkingDelta(thinking.to_owned()));
+                }
+                if let Some(content) = delta.get("content").and_then(|v| v.as_str())
+                    && !content.is_empty()
+                {
+                    events.push(AiEvent::Delta(content.to_owned()));
+                }
+            }
+        }
         ApiProtocol::Anthropic => {
-            if val.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
-                val.get("delta")?.get("text")?.as_str().map(str::to_owned)
-            } else {
-                None
+            if val.get("type").and_then(|t| t.as_str()) == Some("content_block_delta")
+                && let Some(delta) = val.get("delta")
+            {
+                if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str())
+                    && !thinking.is_empty()
+                {
+                    events.push(AiEvent::ThinkingDelta(thinking.to_owned()));
+                }
+                if let Some(text) = delta.get("text").and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    events.push(AiEvent::Delta(text.to_owned()));
+                }
             }
         }
     }
+    events
+}
+
+#[cfg(test)]
+pub fn parse_sse_line(line: &str, protocol: ApiProtocol) -> Option<String> {
+    parse_sse_events(line, protocol)
+        .into_iter()
+        .find_map(|ev| match ev {
+            AiEvent::Delta(s) => Some(s),
+            _ => None,
+        })
 }
 
 fn parse_non_stream_json(raw: &str, protocol: ApiProtocol) -> Option<String> {
@@ -1831,37 +2038,834 @@ fn parse_non_stream_json(raw: &str, protocol: ApiProtocol) -> Option<String> {
     }
 }
 
-pub fn parse_agy_stream_json_line(line: &str) -> Option<String> {
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        format!(
+            "{}…",
+            trimmed
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        )
+    }
+}
+
+fn clean_shell_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip standard Windows PowerShell / cmd wrappers Codex adds around shell commands.
+    for marker in [" -Command ", " -c ", " /C ", " /c "] {
+        if let Some((_, rest)) = trimmed.split_once(marker) {
+            let inner = rest.trim();
+            let unquoted = inner
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(inner);
+            return truncate_preview(unquoted, 180);
+        }
+    }
+    truncate_preview(trimmed, 180)
+}
+
+fn summarize_tool_args(val: &serde_json::Value) -> String {
+    if let Some(s) = val.as_str() {
+        return truncate_preview(s, 180);
+    }
+    let Some(obj) = val.as_object() else {
+        return String::new();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    for key in [
+        "CommandLine",
+        "command",
+        "cmd",
+        "Path",
+        "path",
+        "file_path",
+        "TargetFile",
+        "DirectoryPath",
+        "Query",
+        "query",
+        "pattern",
+        "url",
+    ] {
+        if let Some(v) = obj.get(key).and_then(|v| v.as_str())
+            && !v.trim().is_empty()
+        {
+            let mut summary = v.trim().to_owned();
+            if matches!(key, "Path" | "path" | "file_path" | "TargetFile")
+                && let (Some(start), Some(end)) = (
+                    obj.get("StartLine")
+                        .or_else(|| obj.get("offset"))
+                        .and_then(|v| v.as_u64()),
+                    obj.get("EndLine")
+                        .or_else(|| obj.get("limit"))
+                        .and_then(|v| v.as_u64()),
+                )
+            {
+                summary.push_str(&format!(" (L{start}-{end})"));
+            }
+            return truncate_preview(&summary, 180);
+        }
+    }
+    let mut parts = Vec::new();
+    for (k, v) in obj.iter().take(4) {
+        let rendered = match v {
+            serde_json::Value::String(s) => truncate_preview(s, 60),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        parts.push(format!("{k}={rendered}"));
+    }
+    truncate_preview(&parts.join(", "), 180)
+}
+
+#[derive(Default)]
+struct AgentStreamState {
+    /// Text accumulated in the current assistant message segment (reset when a tool starts).
+    current_reply: String,
+    /// Fallback final response captured from terminal result events (e.g. AGY `result.response`).
+    fallback_reply: String,
+    /// Last fatal error reported via JSON stream (if any).
+    stream_error: Option<String>,
+    /// Tracks whether raw thinking text was streamed during this run.
+    saw_thinking_text: bool,
+    /// Tracks Codex streaming item text lengths to avoid duplicating cumulative updates.
+    item_text_lens: HashMap<String, usize>,
+}
+
+impl AgentStreamState {
+    fn push_reply_delta(&mut self, text: &str, out: &mut Vec<AiEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        self.current_reply.push_str(text);
+        out.push(AiEvent::Delta(text.to_owned()));
+    }
+
+    fn on_tool_start(&mut self, id: String, name: String, input: String, out: &mut Vec<AiEvent>) {
+        if !self.current_reply.trim().is_empty() {
+            // Preserve the last reply as fallback in case the agent ends after a tool call.
+            self.fallback_reply = self.current_reply.clone();
+            self.current_reply.clear();
+        }
+        out.push(AiEvent::ToolStart { id, name, input });
+    }
+
+    fn finish_text(&self) -> String {
+        if !self.current_reply.trim().is_empty() {
+            self.current_reply.trim_end().to_owned()
+        } else {
+            self.fallback_reply.trim_end().to_owned()
+        }
+    }
+}
+
+fn parse_codex_json_line(line: &str, state: &mut AgentStreamState, out: &mut Vec<AiEvent>) -> bool {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
-        return None;
+        return false;
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    if let Some(delta) = val
-        .get("delta")
-        .and_then(|d| d.get("text").or_else(|| d.get("content")))
-        .and_then(|s| s.as_str())
-    {
-        return Some(delta.to_owned());
-    }
-    if let Some(msg) = val.get("message").and_then(|m| m.get("content")) {
-        if let Some(s) = msg.as_str() {
-            return Some(s.to_owned());
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let Some(ev_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+
+    match ev_type {
+        "thread.started" => {
+            out.push(AiEvent::Status("Codex session started…".into()));
         }
-        if let Some(arr) = msg.as_array() {
-            let joined: String = arr
-                .iter()
-                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                .collect();
-            if !joined.is_empty() {
-                return Some(joined);
+        "turn.started" => {
+            out.push(AiEvent::Status("Thinking…".into()));
+        }
+        "item.started" | "item.updated" | "item.completed" => {
+            let Some(item) = val.get("item") else {
+                return true;
+            };
+            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex-item")
+                .to_owned();
+            let completed = ev_type == "item.completed";
+
+            match item_type {
+                "reasoning" => {
+                    let mut full = String::new();
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        full.push_str(t);
+                    } else if let Some(arr) = item.get("summary").and_then(|v| v.as_array()) {
+                        for entry in arr {
+                            let piece = entry
+                                .as_str()
+                                .or_else(|| entry.get("text").and_then(|v| v.as_str()));
+                            if let Some(p) = piece
+                                && !p.is_empty()
+                            {
+                                if !full.is_empty() {
+                                    full.push('\n');
+                                }
+                                full.push_str(p);
+                            }
+                        }
+                    }
+                    let prev_len = *state.item_text_lens.get(&id).unwrap_or(&0);
+                    if full.len() > prev_len && full.is_char_boundary(prev_len) {
+                        let delta = &full[prev_len..];
+                        if !delta.is_empty() {
+                            state.saw_thinking_text = true;
+                            out.push(AiEvent::ThinkingDelta(delta.to_owned()));
+                        }
+                        state.item_text_lens.insert(id, full.len());
+                    }
+                }
+                "command_execution" => {
+                    let cmd = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .map(clean_shell_command)
+                        .unwrap_or_default();
+                    if completed {
+                        let output = item
+                            .get("aggregated_output")
+                            .and_then(|v| v.as_str())
+                            .map(|s| truncate_preview(s, 800))
+                            .unwrap_or_default();
+                        let exit_code = item.get("exit_code").and_then(|v| v.as_i64());
+                        let failed = exit_code.is_some_and(|c| c != 0)
+                            || item.get("status").and_then(|v| v.as_str()) == Some("failed");
+                        out.push(AiEvent::ToolEnd {
+                            id,
+                            name: "shell".into(),
+                            output,
+                            failed,
+                            duration_ms: None,
+                        });
+                    } else {
+                        state.on_tool_start(id, "shell".into(), cmd, out);
+                    }
+                }
+                "mcp_tool_call" => {
+                    let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                    let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
+                    let name = if server.is_empty() {
+                        tool.to_owned()
+                    } else {
+                        format!("{server}.{tool}")
+                    };
+                    if completed {
+                        let failed = item.get("error").is_some_and(|v| !v.is_null())
+                            || item.get("status").and_then(|v| v.as_str()) == Some("failed");
+                        let output = item
+                            .get("error")
+                            .and_then(|e| e.get("message").or(Some(e)))
+                            .or_else(|| item.get("result"))
+                            .map(|v| {
+                                v.as_str()
+                                    .map(|s| truncate_preview(s, 800))
+                                    .unwrap_or_else(|| truncate_preview(&v.to_string(), 800))
+                            })
+                            .unwrap_or_default();
+                        out.push(AiEvent::ToolEnd {
+                            id,
+                            name,
+                            output,
+                            failed,
+                            duration_ms: None,
+                        });
+                    } else {
+                        let input = item
+                            .get("arguments")
+                            .map(summarize_tool_args)
+                            .unwrap_or_default();
+                        state.on_tool_start(id, name, input, out);
+                    }
+                }
+                "file_change" => {
+                    let files: Vec<String> = item
+                        .get("changes")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| {
+                                    let p = c.get("path")?.as_str()?;
+                                    let kind = c.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                    Some(if kind.is_empty() {
+                                        p.to_owned()
+                                    } else {
+                                        format!("{kind}: {p}")
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let summary = truncate_preview(&files.join(", "), 180);
+                    if completed {
+                        let failed = item.get("status").and_then(|v| v.as_str()) == Some("failed");
+                        out.push(AiEvent::ToolEnd {
+                            id,
+                            name: "file_change".into(),
+                            output: summary,
+                            failed,
+                            duration_ms: None,
+                        });
+                    } else {
+                        state.on_tool_start(id, "file_change".into(), summary, out);
+                    }
+                }
+                "web_search" => {
+                    let query = item
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_preview(s, 180))
+                        .unwrap_or_default();
+                    if completed {
+                        out.push(AiEvent::ToolEnd {
+                            id,
+                            name: "web_search".into(),
+                            output: query,
+                            failed: false,
+                            duration_ms: None,
+                        });
+                    } else {
+                        state.on_tool_start(id, "web_search".into(), query, out);
+                    }
+                }
+                "agent_message" => {
+                    if let Some(full) = item.get("text").and_then(|v| v.as_str()) {
+                        let prev_len = *state.item_text_lens.get(&id).unwrap_or(&0);
+                        if full.len() > prev_len && full.is_char_boundary(prev_len) {
+                            let delta = &full[prev_len..];
+                            if !delta.is_empty() {
+                                if prev_len == 0 && !state.current_reply.is_empty() {
+                                    state.push_reply_delta("\n\n", out);
+                                }
+                                state.push_reply_delta(delta, out);
+                            }
+                            state.item_text_lens.insert(id, full.len());
+                        }
+                    }
+                }
+                "error" => {
+                    // Ignore non-fatal Codex config deprecation warnings emitted on startup.
+                    if let Some(msg) = item.get("message").and_then(|v| v.as_str())
+                        && !msg.starts_with("Codex is ignoring")
+                    {
+                        state.stream_error = Some(msg.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
+        "turn.completed" => {
+            if !state.saw_thinking_text
+                && let Some(tokens) = val
+                    .get("usage")
+                    .and_then(|u| u.get("reasoning_output_tokens"))
+                    .and_then(|v| v.as_u64())
+                && tokens > 0
+            {
+                out.push(AiEvent::ThinkingSummary(format!(
+                    "Reasoning · {tokens} tokens"
+                )));
+            }
+        }
+        "turn.failed" | "error" => {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Codex turn failed");
+            if !msg.starts_with("Codex is ignoring") {
+                state.stream_error = Some(msg.to_owned());
+            }
+        }
+        _ => {}
     }
-    if val.get("type").and_then(|t| t.as_str()) == Some("result")
-        && let Some(res) = val.get("result").and_then(|r| r.as_str())
+    true
+}
+
+fn parse_agy_stream_json_events(
+    line: &str,
+    state: &mut AgentStreamState,
+    out: &mut Vec<AiEvent>,
+) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let Some(ev) = val.get("event").and_then(|v| v.as_str()) else {
+        return false;
+    };
+
+    match ev {
+        "init" => {
+            out.push(AiEvent::Status("AGY session started…".into()));
+        }
+        "step_update" => {
+            let Some(step) = val.get("step_update") else {
+                return true;
+            };
+            let step_type = step.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            let step_state = step.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let idx = step.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
+            let dur_ms = step
+                .get("duration_seconds")
+                .and_then(|v| v.as_f64())
+                .map(|s| (s * 1000.0).round() as u64);
+
+            match step_type {
+                "tool" => {
+                    let info = step.get("tool_info");
+                    let name = step
+                        .get("tool_name")
+                        .or_else(|| info.and_then(|i| i.get("name")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let id = format!("agy-step-{idx}");
+                    let input = info
+                        .and_then(|i| i.get("parameters"))
+                        .map(summarize_tool_args)
+                        .unwrap_or_default();
+                    if step_state.eq_ignore_ascii_case("ACTIVE") {
+                        state.on_tool_start(id, name, input, out);
+                    } else if step_state.eq_ignore_ascii_case("DONE")
+                        || step_state.eq_ignore_ascii_case("ERROR")
+                        || step_state.eq_ignore_ascii_case("FAILED")
+                    {
+                        let output = info
+                            .and_then(|i| i.get("output").or_else(|| i.get("error")))
+                            .and_then(|v| v.as_str())
+                            .map(|s| truncate_preview(s, 800))
+                            .unwrap_or_default();
+                        let failed = !step_state.eq_ignore_ascii_case("DONE");
+                        out.push(AiEvent::ToolEnd {
+                            id,
+                            name,
+                            output,
+                            failed,
+                            duration_ms: dur_ms,
+                        });
+                    }
+                }
+                "thought" | "thinking" => {
+                    if let Some(delta) = step
+                        .get("thinking_delta")
+                        .or_else(|| step.get("text_delta"))
+                        .or_else(|| step.get("text"))
+                        .and_then(|v| v.as_str())
+                        && !delta.is_empty()
+                    {
+                        state.saw_thinking_text = true;
+                        out.push(AiEvent::ThinkingDelta(delta.to_owned()));
+                    }
+                }
+                "agent_response" => {
+                    if let Some(thinking) = step
+                        .get("thinking_delta")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        state.saw_thinking_text = true;
+                        out.push(AiEvent::ThinkingDelta(thinking.to_owned()));
+                    }
+                    let text_delta = step
+                        .get("text_delta")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !text_delta.is_empty() {
+                        state.push_reply_delta(text_delta, out);
+                    } else if step_state.eq_ignore_ascii_case("DONE")
+                        && let Some(tokens) = step
+                            .get("usage")
+                            .and_then(|u| u.get("thinking_tokens"))
+                            .and_then(|v| v.as_u64())
+                        && tokens > 0
+                    {
+                        let dur_label = dur_ms
+                            .map(|ms| format!(" ({:.1}s)", ms as f64 / 1000.0))
+                            .unwrap_or_default();
+                        out.push(AiEvent::ThinkingSummary(format!(
+                            "Thought · {tokens} tokens{dur_label}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        "result" => {
+            if let Some(res) = val.get("result") {
+                if let Some(status) = res.get("status").and_then(|v| v.as_str())
+                    && !status.eq_ignore_ascii_case("SUCCESS")
+                {
+                    let err = res
+                        .get("error")
+                        .or_else(|| res.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(status);
+                    state.stream_error = Some(err.to_owned());
+                }
+                if let Some(resp) = res.get("response").and_then(|v| v.as_str())
+                    && !resp.trim().is_empty()
+                {
+                    state.fallback_reply = resp.to_owned();
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn parse_pi_json_line(line: &str, state: &mut AgentStreamState, out: &mut Vec<AiEvent>) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let Some(ev_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+
+    match ev_type {
+        "agent_start" => {
+            out.push(AiEvent::Status("Pi session started…".into()));
+        }
+        "turn_start" => {
+            out.push(AiEvent::Status("Thinking…".into()));
+        }
+        "message_update" => {
+            let Some(inner) = val.get("assistantMessageEvent") else {
+                return true;
+            };
+            let kind = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "thinking_delta" => {
+                    if let Some(delta) = inner.get("delta").and_then(|v| v.as_str())
+                        && !delta.is_empty()
+                    {
+                        state.saw_thinking_text = true;
+                        out.push(AiEvent::ThinkingDelta(delta.to_owned()));
+                    }
+                }
+                "text_delta" => {
+                    if let Some(delta) = inner.get("delta").and_then(|v| v.as_str())
+                        && !delta.is_empty()
+                    {
+                        state.push_reply_delta(delta, out);
+                    }
+                }
+                "toolcall_start" => {
+                    let id = inner
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pi-tool")
+                        .to_owned();
+                    let name = inner
+                        .get("toolName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_owned();
+                    state.on_tool_start(id, name, String::new(), out);
+                }
+                "toolcall_end" => {
+                    if let Some(tc) = inner.get("toolCall") {
+                        let id = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pi-tool")
+                            .to_owned();
+                        let name = tc
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let input = tc
+                            .get("arguments")
+                            .map(summarize_tool_args)
+                            .unwrap_or_default();
+                        state.on_tool_start(id, name, input, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        "tool_execution_start" => {
+            let id = val
+                .get("toolCallId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pi-tool")
+                .to_owned();
+            let name = val
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_owned();
+            let input = val.get("args").map(summarize_tool_args).unwrap_or_default();
+            state.on_tool_start(id, name, input, out);
+        }
+        "tool_execution_end" => {
+            let id = val
+                .get("toolCallId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pi-tool")
+                .to_owned();
+            let name = val
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_owned();
+            let failed = val
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let output = val
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .map(|s| truncate_preview(&s, 800))
+                .unwrap_or_default();
+            out.push(AiEvent::ToolEnd {
+                id,
+                name,
+                output,
+                failed,
+                duration_ms: None,
+            });
+        }
+        "message_end" => {
+            if let Some(msg) = val.get("message") {
+                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if role == "toolResult" {
+                    let id = msg
+                        .get("toolCallId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pi-tool")
+                        .to_owned();
+                    let name = msg
+                        .get("toolName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let failed = msg
+                        .get("isError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let duration_ms = msg.get("durationMs").and_then(|v| v.as_u64());
+                    let output = msg
+                        .get("content")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .map(|s| truncate_preview(&s, 800))
+                        .unwrap_or_default();
+                    out.push(AiEvent::ToolEnd {
+                        id,
+                        name,
+                        output,
+                        failed,
+                        duration_ms,
+                    });
+                } else if role == "assistant" {
+                    if msg.get("stopReason").and_then(|v| v.as_str()) == Some("error")
+                        && let Some(err) = msg.get("errorMessage").and_then(|v| v.as_str())
+                    {
+                        state.stream_error = Some(err.to_owned());
+                    }
+                    if state.current_reply.is_empty()
+                        && let Some(arr) = msg.get("content").and_then(|c| c.as_array())
+                    {
+                        let joined: String = arr
+                            .iter()
+                            .filter(|item| {
+                                item.get("type").and_then(|t| t.as_str()) == Some("text")
+                            })
+                            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                            .collect();
+                        if !joined.trim().is_empty() {
+                            state.fallback_reply = joined;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
     {
-        return Some(res.to_owned());
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Splits user-supplied extra CLI arguments while respecting single and double quotes.
+pub fn split_extra_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\'
+                && q == '"'
+                && let Some(&next) = chars.peek()
+                && (next == '"' || next == '\\')
+            {
+                current.push(chars.next().unwrap());
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                args.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+/// Runs a short-lived CLI probe (like `--version` or model listing) with a hard timeout
+/// and capped output buffers so hung CLIs never stall background threads.
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(bool, String, String), String> {
+    use std::io::Read as _;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start {label}: {e}"))?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout_pipe {
+            let _ = s.take(max_bytes).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let _ = s.take(max_bytes).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok((status.success(), stdout, stderr));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    kill_process_tree(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{label}` timed out after {} seconds.",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("Failed waiting on {label}: {e}")),
+        }
+    }
+}
+
+/// Attempts to resolve an npm-generated `.cmd` wrapper (e.g. `pi.cmd`) directly into
+/// `(node_exe, script_js)` so arguments never pass through `cmd.exe` parsing or its 8191-byte limit.
+#[cfg(windows)]
+fn resolve_npm_cmd_node_script(bin: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = bin.parent()?;
+    let raw = fs::read_to_string(bin).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("%dp0%") || !trimmed.contains(".js") {
+            continue;
+        }
+        if let Some(start) = trimmed.find("%dp0%") {
+            let rest = &trimmed[start + 5..];
+            let end = rest
+                .find('"')
+                .or_else(|| rest.find(' '))
+                .unwrap_or(rest.len());
+            let rel = rest[..end].trim_start_matches(['\\', '/']);
+            if rel.ends_with(".js") || rel.ends_with(".mjs") || rel.ends_with(".cjs") {
+                let script = dir.join(rel);
+                if is_existing_file(&script) {
+                    let local_node = dir.join("node.exe");
+                    let node = if is_existing_file(&local_node) {
+                        local_node
+                    } else {
+                        find_executable_in_path(&["node.exe"])?
+                    };
+                    return Some((node, script));
+                }
+            }
+        }
     }
     None
 }
@@ -1876,15 +2880,24 @@ fn build_cli_command(bin: &Path) -> Command {
             .unwrap_or("")
             .to_ascii_lowercase();
         let mut cmd = if ext == "ps1" {
-            let mut c = Command::new("pwsh");
+            let shell = if find_executable_in_path(&["pwsh.exe", "pwsh"]).is_some() {
+                "pwsh"
+            } else {
+                "powershell.exe"
+            };
+            let mut c = Command::new(shell);
             c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
             c.arg(bin);
             c
         } else if ext == "cmd" || ext == "bat" {
-            let mut c = Command::new("cmd");
-            c.args(["/C"]);
-            c.arg(bin);
-            c
+            if let Some((node, script)) = resolve_npm_cmd_node_script(bin) {
+                let mut c = Command::new(node);
+                c.arg(script);
+                c
+            } else {
+                // Invoke the batch script directly so Rust's std batch escaping applies instead of `cmd /C`.
+                Command::new(bin)
+            }
         } else {
             Command::new(bin)
         };
@@ -1897,16 +2910,24 @@ fn build_cli_command(bin: &Path) -> Command {
     }
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_local_agent(
     settings: &AiSettings,
     snapshot: &TabContextSnapshot,
+    sandbox: &AgentSandbox,
     history: &[ChatMessage],
     user_prompt: &str,
     sql_only: bool,
     tx: &Sender<AiEvent>,
     ctx: &Context,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let bin = resolve_agent_binary(settings.agent_kind, &settings.agent_custom_path)
         .ok_or_else(|| {
@@ -1934,21 +2955,13 @@ fn run_local_agent(
     prompt.push_str(&format!("\n[User Request]\n{user_prompt}\n"));
 
     let mut cmd = build_cli_command(&bin);
-    if let Some(dir) = snapshot.backing_file.parent()
-        && dir.is_dir()
-    {
-        cmd.current_dir(dir);
-    }
+    // Restrict the local agent strictly to the isolated single-file sandbox directory.
+    cmd.current_dir(&sandbox.dir);
+    let extra_args = split_extra_args(&settings.agent_extra_args);
 
     let use_stdin = match settings.agent_kind {
         LocalAgentKind::Codex => {
-            cmd.args([
-                "exec",
-                "--skip-git-repo-check",
-                "--ephemeral",
-                "--color",
-                "never",
-            ]);
+            cmd.args(["exec", "--skip-git-repo-check", "--ephemeral", "--json"]);
             if settings.agent_allow_file_edit {
                 cmd.args(["-s", "workspace-write"]);
             } else {
@@ -1960,18 +2973,18 @@ fn run_local_agent(
             if let Some(effort) = settings.thinking_effort.codex_effort() {
                 cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
             }
-            for extra in settings.agent_extra_args.split_whitespace() {
+            for extra in &extra_args {
                 cmd.arg(extra);
             }
             cmd.arg("-");
             true
         }
         LocalAgentKind::Agy => {
-            cmd.arg("-p");
-            cmd.args(["--output-format", "text"]);
-            if let Some(dir) = snapshot.backing_file.parent() {
-                cmd.arg("--add-dir").arg(dir);
-            }
+            let prompt_file = sandbox.dir.join("prompt.md");
+            fs::write(&prompt_file, &prompt)
+                .map_err(|e| format!("Could not stage prompt file: {e}"))?;
+            cmd.args(["--output-format", "stream-json"]);
+            cmd.arg("--add-dir").arg(&sandbox.dir);
             if settings.agent_allow_file_edit {
                 cmd.args(["--mode", "accept-edits"]);
             } else {
@@ -1983,14 +2996,20 @@ fn run_local_agent(
             if let Some(effort) = settings.thinking_effort.agy_effort() {
                 cmd.args(["--effort", effort]);
             }
-            for extra in settings.agent_extra_args.split_whitespace() {
+            for extra in &extra_args {
                 cmd.arg(extra);
             }
-            cmd.arg(&prompt);
+            // Keep argv tiny and strictly ASCII to prevent Windows command-line parsing/length issues.
+            cmd.arg("-p").arg(
+                "Read prompt.md in the workspace directory and follow all instructions inside it.",
+            );
             false
         }
         LocalAgentKind::Pi => {
-            cmd.args(["-p", "--mode", "text", "--no-session"]);
+            let prompt_file = sandbox.dir.join("prompt.txt");
+            fs::write(&prompt_file, &prompt)
+                .map_err(|e| format!("Could not stage prompt file: {e}"))?;
+            cmd.args(["-p", "--mode", "json", "--no-session"]);
             if !settings.agent_allow_file_edit {
                 cmd.arg("--no-tools");
             }
@@ -2000,14 +3019,15 @@ fn run_local_agent(
             if let Some(level) = settings.thinking_effort.cli_value() {
                 cmd.args(["--thinking", level]);
             }
-            for extra in settings.agent_extra_args.split_whitespace() {
+            for extra in &extra_args {
                 cmd.arg(extra);
             }
             cmd.arg("--");
-            if snapshot.backing_file.is_file() {
-                cmd.arg(format!("@{}", snapshot.backing_file.display()));
+            cmd.arg(format!("@{}", prompt_file.display()));
+            if settings.include_editor_sql && sandbox.sql_file.is_file() {
+                cmd.arg(format!("@{}", sandbox.sql_file.display()));
             }
-            cmd.arg(&prompt);
+            cmd.arg("Follow the instructions in the attached prompt file.");
             false
         }
     };
@@ -2020,9 +3040,40 @@ fn run_local_agent(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
+    let start_status = match settings.agent_kind {
+        LocalAgentKind::Codex => "Starting Codex CLI…",
+        LocalAgentKind::Agy => "Starting AGY CLI…",
+        LocalAgentKind::Pi => "Starting Pi CLI…",
+    };
+    let _ = tx.send(AiEvent::Status(start_status.into()));
+    ctx.request_repaint();
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", bin.display()))?;
+    let child_pid = child.id();
+    let finished_flag = Arc::new(AtomicBool::new(false));
+    let _finish_guard = AtomicFlagGuard(Arc::clone(&finished_flag));
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let cancel_watch = Arc::clone(cancel);
+    let done_watch = Arc::clone(&finished_flag);
+    let timeout_watch = Arc::clone(&timed_out_flag);
+    thread::spawn(move || {
+        const MAX_AGENT_RUNTIME: std::time::Duration = std::time::Duration::from_secs(300);
+        let started = std::time::Instant::now();
+        while !done_watch.load(Ordering::Relaxed) {
+            if cancel_watch.load(Ordering::Relaxed) {
+                kill_process_tree(child_pid);
+                break;
+            }
+            if started.elapsed() >= MAX_AGENT_RUNTIME {
+                timeout_watch.store(true, Ordering::Relaxed);
+                kill_process_tree(child_pid);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(120));
+        }
+    });
 
     if use_stdin && let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes());
@@ -2034,18 +3085,23 @@ fn run_local_agent(
         .ok_or_else(|| "Could not capture agent stdout.".to_owned())?;
     let stderr = child.stderr.take();
     let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
+        use std::io::Read as _;
+        const MAX_STDERR_BYTES: u64 = 256 * 1024;
+        let mut buf = Vec::new();
         if let Some(s) = stderr {
-            let mut r = BufReader::new(s);
-            let _ = std::io::Read::read_to_string(&mut r, &mut buf);
+            let _ = s.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
         }
-        buf
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
-    let mut full_text = String::new();
+    let mut stream_state = AgentStreamState::default();
+    let mut raw_text_fallback = String::new();
+    let mut parsed_any_json = false;
     let reader = BufReader::new(stdout);
+    let mut events_buf = Vec::new();
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
+            kill_process_tree(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             return Err("Generation cancelled.".into());
@@ -2053,15 +3109,31 @@ fn run_local_agent(
         let Ok(line) = line else {
             break;
         };
-        let chunk = if settings.agent_kind == LocalAgentKind::Agy && line.trim().starts_with('{') {
-            parse_agy_stream_json_line(&line).unwrap_or_default()
-        } else {
-            format!("{line}\n")
+        events_buf.clear();
+        let handled = match settings.agent_kind {
+            LocalAgentKind::Codex => {
+                parse_codex_json_line(&line, &mut stream_state, &mut events_buf)
+            }
+            LocalAgentKind::Agy => {
+                parse_agy_stream_json_events(&line, &mut stream_state, &mut events_buf)
+            }
+            LocalAgentKind::Pi => parse_pi_json_line(&line, &mut stream_state, &mut events_buf),
         };
-        if !chunk.is_empty() {
-            full_text.push_str(&chunk);
-            let _ = tx.send(AiEvent::Delta(chunk));
-            ctx.request_repaint();
+        if handled {
+            parsed_any_json = true;
+            for ev in events_buf.drain(..) {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            }
+        } else if !parsed_any_json && !line.trim().is_empty() {
+            // Skip known Pi quota/model warnings printed to stdout before JSON starts.
+            let t = line.trim();
+            if !(settings.agent_kind == LocalAgentKind::Pi
+                && (t.starts_with("Warning:") || t.starts_with('[')))
+            {
+                raw_text_fallback.push_str(&line);
+                raw_text_fallback.push('\n');
+            }
         }
     }
 
@@ -2069,15 +3141,31 @@ fn run_local_agent(
         .wait()
         .map_err(|e| format!("Agent process error: {e}"))?;
     let err_out = stderr_handle.join().unwrap_or_default();
-    if !status.success() && full_text.trim().is_empty() {
-        let msg = err_out.trim();
-        return Err(if msg.is_empty() {
-            format!("Agent exited with status {status}.")
-        } else {
-            msg.to_owned()
-        });
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Generation cancelled.".into());
     }
-    Ok(full_text.trim_end().to_owned())
+    if timed_out_flag.load(Ordering::Relaxed) {
+        return Err("Local agent timed out after 5 minutes.".into());
+    }
+    let final_text = if parsed_any_json {
+        stream_state.finish_text()
+    } else {
+        raw_text_fallback.trim_end().to_owned()
+    };
+    if final_text.trim().is_empty() {
+        if let Some(err) = stream_state.stream_error {
+            return Err(err);
+        }
+        if !status.success() {
+            let msg = err_out.trim();
+            return Err(if msg.is_empty() {
+                format!("Agent exited with status {status}.")
+            } else {
+                msg.to_owned()
+            });
+        }
+    }
+    Ok(final_text)
 }
 
 // ---------------------------------------------------------------------------
@@ -2087,6 +3175,35 @@ fn run_local_agent(
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+        || lower.starts_with("127.")
+}
+
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else if let Some((h, p)) = authority.rsplit_once(':')
+        && p.parse::<u16>().is_ok()
+    {
+        h
+    } else {
+        authority
+    };
+    let host = host.trim();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+pub fn is_remote_api_url(url: &str) -> bool {
+    url_host(url).is_some_and(|h| !is_loopback_host(&h))
 }
 
 #[cfg(windows)]
@@ -2159,6 +3276,15 @@ fn http_request_stream(
     }
 
     let (secure, host, port, path) = parse_http_url(url)?;
+    let has_auth_header = headers.iter().any(|(k, v)| {
+        !v.trim().is_empty()
+            && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key"))
+    });
+    if !secure && has_auth_header && !is_loopback_host(&host) {
+        return Err(format!(
+            "Refusing to send an API key over unencrypted http:// to non-local host '{host}'. Use https:// instead."
+        ));
+    }
     let agent = wide(&format!("Dockline-SQL/{}", crate::updater::CURRENT_VERSION));
     let session_raw = unsafe {
         let h = WinHttpOpen(
@@ -2633,5 +3759,179 @@ mod tests {
         assert_eq!(pi.models[0].max_output.as_deref(), Some("65.5K"));
         assert!(pi.models[0].supports_thinking);
         assert!(!pi.models[1].supports_thinking);
+    }
+
+    #[test]
+    fn parses_streaming_thinking_tools_and_replies_for_all_backends() {
+        // Direct API reasoning + content SSE (OpenAI & Anthropic)
+        let oai_think =
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Inspecting schema..."}}]}"#;
+        let evs = parse_sse_events(oai_think, ApiProtocol::OpenAiCompatible);
+        assert!(
+            matches!(evs.as_slice(), [AiEvent::ThinkingDelta(t)] if t == "Inspecting schema...")
+        );
+
+        let claude_think = r#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Check join keys"}}"#;
+        let evs = parse_sse_events(claude_think, ApiProtocol::Anthropic);
+        assert!(matches!(evs.as_slice(), [AiEvent::ThinkingDelta(t)] if t == "Check join keys"));
+
+        // Codex JSONL
+        let mut codex_state = AgentStreamState::default();
+        let mut out = Vec::new();
+        assert!(parse_codex_json_line(
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 1 unrecognized setting"}}"#,
+            &mut codex_state,
+            &mut out
+        ));
+        assert!(codex_state.stream_error.is_none());
+        assert!(parse_codex_json_line(
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Checking user table"}}"#,
+            &mut codex_state,
+            &mut out
+        ));
+        assert!(parse_codex_json_line(
+            r#"{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"pwsh.exe -Command 'Get-Content Cargo.toml'","status":"in_progress"}}"#,
+            &mut codex_state,
+            &mut out
+        ));
+        assert!(parse_codex_json_line(
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"pwsh.exe -Command 'Get-Content Cargo.toml'","aggregated_output":"name = \"dockline-sql\"","exit_code":0,"status":"completed"}}"#,
+            &mut codex_state,
+            &mut out
+        ));
+        assert!(parse_codex_json_line(
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"SELECT * FROM sys_user;"}}"#,
+            &mut codex_state,
+            &mut out
+        ));
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AiEvent::ThinkingDelta(t) if t == "Checking user table"))
+        );
+        assert!(out.iter().any(|e| matches!(e, AiEvent::ToolStart { name, input, .. } if name == "shell" && input == "Get-Content Cargo.toml")));
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AiEvent::ToolEnd { failed: false, .. }))
+        );
+        assert_eq!(codex_state.finish_text(), "SELECT * FROM sys_user;");
+
+        // AGY stream-json
+        let mut agy_state = AgentStreamState::default();
+        out.clear();
+        assert!(parse_agy_stream_json_events(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":2.5,"usage":{"thinking_tokens":180}}}"#,
+            &mut agy_state,
+            &mut out
+        ));
+        assert!(parse_agy_stream_json_events(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"D:/a.sql","StartLine":1,"EndLine":20}}}}"#,
+            &mut agy_state,
+            &mut out
+        ));
+        assert!(parse_agy_stream_json_events(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","output":"20 lines"}}}"#,
+            &mut agy_state,
+            &mut out
+        ));
+        assert!(parse_agy_stream_json_events(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"SELECT 1;"}}"#,
+            &mut agy_state,
+            &mut out
+        ));
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AiEvent::ThinkingSummary(s) if s.contains("180 tokens")))
+        );
+        assert!(out.iter().any(|e| matches!(e, AiEvent::ToolStart { name, input, .. } if name == "read_file" && input.contains("D:/a.sql"))));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            AiEvent::ToolEnd {
+                duration_ms: Some(400),
+                failed: false,
+                ..
+            }
+        )));
+        assert_eq!(agy_state.finish_text(), "SELECT 1;");
+
+        // Pi --mode json
+        let mut pi_state = AgentStreamState::default();
+        out.clear();
+        assert!(parse_pi_json_line(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Need columns"}}"#,
+            &mut pi_state,
+            &mut out
+        ));
+        assert!(parse_pi_json_line(
+            r#"{"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"D:/a.sql"}}"#,
+            &mut pi_state,
+            &mut out
+        ));
+        assert!(parse_pi_json_line(
+            r#"{"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"SELECT 1;"}]}}"#,
+            &mut pi_state,
+            &mut out
+        ));
+        assert!(parse_pi_json_line(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Done"}}"#,
+            &mut pi_state,
+            &mut out
+        ));
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AiEvent::ThinkingDelta(t) if t == "Need columns"))
+        );
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AiEvent::ToolStart { name, .. } if name == "read"))
+        );
+        assert!(out.iter().any(
+            |e| matches!(e, AiEvent::ToolEnd { output, failed: false, .. } if output == "SELECT 1;")
+        ));
+        assert_eq!(pi_state.finish_text(), "Done");
+    }
+
+    #[test]
+    fn enforces_privacy_context_gating_quoted_args_and_remote_url_checks() {
+        // Quoted extra args parsing
+        assert_eq!(
+            split_extra_args("--flag \"value with spaces\" 'single arg' --plain"),
+            vec!["--flag", "value with spaces", "single arg", "--plain"]
+        );
+
+        // Loopback vs remote API URL classification
+        assert!(!is_remote_api_url("http://127.0.0.1:11434/v1"));
+        assert!(!is_remote_api_url("http://localhost:8080/v1"));
+        assert!(!is_remote_api_url("http://[::1]:11434/v1"));
+        assert!(is_remote_api_url("https://api.openai.com/v1"));
+        assert!(is_remote_api_url("http://10.0.0.5:8000/v1"));
+        assert_eq!(
+            url_host("https://api.example.com:8443/v1").as_deref(),
+            Some("api.example.com")
+        );
+
+        // When include_editor_sql is false, selection and last_error must NOT leak into prompt context
+        let settings = AiSettings {
+            include_editor_sql: false,
+            ..Default::default()
+        };
+        let snapshot = TabContextSnapshot {
+            tab_id: 1,
+            tab_title: "Query 1".into(),
+            backing_file: PathBuf::from("draft.sql"),
+            is_draft: true,
+            connection_name: Some("Prod".into()),
+            mysql_version: Some("8.0.36".into()),
+            active_schema: Some("shop".into()),
+            cursor_line: 1,
+            cursor_col: 1,
+            full_sql: "SELECT secret_col FROM secret_tbl WHERE token = 'XYZ';".into(),
+            selection: "WHERE token = 'XYZ'".into(),
+            last_error: Some("ERROR 1054: Unknown column 'secret_col'".into()),
+            schema_summary: "- orders(id, amount)".into(),
+        };
+        let block = build_context_block(&snapshot, &settings, false);
+        assert!(!block.contains("XYZ"));
+        assert!(!block.contains("secret_col"));
+        assert!(block.contains("orders(id, amount)"));
     }
 }

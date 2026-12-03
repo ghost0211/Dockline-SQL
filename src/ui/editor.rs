@@ -57,6 +57,33 @@ pub(super) struct FindBar {
     pub replacement: String,
     pub match_case: bool,
     pub focus_find: bool,
+    cached_rev: u64,
+    cached_len: usize,
+    cached_term: String,
+    cached_match_case: bool,
+    cached_matches: Vec<Range<usize>>,
+}
+
+impl FindBar {
+    fn matches(&mut self, rev: u64, sql: &str) -> &[Range<usize>] {
+        if self.term.is_empty() {
+            self.cached_matches.clear();
+            self.cached_term.clear();
+            return &[];
+        }
+        if self.cached_rev != rev
+            || self.cached_len != sql.len()
+            || self.cached_term != self.term
+            || self.cached_match_case != self.match_case
+        {
+            self.cached_matches = find_all_matches(sql, &self.term, self.match_case);
+            self.cached_rev = rev;
+            self.cached_len = sql.len();
+            self.cached_term = self.term.clone();
+            self.cached_match_case = self.match_case;
+        }
+        &self.cached_matches
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,12 +139,13 @@ impl Default for Assist {
 }
 
 impl Assist {
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
         self.revision += 1;
         self.due = Instant::now() + Duration::from_millis(300);
         self.check = None;
         self.feedback = None;
         self.issue = 0;
+        self.menu = None;
     }
 
     pub(super) fn poll(&mut self, ctx: &Context, sql: &str) {
@@ -429,10 +457,10 @@ pub(super) fn toggle_comment(ctx: &Context, tab: u64, query: &mut Query) {
     let span = line_span_bytes(&query.sql, start_b, end_b);
     let slice = &query.sql[span.clone()];
     let lines: Vec<&str> = slice.split('\n').collect();
-    let all_commented = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .all(|l| l.trim_start().starts_with("--"));
+    let all_commented = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
+        let trimmed = l.trim_start();
+        trimmed.starts_with("--") || trimmed.starts_with('#')
+    });
     let updated: Vec<String> = lines
         .into_iter()
         .map(|line| {
@@ -444,6 +472,8 @@ pub(super) fn toggle_comment(ctx: &Context, tab: u64, query: &mut Query) {
                 let stripped = rest
                     .strip_prefix("-- ")
                     .or_else(|| rest.strip_prefix("--"))
+                    .or_else(|| rest.strip_prefix("# "))
+                    .or_else(|| rest.strip_prefix('#'))
                     .unwrap_or(rest);
                 format!("{}{stripped}", &line[..indent])
             } else {
@@ -538,7 +568,9 @@ fn find_all_matches(sql: &str, term: &str, match_case: bool) -> Vec<Range<usize>
         return Vec::new();
     }
     let mut matches = Vec::new();
-    if match_case {
+    // Fast exact path when case-sensitive or when the term has no cased characters (e.g. CJK/symbols).
+    let has_cased = term.chars().any(|c| c.is_lowercase() || c.is_uppercase());
+    if match_case || !has_cased {
         let mut offset = 0;
         while let Some(pos) = sql[offset..].find(term) {
             let start = offset + pos;
@@ -562,17 +594,26 @@ fn find_all_matches(sql: &str, term: &str, match_case: bool) -> Vec<Range<usize>
         }
         return matches;
     }
-    let needle: Vec<String> = term.chars().map(|c| c.to_lowercase().to_string()).collect();
-    let chars: Vec<(usize, char)> = sql.char_indices().collect();
+    let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return matches;
+    }
+    let mut lowered = Vec::with_capacity(sql.len());
+    for (byte_idx, ch) in sql.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            lowered.push((byte_idx, end, lc));
+        }
+    }
     let mut i = 0;
-    while i + needle.len() <= chars.len() {
+    while i + needle.len() <= lowered.len() {
         let ok = needle
             .iter()
             .enumerate()
-            .all(|(k, target)| chars[i + k].1.to_lowercase().to_string() == *target);
+            .all(|(k, &target)| lowered[i + k].2 == target);
         if ok {
-            let start = chars[i].0;
-            let end = chars.get(i + needle.len()).map_or(sql.len(), |&(b, _)| b);
+            let start = lowered[i].0;
+            let end = lowered[i + needle.len() - 1].1;
             matches.push(start..end);
             i += needle.len();
         } else {
@@ -746,7 +787,7 @@ pub(super) fn format(ctx: &Context, tab: u64, query: &mut Query, settings: &Edit
     ) {
         Ok(text) => text,
         Err(message) => {
-            query.assist.feedback = Some(message.into());
+            query.assist.feedback = Some(tr(message).to_owned());
             return;
         }
     };
@@ -816,13 +857,14 @@ pub(super) fn status(ui: &mut Ui, tab: u64, query: &mut Query, syntax_check: boo
         return;
     }
     let i = &check.issues[query.assist.issue % check.issues.len()];
+    let issue_msg = tr(&i.message);
     let label = msg!(
         "{} · Ln {}, Col {} · {}",
         "{} · 第 {} 行，第 {} 列 · {}",
         check.issues.len(),
         i.line,
         i.column,
-        i.message
+        issue_msg
     );
     if ui
         .add(
@@ -836,11 +878,15 @@ pub(super) fn status(ui: &mut Ui, tab: u64, query: &mut Query, syntax_check: boo
         ))
         .clicked()
     {
+        let mut safe_byte = i.byte.min(query.sql.len());
+        while safe_byte > 0 && !query.sql.is_char_boundary(safe_byte) {
+            safe_byte -= 1;
+        }
         let mut state = TextEdit::load_state(ui.ctx(), id(tab)).unwrap_or_default();
         state
             .cursor
             .set_char_range(Some(CCursorRange::one(CCursor::new(
-                query.sql[..i.byte].chars().count(),
+                query.sql[..safe_byte].chars().count(),
             ))));
         state.store(ui.ctx(), id(tab));
         ui.memory_mut(|m| m.request_focus(id(tab)));
@@ -895,32 +941,33 @@ pub fn show(
                 if std::mem::take(&mut query.assist.find.focus_find) {
                     input.request_focus();
                 }
-                let matches = find_all_matches(
-                    &query.sql,
-                    &query.assist.find.term,
-                    query.assist.find.match_case,
-                );
+                let rev = query.assist.revision;
+                let term_empty = query.assist.find.term.is_empty();
                 let chars = cursor_range(&ctx, tab).as_sorted_char_range();
                 let cur_start = sql::byte_at_char(&query.sql, chars.start);
                 let cur_end = sql::byte_at_char(&query.sql, chars.end);
-                let current_idx = matches
-                    .iter()
-                    .position(|r| r.start == cur_start && r.end == cur_end)
-                    .map(|i| i + 1);
-                let count_text = if query.assist.find.term.is_empty() {
+                let (match_count, current_idx) = {
+                    let matches = query.assist.find.matches(rev, &query.sql);
+                    let idx = matches
+                        .iter()
+                        .position(|r| r.start == cur_start && r.end == cur_end)
+                        .map(|i| i + 1);
+                    (matches.len(), idx)
+                };
+                let count_text = if term_empty {
                     String::new()
-                } else if matches.is_empty() {
+                } else if match_count == 0 {
                     tr("No matches").to_owned()
                 } else if let Some(idx) = current_idx {
-                    format!("{idx} / {}", matches.len())
+                    format!("{idx} / {match_count}")
                 } else {
-                    format!("{}", matches.len())
+                    format!("{match_count}")
                 };
                 if !count_text.is_empty() {
                     ui.label(text(
                         count_text,
                         11.5,
-                        if matches.is_empty() {
+                        if match_count == 0 {
                             palette().error
                         } else {
                             palette().muted
@@ -1217,21 +1264,30 @@ pub fn show(
             open_inline_ai(query);
         }
     }
+    let no_mod = |k| {
+        ctx.input_mut(|i| {
+            !i.modifiers.shift
+                && !i.modifiers.ctrl
+                && !i.modifiers.alt
+                && !i.modifiers.command
+                && i.consume_key(Modifiers::NONE, k)
+        })
+    };
     let mut moved = false;
     let menu_active = query.assist.menu.is_some();
     if let Some(menu) = &mut query.assist.menu
         && focused
     {
-        if key(Modifiers::NONE, Key::Escape) {
+        if no_mod(Key::Escape) {
             query.assist.menu = None;
         } else if !menu.choices.is_empty() {
-            if key(Modifiers::NONE, Key::ArrowDown) {
+            if no_mod(Key::ArrowDown) {
                 menu.selection = (menu.selection + 1) % menu.choices.len();
                 moved = true;
-            } else if key(Modifiers::NONE, Key::ArrowUp) {
+            } else if no_mod(Key::ArrowUp) {
                 menu.selection = (menu.selection + menu.choices.len() - 1) % menu.choices.len();
                 moved = true;
-            } else if key(Modifiers::NONE, Key::Tab) || key(Modifiers::NONE, Key::Enter) {
+            } else if no_mod(Key::Tab) || no_mod(Key::Enter) {
                 let index = menu.selection;
                 accept(&ctx, tab, query, index);
             }
@@ -1239,25 +1295,27 @@ pub fn show(
     } else if focused && !query.assist.composing && !menu_active {
         if key(Modifiers::SHIFT, Key::Tab) {
             indent_selection(&ctx, tab, query, true, settings.tab_size);
-        } else if key(Modifiers::NONE, Key::Tab) {
+        } else if no_mod(Key::Tab) {
             indent_selection(&ctx, tab, query, false, settings.tab_size);
-        } else if key(Modifiers::NONE, Key::Enter) {
+        } else if no_mod(Key::Enter) {
             auto_indent_enter(&ctx, tab, query);
-        } else if query.assist.find.open && key(Modifiers::NONE, Key::Escape) {
+        } else if query.assist.find.open && no_mod(Key::Escape) {
             query.assist.find.open = false;
         }
     }
     let scroll = std::mem::take(&mut query.assist.scroll_to_caret);
-    let find_highlights = if query.assist.find.open && !query.assist.find.term.is_empty() {
-        find_all_matches(
-            &query.sql,
-            &query.assist.find.term,
-            query.assist.find.match_case,
-        )
-    } else {
-        Vec::new()
-    };
-    let typed_pair = if settings.auto_close_pairs && focused && !query.assist.composing {
+    let rev = query.assist.revision;
+    let find_highlights: Vec<Range<usize>> =
+        if query.assist.find.open && !query.assist.find.term.is_empty() {
+            query.assist.find.matches(rev, &query.sql).to_vec()
+        } else {
+            Vec::new()
+        };
+    let find_query = (query.assist.find.open && !query.assist.find.term.is_empty()).then_some((
+        query.assist.find.term.as_str(),
+        query.assist.find.match_case,
+    ));
+    let typed_char = if settings.auto_close_pairs && focused && !query.assist.composing {
         ctx.input(|i| {
             let mut texts = i.events.iter().filter_map(|e| match e {
                 Event::Text(s) => Some(s.as_str()),
@@ -1267,13 +1325,9 @@ pub fn show(
             if texts.next().is_some() {
                 return None;
             }
-            match first {
-                "(" => Some(('(', ')')),
-                "'" => Some(('\'', '\'')),
-                "\"" => Some(('"', '"')),
-                "`" => Some(('`', '`')),
-                _ => None,
-            }
+            let mut chars = first.chars();
+            let ch = chars.next()?;
+            chars.next().is_none().then_some(ch)
         })
     } else {
         None
@@ -1288,11 +1342,16 @@ pub fn show(
             .as_ref()
             .filter(|_| settings.syntax_check),
         &find_highlights,
+        find_query,
         focus,
         scroll,
         settings,
     );
-    if handle_ctrl_click(ui, &ctx, tab, &out, &query.sql, None, actions) {
+    let active_schema = query
+        .schema
+        .as_deref()
+        .or_else(|| connection.and_then(|(_, s)| s.default_schema.as_deref()));
+    if handle_ctrl_click(ui, &ctx, tab, &out, &query.sql, active_schema, actions) {
         query.assist.menu = None;
         return;
     }
@@ -1339,29 +1398,68 @@ pub fn show(
         }
     });
     if changed {
-        if let Some((open, close)) = typed_pair
+        if let Some(ch) = typed_char
             && let Some(range) = out.state.cursor.char_range().filter(|r| r.is_empty())
         {
             let byte = sql::byte_at_char(&query.sql, range.primary.index);
-            let prev_ok = query.sql[..byte].ends_with(open);
+            let prev_ok = query.sql[..byte].ends_with(ch);
             let next_char = query.sql[byte..].chars().next();
-            let next_ok = next_char.is_none_or(|c| {
-                c.is_whitespace() || matches!(c, ',' | ')' | ';' | '.' | '\n' | '\r')
-            });
-            let quote_balance_ok = if open == close {
-                let line_start = query.sql[..byte].rfind('\n').map_or(0, |i| i + 1);
-                query.sql[line_start..byte]
-                    .chars()
-                    .filter(|&c| c == open)
-                    .count()
-                    % 2
-                    == 1
-            } else {
-                true
-            };
-            if prev_ok && next_ok && quote_balance_ok {
-                query.sql.insert(byte, close);
+            let line_start = query.sql[..byte].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = query.sql[byte..]
+                .find('\n')
+                .map_or(query.sql.len(), |i| byte + i);
+
+            // Overtype/skip an existing closing delimiter when typing the matching closer.
+            let should_skip_closer = prev_ok
+                && next_char == Some(ch)
+                && match ch {
+                    ')' => {
+                        let line = &query.sql[line_start..line_end];
+                        let opens = line.chars().filter(|&c| c == '(').count();
+                        let closes = line.chars().filter(|&c| c == ')').count();
+                        closes > opens
+                    }
+                    '\'' | '"' | '`' => {
+                        let before_count = query.sql[line_start..byte]
+                            .chars()
+                            .filter(|&c| c == ch)
+                            .count();
+                        let total_count = query.sql[line_start..line_end]
+                            .chars()
+                            .filter(|&c| c == ch)
+                            .count();
+                        before_count >= 2 && before_count % 2 == 0 && total_count % 2 == 1
+                    }
+                    _ => false,
+                };
+
+            if should_skip_closer {
+                query.sql.remove(byte);
                 out.state.clone().store(&ctx, id(tab));
+            } else if let Some(close) = match ch {
+                '(' => Some(')'),
+                '\'' => Some('\''),
+                '"' => Some('"'),
+                '`' => Some('`'),
+                _ => None,
+            } {
+                let next_ok = next_char.is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, ',' | ')' | ';' | '.' | '\n' | '\r')
+                });
+                let quote_balance_ok = if ch == close {
+                    query.sql[line_start..byte]
+                        .chars()
+                        .filter(|&c| c == ch)
+                        .count()
+                        % 2
+                        == 1
+                } else {
+                    true
+                };
+                if prev_ok && next_ok && quote_balance_ok {
+                    query.sql.insert(byte, close);
+                    out.state.clone().store(&ctx, id(tab));
+                }
             }
         }
         query.dirty = true;
@@ -1403,7 +1501,12 @@ pub fn show(
         quote_identifiers: settings.completion_quote_identifiers,
         auto_parens: settings.completion_auto_parens,
     };
-    let found = suggestions::complete(&context, connection.map(|(_, s)| s), completion_options);
+    let found = suggestions::complete(
+        &context,
+        connection.map(|(_, s)| s),
+        query.schema.as_deref(),
+        completion_options,
+    );
     if let Some((profile, _)) = connection {
         for need in found.requests {
             actions.push(Action::Metadata(profile.into(), need));
@@ -1544,6 +1647,7 @@ pub(super) fn show_definition(
         &mut sql,
         None,
         &[],
+        None,
         false,
         false,
         settings,
@@ -1560,7 +1664,8 @@ fn handle_ctrl_click(
     default_schema: Option<&str>,
     actions: &mut Vec<Action>,
 ) -> bool {
-    if !ctx.input(|i| i.modifiers.ctrl)
+    if sql.len() > sql::INTERACTIVE_LIMIT
+        || !ctx.input(|i| i.modifiers.ctrl)
         || !(out.response.hovered() || out.response.clicked_by(PointerButton::Primary))
     {
         return false;
@@ -1641,6 +1746,7 @@ fn code_view(
     buffer: &mut dyn TextBuffer,
     check: Option<&Check>,
     find_matches: &[Range<usize>],
+    find_query: Option<(&str, bool)>,
     focus: bool,
     scroll_to_caret: bool,
     settings: &EditorSettings,
@@ -1752,7 +1858,18 @@ fn code_view(
                         }
                     }
                 }
-                if !find_matches.is_empty() {
+                let recomputed_matches;
+                let active_matches: &[Range<usize>] = if out.response.changed() {
+                    if let Some((term, match_case)) = find_query {
+                        recomputed_matches = find_all_matches(buffer.as_str(), term, match_case);
+                        &recomputed_matches
+                    } else {
+                        &[]
+                    }
+                } else {
+                    find_matches
+                };
+                if !active_matches.is_empty() {
                     let sql_str = buffer.as_str();
                     let hl_color = Color32::from_rgba_unmultiplied(
                         palette().warn.r(),
@@ -1760,13 +1877,36 @@ fn code_view(
                         palette().warn.b(),
                         55,
                     );
-                    for m in find_matches.iter().take(200) {
-                        let start_c = sql_str[..m.start].chars().count();
-                        let end_c = sql_str[..m.end].chars().count();
+                    // Convert byte ranges to char indices in a single linear pass and skip invalid/off-screen ranges.
+                    let mut byte_cursor = 0usize;
+                    let mut char_cursor = 0usize;
+                    for m in active_matches.iter().take(200) {
+                        if m.start > m.end
+                            || m.end > sql_str.len()
+                            || !sql_str.is_char_boundary(m.start)
+                            || !sql_str.is_char_boundary(m.end)
+                        {
+                            continue;
+                        }
+                        if m.start < byte_cursor {
+                            byte_cursor = 0;
+                            char_cursor = 0;
+                        }
+                        char_cursor += sql_str[byte_cursor..m.start].chars().count();
+                        let start_c = char_cursor;
+                        char_cursor += sql_str[m.start..m.end].chars().count();
+                        let end_c = char_cursor;
+                        byte_cursor = m.end;
                         let a = out
                             .galley
                             .pos_from_cursor(CCursor::new(start_c))
                             .translate(out.galley_pos.to_vec2());
+                        if a.bottom() < out.text_clip_rect.top() {
+                            continue;
+                        }
+                        if a.top() > out.text_clip_rect.bottom() {
+                            break;
+                        }
                         let b = out
                             .galley
                             .pos_from_cursor(CCursor::new(end_c))
@@ -1824,7 +1964,7 @@ fn code_view(
                                     editor_id.with(("issue", line)),
                                     Sense::hover(),
                                 )
-                                .on_hover_text(&issue.message);
+                                .on_hover_text(tr(&issue.message));
                             }
                             painter.text(
                                 pos2(gutter.right() - 12.0, y),
@@ -2023,10 +2163,13 @@ mod tests {
     fn query(sql: &str) -> Query {
         Query {
             selections: Default::default(),
+            schema: None,
             sql: sql.into(),
             last_executed_sql: None,
             assist: Box::default(),
             path: None,
+            crlf: false,
+            has_bom: false,
             dirty: false,
             report: None,
             selected_output: 0,
@@ -2170,8 +2313,17 @@ mod tests {
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
                         let mut buffer = sql.as_str();
-                        let out =
-                            code_view(ui, editor, &mut buffer, None, &[], false, false, &settings);
+                        let out = code_view(
+                            ui,
+                            editor,
+                            &mut buffer,
+                            None,
+                            &[],
+                            None,
+                            false,
+                            false,
+                            &settings,
+                        );
                         let font = editor_font_id(ui.ctx(), f32::from(font_size));
                         let expected = ui.fonts_mut(|fonts| fonts.row_height(&font));
                         assert!(out.galley.rows.len() > 2);
@@ -2217,6 +2369,7 @@ mod tests {
                         &mut buffer,
                         None,
                         &[],
+                        None,
                         false,
                         false,
                         &EditorSettings::default(),
@@ -2290,8 +2443,17 @@ mod tests {
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
                         let mut buffer = q.sql.as_str();
-                        let out =
-                            code_view(ui, id(9), &mut buffer, None, &[], false, false, &settings);
+                        let out = code_view(
+                            ui,
+                            id(9),
+                            &mut buffer,
+                            None,
+                            &[],
+                            None,
+                            false,
+                            false,
+                            &settings,
+                        );
                         galley_pos = out.galley_pos;
                         range = out.cursor_range;
                     });
@@ -2389,6 +2551,7 @@ mod tests {
                         &mut buf,
                         None,
                         &[],
+                        None,
                         false,
                         false,
                         &settings,
@@ -2529,5 +2692,29 @@ mod tests {
             stored.cursor.char_range().unwrap_or_default(),
             q.sql.clone()
         )));
+    }
+
+    #[test]
+    fn editing_with_open_find_bar_does_not_panic_and_toggle_comment_handles_hash() {
+        let ctx = Context::default();
+        let mut q = query("SELECT '测试中文搜索词' FROM users;");
+        q.assist.find.open = true;
+        q.assist.find.term = "搜索词".into();
+        // First render caches matches for the Chinese term
+        frame(&ctx, &mut q, vec![], true);
+        // Now shrink the buffer via Backspace while Find bar is open (regression for stale match panic)
+        q.sql = "SELECT '测'".into();
+        frame(&ctx, &mut q, vec![], true);
+
+        // toggle_comment must also uncomment `#` comments
+        let mut q_hash = query("# SELECT 1;\n# SELECT 2;");
+        let mut st = TextEdit::load_state(&ctx, id(12)).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(q_hash.sql.chars().count()),
+        )));
+        st.store(&ctx, id(12));
+        toggle_comment(&ctx, 12, &mut q_hash);
+        assert_eq!(q_hash.sql, "SELECT 1;\nSELECT 2;");
     }
 }

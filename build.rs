@@ -29,7 +29,10 @@ fn main() {
     let res_path = out_dir.join("dockline.res");
 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".into());
-    let mut parts = version.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    let numeric_version = version.split(['-', '+']).next().unwrap_or(version.as_str());
+    let mut parts = numeric_version
+        .split('.')
+        .map(|p| p.parse::<u16>().unwrap_or(0));
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);

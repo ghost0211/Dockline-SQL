@@ -3,14 +3,70 @@ pub mod navigation;
 
 use crate::preferences::{CommaStyle, KeywordCase, ListLayout, SqlFormat};
 use sqlparser::{dialect::MySqlDialect, parser::Parser};
-use std::ops::Range;
+use std::{
+    collections::HashSet,
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::OnceLock,
+};
 
 pub const INTERACTIVE_LIMIT: usize = 256 * 1024;
 
 pub const KEYWORDS: &str = "SELECT FROM WHERE AS DISTINCT ALL JOIN INNER LEFT RIGHT OUTER CROSS NATURAL ON USING AND OR NOT IN IS NULL TRUE FALSE LIKE REGEXP BETWEEN EXISTS CASE WHEN THEN ELSE END GROUP BY HAVING ORDER ASC DESC LIMIT OFFSET UNION INTERSECT EXCEPT WITH RECURSIVE OVER PARTITION ROWS RANGE WINDOW INSERT INTO VALUES VALUE UPDATE SET DELETE REPLACE IGNORE DUPLICATE KEY CREATE ALTER DROP TRUNCATE RENAME ADD MODIFY CHANGE TABLE VIEW DATABASE SCHEMA INDEX UNIQUE PRIMARY FOREIGN REFERENCES CONSTRAINT DEFAULT AUTO_INCREMENT IF CHECK GENERATED ALWAYS VIRTUAL STORED UNSIGNED COLLATE CHARACTER CHARSET ENGINE PROCEDURE FUNCTION RETURNS TRIGGER EVENT BEFORE AFTER FOR EACH ROW BEGIN DECLARE RETURN CALL SHOW DESCRIBE EXPLAIN ANALYZE USE START TRANSACTION COMMIT ROLLBACK SAVEPOINT LOCK UNLOCK GRANT REVOKE CASCADE RESTRICT TEMPORARY PREPARE EXECUTE DEALLOCATE INTERVAL DIV MOD XOR ASCENDING SEPARATOR STRAIGHT_JOIN FORCE OUTFILE INFILE LOCAL LOAD DATA";
 pub const TYPES: &str = "INT INTEGER BIGINT SMALLINT TINYINT MEDIUMINT DECIMAL NUMERIC FLOAT DOUBLE REAL BIT BOOLEAN BOOL CHAR VARCHAR TEXT TINYTEXT MEDIUMTEXT LONGTEXT BINARY VARBINARY BLOB TINYBLOB MEDIUMBLOB LONGBLOB DATE DATETIME TIMESTAMP TIME YEAR JSON ENUM SET GEOMETRY";
 pub const FUNCTIONS: &str = "ABS AVG CAST CEIL COALESCE CONCAT CONCAT_WS CONVERT COUNT CURDATE CURRENT_DATE CURRENT_TIMESTAMP CURRENT_USER DATABASE DATE_ADD DATE_FORMAT DATE_SUB DATEDIFF DAY DENSE_RANK FLOOR FORMAT GROUP_CONCAT IF IFNULL JSON_ARRAY JSON_ARRAYAGG JSON_CONTAINS JSON_EXTRACT JSON_OBJECT JSON_OBJECTAGG JSON_UNQUOTE LAG LAST_INSERT_ID LEAD LEFT LENGTH LOWER LPAD LTRIM MAX MIN MOD MONTH NOW NULLIF RANK REPLACE RIGHT ROUND ROW_NUMBER RPAD RTRIM STR_TO_DATE SUBSTR SUBSTRING SUM TIMESTAMPDIFF TRIM UPPER UUID VERSION YEAR";
+
+#[derive(Clone, Copy, Debug)]
+struct AsciiWord<'a>(&'a str);
+
+impl PartialEq for AsciiWord<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiWord<'_> {}
+
+impl Hash for AsciiWord<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_uppercase());
+        }
+    }
+}
+
+fn word_set(list: &'static str) -> HashSet<AsciiWord<'static>> {
+    list.split_ascii_whitespace().map(AsciiWord).collect()
+}
+
+pub fn is_keyword(word: &str) -> bool {
+    static SET: OnceLock<HashSet<AsciiWord<'static>>> = OnceLock::new();
+    SET.get_or_init(|| word_set(KEYWORDS))
+        .contains(&AsciiWord(word))
+}
+
+pub fn is_type(word: &str) -> bool {
+    static SET: OnceLock<HashSet<AsciiWord<'static>>> = OnceLock::new();
+    SET.get_or_init(|| word_set(TYPES))
+        .contains(&AsciiWord(word))
+}
+
+pub fn is_function(word: &str) -> bool {
+    static SET: OnceLock<HashSet<AsciiWord<'static>>> = OnceLock::new();
+    SET.get_or_init(|| word_set(FUNCTIONS))
+        .contains(&AsciiWord(word))
+}
+
 pub fn in_words(word: &str, list: &str) -> bool {
+    if std::ptr::eq(list, KEYWORDS) {
+        return is_keyword(word);
+    }
+    if std::ptr::eq(list, TYPES) {
+        return is_type(word);
+    }
+    if std::ptr::eq(list, FUNCTIONS) {
+        return is_function(word);
+    }
     list.split_ascii_whitespace()
         .any(|entry| word.eq_ignore_ascii_case(entry))
 }
@@ -59,6 +115,10 @@ fn word_byte(b: u8) -> bool {
 }
 
 pub fn lex(sql: &str) -> Vec<Token<'_>> {
+    lex_inner(sql, false)
+}
+
+fn lex_inner(sql: &str, no_backslash_escapes: bool) -> Vec<Token<'_>> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -102,7 +162,7 @@ pub fn lex(sql: &str) -> Vec<Token<'_>> {
                         break;
                     }
                     i += 1;
-                } else if c == b'\\' && b != b'`' && i < bytes.len() {
+                } else if !no_backslash_escapes && c == b'\\' && b != b'`' && i < bytes.len() {
                     i += 1;
                 }
             }
@@ -235,23 +295,39 @@ pub fn is_pure_select_script(sql: &str) -> bool {
 }
 
 /// Returns the byte range of the SQL statement containing `byte`.
-/// Comments and strings are handled accurately; compound routine scripts return the whole buffer.
+/// Handles `DELIMITER` scripts, executable comments (`/*! ... */`), and compound `BEGIN...END`
+/// routine blocks without collapsing unrelated statements in the same tab.
 pub fn statement_at(sql: &str, byte: usize) -> Option<Range<usize>> {
+    if let Some(spans) = split_delimiter_script_spans(sql) {
+        if spans.is_empty() {
+            return None;
+        }
+        if let Some((_, range)) = spans.iter().find(|(_, r)| byte >= r.start && byte <= r.end) {
+            return Some(range.clone());
+        }
+        if let Some((_, range)) = spans.iter().find(|(_, r)| r.start >= byte) {
+            return Some(range.clone());
+        }
+        return spans.last().map(|(_, r)| r.clone());
+    }
+
     let tokens = lex(sql);
     if tokens.is_empty() {
         return None;
     }
-    if server_script(&tokens) {
-        let start = tokens.first()?.start;
-        let end = tokens.last()?.end();
-        return Some(start..end);
-    }
+
     let mut statements: Vec<(usize, usize, usize)> = Vec::new();
     let mut begin: Option<usize> = None;
     let mut end = 0usize;
     let mut has_code = false;
+    let mut is_routine_ddl = false;
+    let mut routine_header_seen = false;
+    let mut compound_depth = 0usize;
+    let mut prev_word: Option<&str> = None;
+
     for token in &tokens {
-        if token.text == ";" {
+        let is_exec_comment = token.kind == Kind::Comment && token.text.starts_with("/*!");
+        if token.text == ";" && compound_depth == 0 {
             if let Some(start) = begin
                 && has_code
             {
@@ -259,14 +335,47 @@ pub fn statement_at(sql: &str, byte: usize) -> Option<Range<usize>> {
             }
             begin = None;
             has_code = false;
+            is_routine_ddl = false;
+            routine_header_seen = false;
+            prev_word = None;
             continue;
         }
-        if begin.is_none() && token.kind != Kind::Comment {
+        if begin.is_none() && (token.kind != Kind::Comment || is_exec_comment) {
             begin = Some(token.start);
         }
-        if token.kind != Kind::Comment {
+        if token.kind != Kind::Comment || is_exec_comment {
             has_code = true;
             end = token.end();
+        }
+        if token.kind == Kind::Word {
+            if !routine_header_seen {
+                if token.is("CREATE") || token.is("ALTER") {
+                    is_routine_ddl = true;
+                }
+                routine_header_seen = true;
+            } else if is_routine_ddl
+                && in_words(token.text, "TABLE VIEW INDEX DATABASE SCHEMA")
+                && compound_depth == 0
+            {
+                is_routine_ddl = false;
+            }
+
+            if is_routine_ddl {
+                if token.is("BEGIN")
+                    || (compound_depth > 0
+                        && (token.is("CASE")
+                            || token.is("IF")
+                            || token.is("LOOP")
+                            || token.is("WHILE")
+                            || token.is("REPEAT"))
+                        && prev_word.is_none_or(|w| !w.eq_ignore_ascii_case("END")))
+                {
+                    compound_depth += 1;
+                } else if token.is("END") && compound_depth > 0 {
+                    compound_depth -= 1;
+                }
+            }
+            prev_word = Some(token.text);
         }
     }
     if let Some(start) = begin
@@ -378,67 +487,225 @@ pub enum WriteRisk {
     Dangerous(&'static str),
 }
 
-/// Classifies whether SQL writes data/schema or performs dangerous unguarded operations.
-pub fn write_statement_risk(sql: &str) -> WriteRisk {
-    let tokens = lex(sql);
-    let mut risk = WriteRisk::ReadOnly;
-    for stmt in tokens.split(|t| t.text == ";") {
-        let code: Vec<_> = stmt.iter().filter(|t| t.kind != Kind::Comment).collect();
-        let Some(first) = code.first() else {
-            continue;
-        };
-        if first.is("DROP") {
-            return WriteRisk::Dangerous("DROP statement");
+impl WriteRisk {
+    fn severity(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::SafeWrite => 1,
+            Self::Dangerous(_) => 2,
         }
-        if first.is("TRUNCATE") {
-            return WriteRisk::Dangerous("TRUNCATE TABLE statement");
+    }
+
+    fn max(self, other: Self) -> Self {
+        if other.severity() > self.severity() {
+            other
+        } else {
+            self
         }
-        if first.is("DELETE") || first.is("UPDATE") {
-            let mut depth = 0usize;
-            let mut has_where = false;
-            for t in &code {
-                match t.text {
-                    "(" => depth += 1,
-                    ")" => depth = depth.saturating_sub(1),
-                    _ if depth == 0 && t.kind == Kind::Word && t.is("WHERE") => {
-                        has_where = true;
-                        break;
+    }
+}
+
+fn executable_comment_body(comment: &str) -> Option<&str> {
+    let inner = comment.strip_prefix("/*!")?;
+    let inner = inner.strip_suffix("*/").unwrap_or(inner);
+    let digits = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
+    Some(&inner[digits..])
+}
+
+fn has_top_level_where(code: &[Token<'_>]) -> bool {
+    let mut depth = 0usize;
+    for t in code {
+        match t.text {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 0 && t.kind == Kind::Word && t.is("WHERE") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn classify_code_tokens(code: &[Token<'_>]) -> WriteRisk {
+    let Some(first) = code.first() else {
+        return WriteRisk::ReadOnly;
+    };
+    if first.is("DROP") {
+        return WriteRisk::Dangerous("DROP statement");
+    }
+    if first.is("TRUNCATE") {
+        return WriteRisk::Dangerous("TRUNCATE TABLE statement");
+    }
+    if first.is("DELETE") || first.is("UPDATE") {
+        if !has_top_level_where(code) {
+            return WriteRisk::Dangerous(if first.is("DELETE") {
+                "DELETE without WHERE clause"
+            } else {
+                "UPDATE without WHERE clause"
+            });
+        }
+        return WriteRisk::SafeWrite;
+    }
+    if first.is("WITH") {
+        let mut depth = 0usize;
+        let mut dml_idx = None;
+        let mut dml_word: Option<&str> = None;
+        for (i, t) in code.iter().enumerate() {
+            match t.text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ if depth == 0 && t.kind == Kind::Word => {
+                    if in_words(t.text, "DELETE UPDATE INSERT REPLACE") && dml_idx.is_none() {
+                        dml_idx = Some(i);
+                        dml_word = Some(t.text);
+                    } else if t.is("INTO")
+                        && code
+                            .get(i + 1)
+                            .is_some_and(|n| n.is("OUTFILE") || n.is("DUMPFILE"))
+                    {
+                        return WriteRisk::Dangerous("SELECT INTO OUTFILE/DUMPFILE");
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            if !has_where {
-                return WriteRisk::Dangerous(if first.is("DELETE") {
+        }
+        if let (Some(idx), Some(word)) = (dml_idx, dml_word) {
+            if (word.eq_ignore_ascii_case("DELETE") || word.eq_ignore_ascii_case("UPDATE"))
+                && !has_top_level_where(&code[idx..])
+            {
+                return WriteRisk::Dangerous(if word.eq_ignore_ascii_case("DELETE") {
                     "DELETE without WHERE clause"
                 } else {
                     "UPDATE without WHERE clause"
                 });
             }
-            risk = WriteRisk::SafeWrite;
-        } else if in_words(
-            first.text,
-            "INSERT REPLACE ALTER CREATE RENAME GRANT REVOKE LOAD CALL LOCK",
-        ) {
-            risk = WriteRisk::SafeWrite;
-        } else if first.is("WITH") {
-            let mut depth = 0usize;
-            for t in &code {
-                match t.text {
-                    "(" => depth += 1,
-                    ")" => depth = depth.saturating_sub(1),
-                    _ if depth == 0
-                        && t.kind == Kind::Word
-                        && in_words(t.text, "INSERT UPDATE DELETE REPLACE") =>
+            return WriteRisk::SafeWrite;
+        }
+        return WriteRisk::ReadOnly;
+    }
+    if first.is("SELECT") {
+        let mut depth = 0usize;
+        for (i, t) in code.iter().enumerate() {
+            match t.text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ if depth == 0 && t.kind == Kind::Word => {
+                    if t.is("INTO")
+                        && code
+                            .get(i + 1)
+                            .is_some_and(|n| n.is("OUTFILE") || n.is("DUMPFILE"))
                     {
-                        risk = WriteRisk::SafeWrite;
-                        break;
+                        return WriteRisk::Dangerous("SELECT INTO OUTFILE/DUMPFILE");
                     }
-                    _ => {}
+                    if t.is("FOR") && code.get(i + 1).is_some_and(|n| n.is("UPDATE")) {
+                        return WriteRisk::SafeWrite;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return WriteRisk::ReadOnly;
+    }
+    if first.is("EXPLAIN") {
+        if code.get(1).is_some_and(|t| t.is("ANALYZE")) {
+            return classify_code_tokens(&code[2..]);
+        }
+        return WriteRisk::ReadOnly;
+    }
+    if in_words(first.text, "SHOW DESC DESCRIBE USE TABLE VALUES HELP") {
+        return WriteRisk::ReadOnly;
+    }
+    // Fail-closed: any statement outside the read-only allowlist (INSERT, ALTER, CREATE,
+    // SET, PREPARE, EXECUTE, KILL, FLUSH, OPTIMIZE, XA, HANDLER, CALL, LOAD, etc.)
+    // is treated as at least SafeWrite.
+    WriteRisk::SafeWrite
+}
+
+fn classify_tokens_risk(sql: &str, no_backslash_escapes: bool) -> WriteRisk {
+    let tokens = lex_inner(sql, no_backslash_escapes);
+    // Flatten normal tokens and any tokens hidden inside MySQL /*! ... */ executable comments.
+    let mut expanded: Vec<Token<'_>> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if tok.kind == Kind::Comment {
+            if let Some(body) = executable_comment_body(tok.text) {
+                for inner in lex_inner(body, no_backslash_escapes) {
+                    if inner.kind != Kind::Comment {
+                        expanded.push(inner);
+                    }
                 }
             }
+        } else {
+            expanded.push(tok);
+        }
+    }
+    let mut risk = WriteRisk::ReadOnly;
+    for stmt in expanded.split(|t| t.text == ";") {
+        risk = risk.max(classify_code_tokens(stmt));
+        if matches!(risk, WriteRisk::Dangerous(_)) {
+            return risk;
         }
     }
     risk
+}
+
+/// Classifies whether SQL writes data/schema or performs dangerous unguarded operations.
+/// Uses an explicit read-only allowlist, unpacks MySQL executable comments (`/*! ... */`),
+/// splits `DELIMITER` scripts, and cross-checks under `NO_BACKSLASH_ESCAPES`.
+pub fn write_statement_risk(sql: &str) -> WriteRisk {
+    if let Some(stmts) = split_delimiter_script(sql) {
+        let mut risk = WriteRisk::ReadOnly;
+        for stmt in &stmts {
+            risk = risk.max(classify_tokens_risk(stmt, false));
+            risk = risk.max(classify_tokens_risk(stmt, true));
+            if matches!(risk, WriteRisk::Dangerous(_)) {
+                return risk;
+            }
+        }
+        return risk;
+    }
+    let normal = classify_tokens_risk(sql, false);
+    if matches!(normal, WriteRisk::Dangerous(_)) {
+        return normal;
+    }
+    normal.max(classify_tokens_risk(sql, true))
+}
+
+/// Validates a single SQL clause fragment (such as a `WHERE` filter or `ORDER BY` clause)
+/// so multi-statement injection and executable comments cannot smuggle writes into preview queries.
+pub fn validate_clause_fragment(clause: &str) -> Result<(), &'static str> {
+    for no_bs in [false, true] {
+        let tokens = lex_inner(clause, no_bs);
+        for tok in tokens {
+            if !tok.closed {
+                return Err("Clause contains an unclosed string or comment.");
+            }
+            if tok.text == ";" {
+                return Err("Semicolons are not allowed in filter or sort clauses.");
+            }
+            if tok.kind == Kind::Comment && tok.text.starts_with("/*!") {
+                return Err("Executable comments are not allowed in filter or sort clauses.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when SQL appears to contain a plaintext password (such as `IDENTIFIED BY`
+/// or `SET PASSWORD`) and should be redacted before persisting to query history.
+pub fn contains_sensitive_secret(sql: &str) -> bool {
+    let tokens = lex(sql);
+    let code: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| t.kind != Kind::Comment)
+        .collect();
+    for w in code.windows(2) {
+        if (w[0].is("IDENTIFIED") && (w[1].is("BY") || w[1].is("WITH")))
+            || (w[0].is("SET") && w[1].is("PASSWORD"))
+            || (w[0].is("PASSWORD") && w[1].text == "=")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -576,14 +843,16 @@ pub fn transform_case_range(sql: &str, range: Range<usize>, uppercase: bool) -> 
             && tokens
                 .get(idx + 1)
                 .is_some_and(|next| next.kind == Kind::String && next.start == tok_end);
-        let preserve =
-            matches!(tok.kind, Kind::String | Kind::Comment | Kind::Number) || is_string_introducer;
+        let preserve = matches!(
+            tok.kind,
+            Kind::String | Kind::Comment | Kind::Number | Kind::Identifier
+        ) || is_string_introducer;
         if preserve {
             out.push_str(slice);
         } else if uppercase {
-            out.push_str(&slice.to_uppercase());
+            out.push_str(&slice.to_ascii_uppercase());
         } else {
-            out.push_str(&slice.to_lowercase());
+            out.push_str(&slice.to_ascii_lowercase());
         }
         cursor = seg_end;
     }
@@ -647,7 +916,7 @@ fn is_identifier_introducer(tok: Token<'_>) -> bool {
     tok.kind == Kind::Word
         && in_words(
             tok.text,
-            "FROM JOIN INTO AS TABLE VIEW DATABASE SCHEMA PROCEDURE FUNCTION TRIGGER EVENT USE WITH",
+            "FROM JOIN INTO AS TABLE VIEW DATABASE SCHEMA PROCEDURE FUNCTION TRIGGER EVENT USE WITH UPDATE DESCRIBE DESC EXPLAIN",
         )
 }
 
@@ -731,10 +1000,16 @@ pub fn format_range_with_config(
         let is_string_introducer = t.kind == Kind::Word
             && next_raw.is_some_and(|n| n.kind == Kind::String && n.start == t.end());
 
+        let after_from_join_comma = matches!(
+            frames.last().unwrap().clause,
+            FmtClause::From | FmtClause::Join
+        ) && prev_code.is_some_and(|(pc, _)| pc.text == ",");
+
         let is_keyword = t.kind == Kind::Word
             && !is_string_introducer
             && !prev.is_some_and(|p| p.text == "." || p.text == "@")
             && !next_raw.is_some_and(|n| n.text == ".")
+            && !(after_from_join_comma && !is_keyword_after_introducer(t.text))
             && !(prev_code.is_some_and(|(pc, kw)| kw && is_identifier_introducer(pc))
                 && !is_keyword_after_introducer(t.text))
             && if next_raw.is_some_and(|n| n.text == "(") {
@@ -1078,8 +1353,13 @@ fn pageable_select_body(sql: &str) -> Option<&str> {
     if query.limit_clause.is_some() || !query.locks.is_empty() {
         return None;
     }
-    let trimmed = sql.trim_end();
-    let without_semi = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    let tokens = lex(sql);
+    let last_code = tokens.iter().rfind(|t| t.kind != Kind::Comment)?;
+    let without_semi = if last_code.text == ";" {
+        sql[..last_code.start].trim_end()
+    } else {
+        sql.trim_end()
+    };
     (!without_semi.is_empty()).then_some(without_semi)
 }
 
@@ -1102,10 +1382,15 @@ pub fn count_query_sql(sql: &str) -> Option<String> {
     ))
 }
 
-/// Splits a client-side `DELIMITER` script (used by stored procedures, functions, triggers, events)
-/// into individual SQL statements executable directly via MySQL wire protocol.
-/// Returns `None` when the script does not contain any `DELIMITER` directive.
-pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
+fn has_executable_sql(stmt: &str) -> bool {
+    lex(stmt)
+        .iter()
+        .any(|t| t.kind != Kind::Comment || t.text.starts_with("/*!"))
+}
+
+/// Splits a client-side `DELIMITER` script into `(statement_text, byte_range_in_sql)` pairs.
+/// Pure comment fragments (such as `-- Dump completed`) are skipped so MySQL will not error with 1065.
+pub fn split_delimiter_script_spans(sql: &str) -> Option<Vec<(String, Range<usize>)>> {
     let has_directive = sql.lines().any(|line| {
         let mut parts = line.split_whitespace();
         parts
@@ -1118,10 +1403,27 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
     }
 
     let mut delimiter = ";".to_owned();
-    let mut statements = Vec::new();
+    let mut statements: Vec<(String, Range<usize>)> = Vec::new();
     let mut current = String::new();
+    let mut stmt_start: Option<usize> = None;
+    let mut stmt_end = 0usize;
     let mut in_quote: Option<u8> = None;
     let mut in_block_comment = false;
+    let mut line_offset = 0usize;
+
+    let push_stmt = |current: &mut String,
+                     stmt_start: &mut Option<usize>,
+                     stmt_end: usize,
+                     statements: &mut Vec<(String, Range<usize>)>| {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() && has_executable_sql(trimmed) {
+            let start = stmt_start.unwrap_or(0);
+            let end = stmt_end.max(start);
+            statements.push((trimmed.to_owned(), start..end));
+        }
+        current.clear();
+        *stmt_start = None;
+    };
 
     for raw_line in sql.split_inclusive('\n') {
         if in_quote.is_none() && !in_block_comment {
@@ -1131,12 +1433,9 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
                 .is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER"))
                 && let Some(new_delim) = parts.next()
             {
-                let pending = current.trim();
-                if !pending.is_empty() {
-                    statements.push(pending.to_owned());
-                }
-                current.clear();
+                push_stmt(&mut current, &mut stmt_start, stmt_end, &mut statements);
                 delimiter = new_delim.to_owned();
+                line_offset += raw_line.len();
                 continue;
             }
         }
@@ -1145,19 +1444,31 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
         let mut i = 0usize;
         let mut in_line_comment = false;
         while i < bytes.len() {
+            let abs = line_offset + i;
             if in_line_comment {
-                current.push(raw_line[i..].chars().next().unwrap());
-                i += raw_line[i..].chars().next().unwrap().len_utf8();
+                let ch = raw_line[i..].chars().next().unwrap();
+                current.push(ch);
+                if !ch.is_whitespace() {
+                    stmt_start.get_or_insert(abs);
+                    stmt_end = abs + ch.len_utf8();
+                }
+                i += ch.len_utf8();
                 continue;
             }
             if in_block_comment {
                 if raw_line[i..].starts_with("*/") {
                     current.push_str("*/");
+                    stmt_start.get_or_insert(abs);
+                    stmt_end = abs + 2;
                     i += 2;
                     in_block_comment = false;
                 } else {
                     let ch = raw_line[i..].chars().next().unwrap();
                     current.push(ch);
+                    if !ch.is_whitespace() {
+                        stmt_start.get_or_insert(abs);
+                        stmt_end = abs + ch.len_utf8();
+                    }
                     i += ch.len_utf8();
                 }
                 continue;
@@ -1171,6 +1482,8 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
                     let c2 = raw_line[i..].chars().next().unwrap();
                     current.push(c2);
                     i += c2.len_utf8();
+                    stmt_start.get_or_insert(abs);
+                    stmt_end = line_offset + i;
                     continue;
                 }
                 if b == q {
@@ -1178,18 +1491,24 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
                         current.push(q as char);
                         current.push(q as char);
                         i += 2;
+                        stmt_start.get_or_insert(abs);
+                        stmt_end = line_offset + i;
                         continue;
                     }
                     in_quote = None;
                 }
                 let ch = raw_line[i..].chars().next().unwrap();
                 current.push(ch);
+                stmt_start.get_or_insert(abs);
+                stmt_end = abs + ch.len_utf8();
                 i += ch.len_utf8();
                 continue;
             }
 
             if raw_line[i..].starts_with("/*") {
                 current.push_str("/*");
+                stmt_start.get_or_insert(abs);
+                stmt_end = abs + 2;
                 i += 2;
                 in_block_comment = true;
                 continue;
@@ -1203,36 +1522,45 @@ pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
                 in_line_comment = true;
                 let ch = raw_line[i..].chars().next().unwrap();
                 current.push(ch);
+                stmt_start.get_or_insert(abs);
+                stmt_end = abs + ch.len_utf8();
                 i += ch.len_utf8();
                 continue;
             }
             if matches!(bytes[i], b'\'' | b'"' | b'`') {
                 in_quote = Some(bytes[i]);
                 current.push(bytes[i] as char);
+                stmt_start.get_or_insert(abs);
+                stmt_end = abs + 1;
                 i += 1;
                 continue;
             }
             if !delimiter.is_empty() && raw_line[i..].starts_with(&delimiter) {
-                let stmt = current.trim();
-                if !stmt.is_empty() {
-                    statements.push(stmt.to_owned());
-                }
-                current.clear();
+                push_stmt(&mut current, &mut stmt_start, stmt_end, &mut statements);
                 i += delimiter.len();
                 continue;
             }
 
             let ch = raw_line[i..].chars().next().unwrap();
             current.push(ch);
+            if !ch.is_whitespace() {
+                stmt_start.get_or_insert(abs);
+                stmt_end = abs + ch.len_utf8();
+            }
             i += ch.len_utf8();
         }
+        line_offset += raw_line.len();
     }
 
-    let trailing = current.trim();
-    if !trailing.is_empty() {
-        statements.push(trailing.to_owned());
-    }
+    push_stmt(&mut current, &mut stmt_start, stmt_end, &mut statements);
     Some(statements)
+}
+
+/// Splits a client-side `DELIMITER` script (used by stored procedures, functions, triggers, events)
+/// into individual SQL statements executable directly via MySQL wire protocol.
+/// Returns `None` when the script does not contain any `DELIMITER` directive.
+pub fn split_delimiter_script(sql: &str) -> Option<Vec<String>> {
+    split_delimiter_script_spans(sql).map(|v| v.into_iter().map(|(s, _)| s).collect())
 }
 
 fn comparison(token: &str) -> bool {
@@ -1489,6 +1817,99 @@ mod tests {
             formatted_inline,
             format_range_with_config(&formatted_inline, 0..formatted_inline.len(), 4, &inline_cfg)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn hardens_write_risk_clauses_statement_splitting_and_formatting() {
+        // MySQL executable comment bypasses, DELIMITER scripts, PREPARE/EXECUTE, OUTFILE, CTE DML, and NO_BACKSLASH_ESCAPES
+        assert!(matches!(
+            write_statement_risk("/*!50000 DROP TABLE users */"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert!(matches!(
+            write_statement_risk("DELIMITER $$\nDROP TABLE users$$\nDELIMITER ;"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert_eq!(
+            write_statement_risk("PREPARE s FROM 'DROP TABLE u'; EXECUTE s;"),
+            WriteRisk::SafeWrite
+        );
+        assert!(matches!(
+            write_statement_risk("SELECT * FROM users INTO OUTFILE '/tmp/out.csv'"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert!(matches!(
+            write_statement_risk("WITH c AS (SELECT 1) DELETE FROM users"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert!(matches!(
+            write_statement_risk("EXPLAIN ANALYZE DELETE FROM users"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert!(matches!(
+            write_statement_risk("SELECT '\\'; DROP TABLE users -- '"),
+            WriteRisk::Dangerous(_)
+        ));
+        assert_eq!(
+            write_statement_risk("WITH c AS (SELECT 1) SELECT * FROM c"),
+            WriteRisk::ReadOnly
+        );
+
+        // Clause fragment injection validation
+        assert!(validate_clause_fragment("status = 'active' AND id > 10").is_ok());
+        assert!(validate_clause_fragment("1=1; DROP TABLE users").is_err());
+        assert!(validate_clause_fragment("1=1 /*!50000 OR 1=1 */").is_err());
+        assert!(validate_clause_fragment("name = 'unclosed").is_err());
+
+        // Sensitive secret redaction detector
+        assert!(contains_sensitive_secret(
+            "ALTER USER 'app'@'%' IDENTIFIED BY 's3cr3t'"
+        ));
+        assert!(contains_sensitive_secret(
+            "SET PASSWORD FOR 'u'@'localhost' = 'pw'"
+        ));
+        assert!(!contains_sensitive_secret("SELECT id, name FROM users"));
+
+        // statement_at handles /*! ... */; and compound BEGIN..END without swallowing following query
+        let dump_like = "/*!40101 SET NAMES utf8mb4 */;\nSELECT 1;";
+        let second_pos = dump_like.find("SELECT 1").unwrap();
+        let second_span = statement_at(dump_like, second_pos).unwrap();
+        assert_eq!(dump_like[second_span].trim(), "SELECT 1");
+        let routine_and_query = "CREATE PROCEDURE p() BEGIN SELECT 1; END;\nSELECT 2;";
+        let query_span = statement_at(routine_and_query, routine_and_query.len() - 2).unwrap();
+        assert_eq!(routine_and_query[query_span].trim(), "SELECT 2");
+        let delim_script = "DELIMITER $$\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND$$\nDELIMITER ;\n-- trailing comment only\n";
+        let stmts = split_delimiter_script(delim_script).unwrap();
+        assert_eq!(stmts.len(), 1);
+        assert!(stmts[0].contains("CREATE PROCEDURE p()"));
+
+        // Paginated select handles trailing comments after semicolon
+        assert!(paginated_select("SELECT 1; -- trailing note", 0, 50).is_some());
+
+        // Formatter preserves table identifiers after UPDATE and comma-joined FROM tables
+        let upd = format_range_with_config(
+            "update data set status = 1 where id = 2",
+            0..39,
+            4,
+            &SqlFormat::default(),
+        )
+        .unwrap();
+        assert!(upd.starts_with("UPDATE data"), "{upd}");
+        let comma_from = format_range_with_config(
+            "select * from users, event where users.id = event.id",
+            0..52,
+            4,
+            &SqlFormat::default(),
+        )
+        .unwrap();
+        assert!(comma_from.contains("users, event"), "{comma_from}");
+
+        // transform_case_range preserves backticked identifiers and non-ASCII text
+        let quoted = "select `KeepCase` from users -- 备注";
+        assert_eq!(
+            transform_case_range(quoted, 0..quoted.len(), true),
+            "SELECT `KeepCase` FROM USERS -- 备注"
         );
     }
 }

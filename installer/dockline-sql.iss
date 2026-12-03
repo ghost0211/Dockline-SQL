@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.8.1"
+  #define MyAppVersion "0.8.2"
 #endif
 #ifndef MyAppExeSource
   #define MyAppExeSource "..\target\release\dockline-sql.exe"

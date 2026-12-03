@@ -667,6 +667,38 @@ impl Selection {
         };
     }
 
+    fn selected_source_rows(&self, visible_rows: usize) -> Vec<usize> {
+        let mut rows = BTreeSet::new();
+        if let Some(range) = self.range {
+            for r in range.first.row..=range.last.row.min(visible_rows.saturating_sub(1)) {
+                if let Some(srow) = self.source_row(r) {
+                    rows.insert(srow);
+                }
+            }
+        }
+        if let Some(cols) = &self.columns
+            && !cols.selected.is_empty()
+        {
+            for r in 0..visible_rows {
+                if let Some(srow) = self.source_row(r) {
+                    rows.insert(srow);
+                }
+            }
+        }
+        for cell in &self.toggles {
+            if let Some(srow) = self.source_row(cell.row) {
+                rows.insert(srow);
+            }
+        }
+        if rows.is_empty()
+            && let Some(cur) = self.cursor
+            && let Some(srow) = self.source_row(cur.row)
+        {
+            rows.insert(srow);
+        }
+        rows.into_iter().collect()
+    }
+
     fn move_cursor(&mut self, drow: isize, dcol: isize, rows: usize, cols: usize, extend: bool) {
         if rows == 0 || cols == 0 {
             return;
@@ -687,14 +719,26 @@ impl Selection {
 }
 
 pub(crate) fn sql_literal(cell: Option<&db::Cell>, is_numeric: bool) -> String {
+    sql_literal_typed(cell, is_numeric, false, false)
+}
+
+pub(crate) fn sql_literal_typed(
+    cell: Option<&db::Cell>,
+    is_numeric: bool,
+    is_binary: bool,
+    no_backslash_escapes: bool,
+) -> String {
     match cell {
         None | Some(db::Cell::Null) => "NULL".into(),
         Some(c) => {
             let text = c.text();
-            if is_numeric && text.parse::<f64>().is_ok() {
+            if is_binary && let Some(hex_lit) = db::format_binary_hex_literal(text) {
+                return hex_lit;
+            }
+            if is_numeric && db::is_sql_decimal_literal(text) {
                 text.to_owned()
             } else {
-                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+                db::format_sql_string(text, no_backslash_escapes)
             }
         }
     }
@@ -844,18 +888,49 @@ fn handle_input(
         }
         if editable {
             ui.separator();
-            if ui.button(tr("Edit cell…")).clicked() {
-                if let Some(cell) = selection.context_cell.or(selection.cursor)
-                    && let Some(srow) = selection.source_row(cell.row)
-                {
-                    actions.push(Action::EditCell(srow, selection.source_col(cell.col)));
+            let active_cell = selection.context_cell.or(selection.cursor);
+            let cell_target = active_cell.and_then(|c| {
+                let srow = selection.source_row(c.row)?;
+                let scol = selection.source_col(c.col);
+                Some((srow, scol))
+            });
+            let cell_truncated = cell_target
+                .and_then(|(r, c)| grid.rows.get(r).and_then(|row| row.get(c)))
+                .is_some_and(|c| matches!(c, db::Cell::Truncated(_)));
+            let cell_binary = cell_target
+                .and_then(|(_, c)| grid.column_meta.get(c))
+                .is_some_and(|m| m.is_binary);
+            let can_edit_cell = cell_target.is_some() && !cell_truncated && !cell_binary;
+            if ui
+                .add_enabled(can_edit_cell, Button::new(tr("Edit cell…")))
+                .on_disabled_hover_text(if cell_truncated {
+                    tr("Truncated values (> 64 KiB) cannot be edited inline.")
+                } else if cell_binary {
+                    tr("Binary / BLOB values cannot be edited inline.")
+                } else {
+                    tr("Select a cell to edit.")
+                })
+                .clicked()
+            {
+                if let Some((srow, scol)) = cell_target {
+                    actions.push(Action::EditCell(srow, scol));
+                }
+                ui.close();
+            }
+            if ui.button(tr("Revert cell edit")).clicked() {
+                if let Some((srow, scol)) = cell_target {
+                    actions.push(Action::RevertCellEdit(srow, scol));
                 }
                 ui.close();
             }
             if ui.button(tr("Toggle delete row")).clicked() {
-                if let Some(cell) = selection.context_cell.or(selection.cursor)
-                    && let Some(srow) = selection.source_row(cell.row)
+                let mut rows: Vec<usize> = selection.selected_source_rows(visible_rows);
+                if rows.is_empty()
+                    && let Some((srow, _)) = cell_target
                 {
+                    rows.push(srow);
+                }
+                for srow in rows {
                     actions.push(Action::ToggleDeleteRow(srow));
                 }
                 ui.close();
@@ -899,6 +974,10 @@ fn handle_input(
             selection.move_cursor(0, -(cols as isize), visible_rows, cols, shift);
         } else if ui.input_mut(|i| i.consume_key(nav_mods, Key::End)) {
             selection.move_cursor(0, cols as isize, visible_rows, cols, shift);
+        } else if editable && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+            for srow in selection.selected_source_rows(visible_rows) {
+                actions.push(Action::ToggleDeleteRow(srow));
+            }
         } else if editable
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2))
             && let Some((srow, col)) = selection.active_source_cell()

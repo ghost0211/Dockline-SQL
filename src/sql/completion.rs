@@ -54,6 +54,47 @@ fn parenthesized<'a, 's>(
     None
 }
 
+fn extract_select_columns(body: &[Token<'_>]) -> Vec<String> {
+    let mut columns = Vec::new();
+    let Some(select_pos) = body.iter().position(|t| t.is("SELECT")) else {
+        return columns;
+    };
+    let mut depth = 0;
+    let mut begin = select_pos + 1;
+    if body
+        .get(begin)
+        .is_some_and(|t| in_words(t.text, "DISTINCT ALL"))
+    {
+        begin += 1;
+    }
+    let mut field_start = begin;
+    for end in begin..=body.len() {
+        let current = body.get(end);
+        if depth == 0 && current.is_none_or(|t| t.text == "," || t.is("FROM")) {
+            let field = &body[field_start..end];
+            if let Some(last) = field.last().and_then(|last| last.name())
+                && (field.len() == 1
+                    || field
+                        .get(field.len().saturating_sub(2))
+                        .is_some_and(|t| t.is("AS") || t.text == ".")
+                    || (field.len() >= 2 && alias_name(*field.last().unwrap()).is_some()))
+            {
+                columns.push(last);
+            }
+            if !current.is_some_and(|t| t.text == ",") {
+                break;
+            }
+            field_start = end + 1;
+        }
+        match current.map(|t| t.text) {
+            Some("(") => depth += 1,
+            Some(")") => depth -= 1,
+            _ => {}
+        }
+    }
+    columns
+}
+
 fn common_tables(tokens: &[Token<'_>]) -> Vec<(String, Vec<String>)> {
     let mut tables = Vec::new();
     if !tokens.first().is_some_and(|t| t.is("WITH")) {
@@ -74,31 +115,7 @@ fn common_tables(tokens: &[Token<'_>]) -> Vec<(String, Vec<String>)> {
             break;
         };
         if columns.is_empty() && body.first().is_some_and(|t| t.is("SELECT")) {
-            let mut depth = 0;
-            let mut begin = 1;
-            for end in 1..=body.len() {
-                let current = body.get(end);
-                if depth == 0 && current.is_none_or(|t| t.text == "," || t.is("FROM")) {
-                    let field = &body[begin..end];
-                    if let Some(last) = field.last().and_then(|last| last.name())
-                        && (field.len() == 1
-                            || field
-                                .get(field.len().saturating_sub(2))
-                                .is_some_and(|t| t.is("AS") || t.text == "."))
-                    {
-                        columns.push(last);
-                    }
-                    if !current.is_some_and(|t| t.text == ",") {
-                        break;
-                    }
-                    begin = end + 1;
-                }
-                match current.map(|t| t.text) {
-                    Some("(") => depth += 1,
-                    Some(")") => depth -= 1,
-                    _ => {}
-                }
-            }
+            columns = extract_select_columns(body);
         }
         tables.push((name, columns));
         if !tokens.get(next).is_some_and(|t| t.text == ",") {
@@ -156,9 +173,10 @@ fn query_scopes(tokens: &[Token<'_>], caret: usize) -> (Vec<usize>, Vec<Option<u
     (token_scopes, distance)
 }
 
-fn relations(tokens: &[Token<'_>], caret: usize) -> Vec<Source> {
+fn relations(tokens: &[Token<'_>], caret: usize) -> (Vec<Source>, Vec<(String, Vec<String>)>) {
     let (scopes, distance) = query_scopes(tokens, caret);
     let mut sources = Vec::new();
+    let mut derived = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         let Some(depth) = distance[scopes[i]] else {
             continue;
@@ -167,30 +185,58 @@ fn relations(tokens: &[Token<'_>], caret: usize) -> Vec<Source> {
             continue;
         }
         let mut index = i + 1;
-        while let Some(first) = tokens.get(index).and_then(|t| t.name()) {
-            index += 1;
-            let (schema, table) = if tokens.get(index).is_some_and(|t| t.text == ".") {
-                let Some(name) = tokens.get(index + 1).and_then(|t| t.name()) else {
+        loop {
+            if let Some((body, next)) = parenthesized(tokens, index)
+                && body
+                    .first()
+                    .is_some_and(|tok| tok.is("SELECT") || tok.is("WITH"))
+            {
+                let mut alias_idx = next;
+                if tokens.get(alias_idx).is_some_and(|tok| tok.is("AS")) {
+                    alias_idx += 1;
+                }
+                if let Some(alias) = tokens.get(alias_idx).and_then(|tok| alias_name(*tok)) {
+                    let cols = extract_select_columns(body);
+                    derived.push((alias.clone(), cols));
+                    sources.push((
+                        depth,
+                        Source {
+                            schema: None,
+                            table: alias.clone(),
+                            alias: Some(alias),
+                        },
+                    ));
+                    index = alias_idx + 1;
+                } else {
                     break;
+                }
+            } else if let Some(first) = tokens.get(index).and_then(|t| t.name()) {
+                index += 1;
+                let (schema, table) = if tokens.get(index).is_some_and(|t| t.text == ".") {
+                    let Some(name) = tokens.get(index + 1).and_then(|t| t.name()) else {
+                        break;
+                    };
+                    index += 2;
+                    (Some(first), name)
+                } else {
+                    (None, first)
                 };
-                index += 2;
-                (Some(first), name)
+                if tokens.get(index).is_some_and(|t| t.is("AS")) {
+                    index += 1;
+                }
+                let alias = tokens.get(index).and_then(|t| alias_name(*t));
+                if alias.is_some() {
+                    index += 1;
+                }
+                let source = Source {
+                    schema,
+                    table,
+                    alias,
+                };
+                sources.push((depth, source));
             } else {
-                (None, first)
-            };
-            if tokens.get(index).is_some_and(|t| t.is("AS")) {
-                index += 1;
+                break;
             }
-            let alias = tokens.get(index).and_then(|t| alias_name(*t));
-            if alias.is_some() {
-                index += 1;
-            }
-            let source = Source {
-                schema,
-                table,
-                alias,
-            };
-            sources.push((depth, source));
             if !t.is("FROM") || !tokens.get(index).is_some_and(|t| t.text == ",") {
                 break;
             }
@@ -214,7 +260,38 @@ fn relations(tokens: &[Token<'_>], caret: usize) -> Vec<Source> {
             break;
         }
     }
-    visible
+    (visible, derived)
+}
+
+fn in_from_comma_list(statement: &[Token<'_>], idx: usize) -> bool {
+    if idx == 0 || statement[idx - 1].text != "," {
+        return false;
+    }
+    let mut depth = 0usize;
+    for tok in statement[..idx].iter().rev() {
+        match tok.text {
+            ")" => depth += 1,
+            "(" => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && tok.kind == Kind::Word => {
+                if tok.is("FROM") {
+                    return true;
+                }
+                if in_words(
+                    tok.text,
+                    "SELECT WHERE GROUP HAVING ORDER LIMIT UNION SET VALUES INSERT UPDATE DELETE WITH",
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn last_use(sql: &str) -> Option<String> {
@@ -319,17 +396,21 @@ impl Context {
             Position::Schema
         } else if idx > 0 && statement[idx - 1].is("CALL") {
             Position::Procedure
-        } else if idx > 0
+        } else if (idx > 0
             && in_words(
                 statement[idx - 1].text,
                 "FROM JOIN UPDATE INTO STRAIGHT_JOIN TABLE",
-            )
+            ))
+            || in_from_comma_list(&statement, idx)
         {
             Position::Relation
         } else {
             Position::Expression
         };
         let after = sql[range.end..].trim_start();
+        let (sources, derived) = relations(&statement, caret);
+        let mut ctes = common_tables(&statement);
+        ctes.extend(derived);
         Some(Self {
             range: range.clone(),
             prefix,
@@ -337,8 +418,8 @@ impl Context {
             qualifier: qualifiers.first().cloned(),
             owner: qualifiers.get(1).cloned(),
             schema: last_use(&sql[..start]),
-            sources: relations(&statement, caret),
-            ctes: common_tables(&statement),
+            sources,
+            ctes,
             variables: tokens
                 .iter()
                 .filter(|t| t.kind == Kind::Variable && t.end() <= range.start)

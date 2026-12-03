@@ -407,20 +407,20 @@ fn scan_installed_fonts() -> Vec<InstalledFont> {
     list
 }
 
-fn load_font_bytes(path: &Path) -> Option<Arc<[u8]>> {
-    static BYTES_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<[u8]>>>> = OnceLock::new();
+fn load_font_bytes(path: &Path) -> Option<&'static [u8]> {
+    static BYTES_CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
     let cache = BYTES_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(bytes) = guard.get(path)
+        && let Some(&bytes) = guard.get(path)
     {
-        return Some(Arc::clone(bytes));
+        return Some(bytes);
     }
     let raw = std::fs::read(path).ok()?;
-    let arc: Arc<[u8]> = raw.into();
+    let leaked: &'static [u8] = Box::leak(raw.into_boxed_slice());
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_path_buf(), Arc::clone(&arc));
+        guard.insert(path.to_path_buf(), leaked);
     }
-    Some(arc)
+    Some(leaked)
 }
 
 fn resolve_font(choice: &str, code_font: bool) -> Option<(String, PathBuf, bool)> {
@@ -484,7 +484,7 @@ fn resolve_font(choice: &str, code_font: bool) -> Option<(String, PathBuf, bool)
     None
 }
 
-fn find_cjk_fallback() -> Option<Arc<[u8]>> {
+fn find_cjk_fallback() -> Option<&'static [u8]> {
     #[cfg(windows)]
     if let Some(windows) = std::env::var_os("WINDIR") {
         let folder = PathBuf::from(windows).join("Fonts");
@@ -536,7 +536,7 @@ fn build_fonts_for(cfg: &Fonts) -> FontDefinitions {
         {
             primary_is_cjk = is_cjk;
             let key = format!("primary::{slot_tag}::{label}");
-            let mut data = FontData::from_owned(bytes.to_vec());
+            let mut data = FontData::from_static(bytes);
             if normalize_font_key(&label) == "consolas" {
                 // epaint places Consolas's entire line_gap at the bottom of the row; nudging down
                 // half the gap centers Latin glyphs in the line box and gives CJK headroom at top.
@@ -551,11 +551,11 @@ fn build_fonts_for(cfg: &Fonts) -> FontDefinitions {
         }
 
         let mut cjk_key = None;
-        if let Some(shared) = &cjk_bytes {
+        if let Some(shared) = cjk_bytes {
             let key = format!("cjk::{slot_tag}");
             fonts
                 .font_data
-                .insert(key.clone(), FontData::from_owned(shared.to_vec()).into());
+                .insert(key.clone(), FontData::from_static(shared).into());
             chain.push(key.clone());
             cjk_key = Some(key);
         }
@@ -777,6 +777,7 @@ pub fn dot(ui: &mut Ui, color: Color32) {
 #[derive(Clone, Copy)]
 pub enum ButtonKind {
     Primary,
+    Danger,
     Outline,
     Ghost,
     Nav,
@@ -815,6 +816,15 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, kind: ButtonKind) ->
             (palette().primary, Color32::TRANSPARENT, Color32::WHITE)
         }
         (ButtonKind::Primary, false, _) => (palette().canvas, palette().border, palette().muted),
+        (ButtonKind::Danger, true, true) => (
+            palette().error.linear_multiply(0.85),
+            Color32::TRANSPARENT,
+            Color32::WHITE,
+        ),
+        (ButtonKind::Danger, true, false) => {
+            (palette().error, Color32::TRANSPARENT, Color32::WHITE)
+        }
+        (ButtonKind::Danger, false, _) => (palette().canvas, palette().border, palette().muted),
         (ButtonKind::Outline, true, true) => (palette().soft, palette().accent, palette().accent),
         (ButtonKind::Outline, true, false) => (palette().surface, palette().border, palette().ink),
         (ButtonKind::Outline, false, _) => {

@@ -403,7 +403,14 @@ impl XlsxWriter {
                     self.row_buf,
                     "<c r=\"{col}{row_num}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">"
                 );
-                write_xml_escaped(&mut self.row_buf, cell.text());
+                let raw_text = cell.text();
+                let safe_text: std::borrow::Cow<'_, str> =
+                    if raw_text.len() > 32_767 && raw_text.chars().count() > 32_767 {
+                        std::borrow::Cow::Owned(raw_text.chars().take(32_767).collect())
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_text)
+                    };
+                write_xml_escaped(&mut self.row_buf, &safe_text);
                 self.row_buf.extend_from_slice(b"</t></is></c>");
             }
         }
@@ -947,13 +954,27 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
         let Some(raw) = bytes.get(data_start..data_start.saturating_add(comp_size)) else {
             continue;
         };
+        const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
         let content = match method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() as u64 > MAX_ENTRY_BYTES {
+                    return Err(format!(
+                        "Entry {name} exceeds the 128 MiB uncompressed size limit."
+                    ));
+                }
+                raw.to_vec()
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(raw);
+                let mut dec = DeflateDecoder::new(raw).take(MAX_ENTRY_BYTES + 1);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out)
                     .map_err(|e| format!("Failed to decompress .xlsx entry {name}: {e}"))?;
+                if out.len() as u64 > MAX_ENTRY_BYTES {
+                    return Err(format!(
+                        "Entry {name} exceeds the 128 MiB decompressed size limit."
+                    ));
+                }
                 out
             }
             other => {
@@ -962,6 +983,10 @@ fn read_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
                 ));
             }
         };
+        let total_so_far: usize = entries.values().map(Vec::len).sum();
+        if total_so_far.saturating_add(content.len()) > MAX_TOTAL_BYTES {
+            return Err("Workbook exceeds the 256 MiB total decompressed size limit.".into());
+        }
         entries.insert(name, content);
     }
     Ok(entries)
@@ -1035,18 +1060,225 @@ fn xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     None
 }
 
+const XLSX_MAX_COLS: usize = 16_384;
+
 fn parse_col_ref(cell_ref: &str) -> Option<usize> {
     let mut col = 0usize;
     let mut seen = false;
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
             seen = true;
-            col = col * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1;
+            col = col
+                .checked_mul(26)?
+                .checked_add(usize::from(b.to_ascii_uppercase() - b'A') + 1)?;
+            if col > XLSX_MAX_COLS {
+                return None;
+            }
         } else {
             break;
         }
     }
     seen.then(|| col - 1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExcelDateKind {
+    Date,
+    Time,
+    DateTime,
+}
+
+fn classify_date_numfmt(num_fmt_id: u32, custom_fmt: Option<&str>) -> Option<ExcelDateKind> {
+    match num_fmt_id {
+        14..=17 | 27..=31 | 36 | 50..=58 => return Some(ExcelDateKind::Date),
+        18..=21 | 32..=35 | 45..=47 => return Some(ExcelDateKind::Time),
+        22 => return Some(ExcelDateKind::DateTime),
+        _ => {}
+    }
+    let fmt = custom_fmt?;
+    // Inspect first section (before ';'), skipping quoted literals, escaped chars, and [locale/color] tags.
+    let section = fmt.split(';').next().unwrap_or(fmt);
+    let mut in_quotes = false;
+    let mut in_brackets = false;
+    let mut escaped = false;
+    let mut has_date = false;
+    let mut has_time = false;
+    let mut has_m = false;
+    let mut has_digit_placeholder = false;
+    for ch in section.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if in_quotes {
+            continue;
+        }
+        if ch == '[' {
+            in_brackets = true;
+            continue;
+        }
+        if ch == ']' {
+            in_brackets = false;
+            continue;
+        }
+        if in_brackets {
+            continue;
+        }
+        match ch.to_ascii_lowercase() {
+            'y' | 'd' => has_date = true,
+            'h' | 's' => has_time = true,
+            'm' => has_m = true,
+            '0' | '#' | '?' => has_digit_placeholder = true,
+            _ => {}
+        }
+    }
+    if has_digit_placeholder && !has_date && !has_time {
+        return None;
+    }
+    match (has_date || (has_m && !has_time), has_time) {
+        (true, true) => Some(ExcelDateKind::DateTime),
+        (true, false) => Some(ExcelDateKind::Date),
+        (false, true) => Some(ExcelDateKind::Time),
+        (false, false) => None,
+    }
+}
+
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days_since_unix_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn format_excel_serial_date(serial: f64, is_1904: bool, kind: ExcelDateKind) -> Option<String> {
+    if !serial.is_finite() || serial < 0.0 || serial > 2_958_466.0 {
+        return None;
+    }
+    let mut whole_days = serial.floor() as i64;
+    let mut secs = ((serial - whole_days as f64) * 86_400.0).round() as i64;
+    if secs >= 86_400 {
+        secs -= 86_400;
+        whole_days += 1;
+    } else if secs < 0 {
+        secs = 0;
+    }
+    let hour = (secs / 3600) as u32;
+    let minute = ((secs % 3600) / 60) as u32;
+    let second = (secs % 60) as u32;
+
+    if kind == ExcelDateKind::Time && whole_days == 0 {
+        return Some(format!("{hour:02}:{minute:02}:{second:02}"));
+    }
+
+    // Days from 1970-01-01 to Excel epoch:
+    // 1900 system: 1899-12-30 = -25569 (accounts for Excel's fictional 1900-02-29; serial < 60 needs +1).
+    // 1904 system: 1904-01-01 = -24107.
+    let epoch_offset = if is_1904 {
+        -24_107i64
+    } else if whole_days > 0 && whole_days < 60 {
+        -25_568i64
+    } else {
+        -25_569i64
+    };
+    let (year, month, day) = civil_from_days(epoch_offset + whole_days);
+    if !(1900..=9999).contains(&year) {
+        return None;
+    }
+    match kind {
+        ExcelDateKind::Date if secs == 0 => Some(format!("{year:04}-{month:02}-{day:02}")),
+        ExcelDateKind::Date | ExcelDateKind::DateTime => Some(format!(
+            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+        )),
+        ExcelDateKind::Time => Some(format!("{hour:02}:{minute:02}:{second:02}")),
+    }
+}
+
+fn parse_xlsx_styles(xml: &str) -> Vec<Option<ExcelDateKind>> {
+    let mut custom_fmts: HashMap<u32, String> = HashMap::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<numFmt") {
+        let after = &rest[pos + 7..];
+        if !after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_whitespace())
+        {
+            rest = after;
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..gt];
+        if let (Some(id_s), Some(code)) = (xml_attr(tag, "numFmtId"), xml_attr(tag, "formatCode"))
+            && let Ok(id) = id_s.parse::<u32>()
+        {
+            custom_fmts.insert(id, unescape_xml(code));
+        }
+        rest = &after[gt + 1..];
+    }
+
+    let mut xf_dates = Vec::new();
+    let Some(xfs_start) = xml.find("<cellXfs") else {
+        return xf_dates;
+    };
+    let xfs_rest = &xml[xfs_start..];
+    let xfs_body = xfs_rest
+        .find("</cellXfs>")
+        .map_or(xfs_rest, |end| &xfs_rest[..end]);
+    let mut cur = xfs_body;
+    while let Some(pos) = cur.find("<xf") {
+        let after = &cur[pos + 3..];
+        if !after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            cur = after;
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..gt];
+        let kind = xml_attr(tag, "numFmtId")
+            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|id| classify_date_numfmt(id, custom_fmts.get(&id).map(String::as_str)));
+        xf_dates.push(kind);
+        cur = &after[gt + 1..];
+    }
+    xf_dates
+}
+
+fn workbook_uses_1904_dates(entries: &HashMap<String, Vec<u8>>) -> bool {
+    let Some(wb) = entries.get("xl/workbook.xml") else {
+        return false;
+    };
+    let xml = String::from_utf8_lossy(wb);
+    let Some(pos) = xml.find("<workbookPr") else {
+        return false;
+    };
+    let after = &xml[pos..];
+    let Some(gt) = after.find('>') else {
+        return false;
+    };
+    xml_attr(&after[..gt], "date1904").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn extract_tag_texts(fragment: &str, tag_name: &str) -> String {
@@ -1174,7 +1406,12 @@ fn parse_workbook_sheets(entries: &HashMap<String, Vec<u8>>) -> Vec<(String, Str
     sheets
 }
 
-fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
+fn parse_xlsx_sheet(
+    xml: &str,
+    shared_strings: &[String],
+    xf_dates: &[Option<ExcelDateKind>],
+    is_1904: bool,
+) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut max_cols = 0usize;
     let body = xml.find("<sheetData").map_or(xml, |idx| &xml[idx..]);
@@ -1238,6 +1475,7 @@ fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
             c_rest = &c_body[c_end + 4..];
 
             let cell_type = xml_attr(tag, "t").unwrap_or("");
+            let style_idx = xml_attr(tag, "s").and_then(|s| s.parse::<usize>().ok());
             let value = match cell_type {
                 "s" => {
                     let idx_str = extract_tag_texts(cell_inner, "v");
@@ -1258,9 +1496,25 @@ fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
                         "0".into()
                     }
                 }
+                "" | "n" => {
+                    let raw = extract_tag_texts(cell_inner, "v");
+                    if let Some(date_kind) =
+                        style_idx.and_then(|idx| xf_dates.get(idx).copied().flatten())
+                        && let Ok(serial) = raw.trim().parse::<f64>()
+                        && let Some(formatted) =
+                            format_excel_serial_date(serial, is_1904, date_kind)
+                    {
+                        formatted
+                    } else {
+                        raw
+                    }
+                }
                 _ => extract_tag_texts(cell_inner, "v"),
             };
 
+            if col_idx >= XLSX_MAX_COLS {
+                continue;
+            }
             if col_idx >= row_cells.len() {
                 row_cells.resize(col_idx + 1, String::new());
             }
@@ -1285,6 +1539,11 @@ fn read_xlsx_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
         .get("xl/sharedStrings.xml")
         .map(|b| parse_shared_strings(&String::from_utf8_lossy(b)))
         .unwrap_or_default();
+    let xf_dates = entries
+        .get("xl/styles.xml")
+        .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+    let is_1904 = workbook_uses_1904_dates(&entries);
     let sheet_list = parse_workbook_sheets(&entries);
     if sheet_list.is_empty() {
         return Err("The .xlsx workbook contains no worksheets.".into());
@@ -1293,7 +1552,7 @@ fn read_xlsx_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
     for (name, path) in sheet_list {
         if let Some(sheet_bytes) = entries.get(&path) {
             let xml = String::from_utf8_lossy(sheet_bytes);
-            let rows = parse_xlsx_sheet(&xml, &shared_strings);
+            let rows = parse_xlsx_sheet(&xml, &shared_strings, &xf_dates, is_1904);
             out.push(SheetData { name, rows });
         }
     }
@@ -1632,6 +1891,9 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
     let mut pos = 0usize;
     let mut sst: Vec<String> = Vec::new();
     let mut boundsheets: Vec<(String, usize)> = Vec::new();
+    let mut is_1904 = false;
+    let mut custom_fmts: HashMap<u32, String> = HashMap::new();
+    let mut xf_num_fmts: Vec<u32> = Vec::new();
 
     // Parse Workbook Globals substream.
     while pos + 4 <= stream.len() {
@@ -1645,6 +1907,26 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
 
         match rec_id {
             0x000A => break, // EOF of workbook globals
+            0x0022 => {
+                // DATEMODE: 1 means 1904 date system
+                if let Some(mode) = read_u16_le(data, 0) {
+                    is_1904 = mode == 1;
+                }
+            }
+            0x041E => {
+                // FORMAT
+                if let (Some(fmt_id), Some(code)) =
+                    (read_u16_le(data, 0), read_biff8_u16_string(data, 2))
+                {
+                    custom_fmts.insert(u32::from(fmt_id), code);
+                }
+            }
+            0x00E0 => {
+                // XF: offset 2 holds the format index
+                if let Some(fmt_id) = read_u16_le(data, 2) {
+                    xf_num_fmts.push(u32::from(fmt_id));
+                }
+            }
             0x0085 => {
                 // BOUNDSHEET
                 if let Some(sheet_off) = read_u32_le(data, 0) {
@@ -1683,6 +1965,21 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
             _ => {}
         }
     }
+
+    let xf_dates: Vec<Option<ExcelDateKind>> = xf_num_fmts
+        .into_iter()
+        .map(|id| classify_date_numfmt(id, custom_fmts.get(&id).map(String::as_str)))
+        .collect();
+    let format_num = |val: f64, xf_idx: Option<u16>| -> String {
+        if let Some(kind) = xf_idx
+            .and_then(|i| xf_dates.get(usize::from(i)).copied())
+            .flatten()
+            && let Some(formatted) = format_excel_serial_date(val, is_1904, kind)
+        {
+            return formatted;
+        }
+        format_excel_float(val)
+    };
 
     if boundsheets.is_empty() {
         return Err("No worksheets found inside .xls workbook.".into());
@@ -1741,7 +2038,8 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
                         read_u16_le(data, 2),
                         read_f64_le(data, 6),
                     ) {
-                        put(usize::from(r), usize::from(c), format_excel_float(v));
+                        let xf = read_u16_le(data, 4);
+                        put(usize::from(r), usize::from(c), format_num(v, xf));
                     }
                 }
                 0x027E => {
@@ -1751,10 +2049,11 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
                         read_u16_le(data, 2),
                         read_u32_le(data, 6),
                     ) {
+                        let xf = read_u16_le(data, 4);
                         put(
                             usize::from(r),
                             usize::from(c),
-                            format_excel_float(decode_rk(rk)),
+                            format_num(decode_rk(rk), xf),
                         );
                     }
                 }
@@ -1769,12 +2068,13 @@ fn read_xls_bytes(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
                     {
                         let count = usize::from(last_c.saturating_sub(first_c)) + 1;
                         for idx in 0..count {
+                            let xf = read_u16_le(data, 4 + idx * 6);
                             let rk_off = 4 + idx * 6 + 2;
                             if let Some(rk) = read_u32_le(data, rk_off) {
                                 put(
                                     usize::from(r),
                                     usize::from(first_c) + idx,
-                                    format_excel_float(decode_rk(rk)),
+                                    format_num(decode_rk(rk), xf),
                                 );
                             }
                         }
@@ -2004,5 +2304,44 @@ mod tests {
         assert_eq!(xls_sheets[0].rows[1][1], "9876543210987654321");
         assert_eq!(xls_sheets[0].rows[1][2], long_cjk);
         assert_eq!(xls_sheets[0].rows[2], vec!["", "7", "中文"]);
+    }
+
+    #[test]
+    fn decodes_excel_serial_dates_guards_col_refs_and_truncates_long_xlsx_cells() {
+        // 1900 date system: 45292 == 2024-01-01; 45292.5 == 2024-01-01 12:00:00
+        assert_eq!(
+            format_excel_serial_date(45292.0, false, ExcelDateKind::Date).as_deref(),
+            Some("2024-01-01")
+        );
+        assert_eq!(
+            format_excel_serial_date(45292.5, false, ExcelDateKind::DateTime).as_deref(),
+            Some("2024-01-01 12:00:00")
+        );
+        // 1904 date system: 0 == 1904-01-01
+        assert_eq!(
+            format_excel_serial_date(0.0, true, ExcelDateKind::Date).as_deref(),
+            Some("1904-01-01")
+        );
+
+        // Column reference bounds & overflow protection
+        assert_eq!(parse_col_ref("A1"), Some(0));
+        assert_eq!(parse_col_ref("XFD1"), Some(16_383));
+        assert_eq!(parse_col_ref("XFE1"), None);
+        assert_eq!(parse_col_ref("ZZZZZZZZZZZZ1"), None);
+
+        // XlsxWriter truncates cell strings to Excel's 32,767 char limit
+        let path = std::env::temp_dir().join("dockline_long_cell_test.xlsx");
+        let cols = vec!["body".into()];
+        let meta = vec![ColumnMeta {
+            name: "body".into(),
+            ..Default::default()
+        }];
+        let huge = "A".repeat(40_000);
+        let mut writer = XlsxWriter::create(&path, &cols, &meta, false).unwrap();
+        writer.write_row(&[Cell::Text(huge)]).unwrap();
+        writer.finish().unwrap();
+        let sheets = read_workbook(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(sheets[0].rows[1][0].chars().count(), 32_767);
     }
 }

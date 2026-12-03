@@ -521,6 +521,7 @@ pub struct AiSettings {
     pub include_column_comments: bool,
     pub include_editor_sql: bool,
     pub auto_save_backing_file: bool,
+    pub remote_consent_accepted: bool,
 }
 
 impl Default for AiSettings {
@@ -538,11 +539,12 @@ impl Default for AiSettings {
             agent_custom_path: String::new(),
             agent_model: String::new(),
             agent_extra_args: String::new(),
-            agent_allow_file_edit: true,
+            agent_allow_file_edit: false,
             max_schema_tables: 12,
             include_column_comments: true,
             include_editor_sql: true,
             auto_save_backing_file: false,
+            remote_consent_accepted: false,
         }
     }
 }

@@ -211,17 +211,18 @@ fn download_and_verify(
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or("Dockline-SQL-Setup.exe");
 
-    let expected_hash = if let Some(sum_url) = release.checksums_url.as_deref() {
-        match http_get_bytes(sum_url, &[], 256 * 1024) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                expected_sha256(&text, safe_name)
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    let sum_url = release.checksums_url.as_deref().ok_or_else(|| {
+        "This release does not publish a SHA256SUMS.txt checksum file; refusing unverified installation."
+            .to_owned()
+    })?;
+    let sum_bytes = http_get_bytes(sum_url, &[], 256 * 1024)
+        .map_err(|err| format!("Failed to download SHA-256 checksums: {err}"))?;
+    let sum_text = String::from_utf8_lossy(&sum_bytes);
+    let expected_hash = expected_sha256(&sum_text, safe_name).ok_or_else(|| {
+        format!(
+            "SHA-256 checksum entry for {safe_name} was not found in SHA256SUMS.txt; refusing installation."
+        )
+    })?;
 
     let dir = std::env::temp_dir().join("DocklineSQL-Update");
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create update folder: {e}"))?;
@@ -234,12 +235,10 @@ fn download_and_verify(
         let _ = fs::remove_file(&part);
         return Err("Download cancelled.".into());
     }
-    if let Some(expected) = expected_hash
-        && !actual_hash.eq_ignore_ascii_case(&expected)
-    {
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
         let _ = fs::remove_file(&part);
         return Err(format!(
-            "Installer SHA-256 verification failed (expected {expected}, got {actual_hash})."
+            "Installer SHA-256 verification failed (expected {expected_hash}, got {actual_hash})."
         ));
     }
 
@@ -458,6 +457,7 @@ fn winhttp_request(
     };
 
     let mut buf = vec![0u8; 32 * 1024];
+    let mut total_read = 0u64;
     loop {
         let mut available: u32 = 0;
         let ok = unsafe { WinHttpQueryDataAvailable(req.0, &raw mut available) != 0 };
@@ -480,9 +480,17 @@ fn winhttp_request(
             if read == 0 {
                 break;
             }
+            total_read = total_read.saturating_add(u64::from(read));
             on_chunk(&buf[..read as usize], content_length)?;
             remaining = remaining.saturating_sub(read as usize);
         }
+    }
+    if let Some(expected_len) = content_length
+        && total_read != expected_len
+    {
+        return Err(format!(
+            "Incomplete download: received {total_read} of {expected_len} bytes."
+        ));
     }
     Ok(())
 }

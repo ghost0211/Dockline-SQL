@@ -24,6 +24,8 @@ use std::{
 pub struct AiSettingsDraft {
     pub api_key: String,
     pub api_key_dirty: bool,
+    pub key_bound_host: Option<String>,
+    pub base_url_edited: bool,
     pub show_api_key: bool,
     pub testing: Option<Receiver<Result<String, String>>>,
     pub test_feedback: Option<(String, bool)>,
@@ -33,14 +35,16 @@ pub struct AiSettingsDraft {
     pub models_rx: Option<Receiver<Result<ai::ModelCatalog, String>>>,
     pub models_error: Option<String>,
     pub model_filter: String,
+    pub agents_refresh_started: bool,
 }
 
 impl AiSettingsDraft {
     pub fn from_settings(settings: &AiSettings) -> Self {
-        let _ = ai::refresh_detected_agents();
         Self {
             api_key: ai::load_api_key(settings),
             api_key_dirty: false,
+            key_bound_host: ai::url_host(&settings.base_url),
+            base_url_edited: false,
             show_api_key: false,
             testing: None,
             test_feedback: None,
@@ -50,6 +54,19 @@ impl AiSettingsDraft {
             models_rx: None,
             models_error: None,
             model_filter: String::new(),
+            agents_refresh_started: false,
+        }
+    }
+
+    fn clear_key_if_host_changed(&mut self, new_url: &str) {
+        let new_host = ai::url_host(new_url);
+        if new_host != self.key_bound_host {
+            if !self.api_key.trim().is_empty() {
+                self.api_key.clear();
+                self.api_key_dirty = true;
+            }
+            self.key_bound_host = new_host;
+            self.base_url_edited = true;
         }
     }
 
@@ -74,8 +91,17 @@ impl AiSettingsDraft {
         if cfg!(test) {
             return;
         }
+        if !self.agents_refresh_started {
+            self.agents_refresh_started = true;
+            ai::refresh_detected_agents_async(ctx.clone());
+        }
+        // Never auto-send API keys to a newly typed or switched Direct API URL; wait for explicit refresh.
+        if !force && draft.engine == AiEngine::DirectApi && self.base_url_edited {
+            return;
+        }
         let key = self.cache_key(draft);
         if force {
+            self.base_url_edited = false;
             self.models_attempted.remove(&key);
             self.models_error = None;
         } else if self.model_catalogs.contains_key(&key)
@@ -86,7 +112,7 @@ impl AiSettingsDraft {
         }
         if draft.engine == AiEngine::DirectApi {
             let base = draft.base_url.trim();
-            let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            let is_local = ai::url_host(base).is_some_and(|h| ai::is_loopback_host(&h));
             if base.is_empty() || (!force && self.api_key.trim().is_empty() && !is_local) {
                 return;
             }
@@ -330,10 +356,22 @@ pub fn show(ctx: &Context, app: &mut App) {
             }
         }
         Dialog::Close(id) => {
+            let is_object = app
+                .tabs
+                .iter()
+                .any(|t| t.id == *id && matches!(t.content, super::Content::Object(_)));
             match confirm(
                 ctx,
-                tr("Close unsaved query?"),
-                tr("Save the SQL before closing to keep your edits."),
+                if is_object {
+                    tr("Close tab with staged table edits?")
+                } else {
+                    tr("Close unsaved query?")
+                },
+                if is_object {
+                    tr("Pending inline table edits have not been applied and will be discarded.")
+                } else {
+                    tr("Save the SQL before closing to keep your edits.")
+                },
                 tr("Discard edits"),
             ) {
                 Choice::Yes => {
@@ -345,12 +383,15 @@ pub fn show(ctx: &Context, app: &mut App) {
             }
         }
         Dialog::Exit => {
-            match confirm(
-                ctx,
-                tr("Exit Dockline SQL?"),
-                tr("Unsaved edits will be discarded and open sessions will close."),
-                tr("Exit"),
-            ) {
+            let has_tx = app.has_open_transactions();
+            let detail = if has_tx {
+                tr(
+                    "Open transactions will be rolled back, unsaved edits discarded, and all sessions closed.",
+                )
+            } else {
+                tr("Unsaved edits will be discarded and open sessions will close.")
+            };
+            match confirm(ctx, tr("Exit Dockline SQL?"), detail, tr("Exit")) {
                 Choice::Yes => {
                     app.allow_exit = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -358,6 +399,139 @@ pub fn show(ctx: &Context, app: &mut App) {
                 }
                 Choice::No => false,
                 Choice::Pending => true,
+            }
+        }
+        Dialog::ConfirmDisconnect {
+            profile_id,
+            connection_name,
+        } => {
+            let response = modal("confirm disconnect tx").show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    pill(ui, "TX", palette().warn_bg, palette().warn);
+                    ui.label(text(tr("Uncommitted transaction"), 18.0, palette().ink).strong());
+                });
+                ui.add_space(4.0);
+                ui.label(text(
+                    msg!(
+                        "{connection_name} has an uncommitted transaction. Disconnecting now will roll back uncommitted changes.",
+                        "{connection_name} 存在未提交的事务。现在断开将自动回滚未提交的修改。"
+                    ),
+                    13.0,
+                    palette().muted,
+                ));
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Rollback & disconnect"), ButtonKind::Danger).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Outline).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                app.disconnect(profile_id);
+                app.notice(tr("Disconnected"), false);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::ConfirmAdminWrite {
+            connection_name,
+            summary,
+            sql,
+            pending,
+        } => {
+            let modal_w = (ctx.content_rect().width() - 96.0).clamp(440.0, 620.0);
+            let response = modal("confirm admin write").show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.horizontal(|ui| {
+                    pill(ui, tr("PRODUCTION"), palette().error_bg, palette().error);
+                    ui.label(text(tr("Confirm production change"), 18.0, palette().ink).strong());
+                });
+                ui.add_space(4.0);
+                ui.label(text(
+                    format!("{connection_name} · {summary}"),
+                    13.0,
+                    palette().error,
+                ));
+                ui.add_space(4.0);
+                let mut read_only = sql.as_str();
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut read_only)
+                            .font(TextStyle::Monospace)
+                            .desired_width(modal_w - 14.0),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Execute anyway"), ButtonKind::Danger).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Outline).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                let pending = pending.clone();
+                app.execute_confirmed_admin_write(pending);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+            }
+        }
+        Dialog::AiRemoteConsent {
+            endpoint_host,
+            pending_tab,
+            pending_prompt,
+            pending_inline,
+        } => {
+            let response = modal("ai remote consent").show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.horizontal(|ui| {
+                    pill(ui, "AI", palette().soft, palette().accent);
+                    ui.label(
+                        text(tr("Confirm sending context to remote AI"), 18.0, palette().ink)
+                            .strong(),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(text(
+                    msg!(
+                        "Your request will be sent to external endpoint {endpoint_host}.\n\nIncluded context:\n• Database schema metadata (table/column names and comments when enabled)\n• Active tab SQL, selection, and latest MySQL error (only when 'Include current tab SQL & selection' is enabled)\n• Query result row data and passwords are NEVER sent.",
+                        "本次请求将发送至外部接口 {endpoint_host}。\n\n将附带的上下文：\n• 数据库结构元数据（表名、列名及开启时的列注释）\n• 当前标签页 SQL、选中文本及最近报错（仅在开启「附带当前标签 SQL 与选区」时发送）\n• 绝不会发送查询结果行数据或数据库密码。"
+                    ),
+                    12.5,
+                    palette().muted,
+                ));
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Continue & remember"), ButtonKind::Primary).clicked() {
+                        Submit::Save
+                    } else if button(ui, None, tr("Cancel"), ButtonKind::Outline).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            if matches!(response.inner, Submit::Save) {
+                let tab = *pending_tab;
+                let prompt = pending_prompt.clone();
+                let inline = *pending_inline;
+                app.accept_ai_remote_consent(ctx, tab, prompt, inline);
+                false
+            } else {
+                !(matches!(response.inner, Submit::Dismiss) || response.should_close())
             }
         }
         Dialog::Cell {
@@ -548,15 +722,37 @@ pub fn show(ctx: &Context, app: &mut App) {
                 !(matches!(response.inner, Submit::Dismiss) || response.should_close())
             }
         }
-        Dialog::ReviewEdits { tab, profile, sql } => {
+        Dialog::ReviewEdits {
+            tab,
+            profile,
+            connection_name,
+            environment,
+            sql,
+            statements,
+        } => {
             let modal_w = (ctx.content_rect().width() - 96.0).clamp(480.0, 680.0);
+            let is_prod = *environment == Environment::Production;
             let response = modal("review table edits").show(ctx, |ui| {
                 ui.set_width(modal_w);
-                ui.label(text(tr("Review generated SQL"), 18.0, palette().ink).strong());
+                ui.horizontal(|ui| {
+                    ui.label(text(tr("Review generated SQL"), 18.0, palette().ink).strong());
+                    pill(ui, connection_name, palette().soft, palette().accent);
+                    if is_prod {
+                        pill(ui, tr("PRODUCTION"), palette().error_bg, palette().error);
+                    }
+                });
                 ui.label(text(
-                    tr("Verify the SQL statements before applying changes to MySQL."),
+                    if is_prod {
+                        tr("PRODUCTION connection: all statements run inside a transaction with row-count verification, and roll back on any mismatch.")
+                    } else {
+                        tr("Verify the SQL statements before applying changes to MySQL (runs atomically in a transaction).")
+                    },
                     12.5,
-                    palette().muted,
+                    if is_prod {
+                        palette().error
+                    } else {
+                        palette().muted
+                    },
                 ));
                 ui.add_space(4.0);
                 let mut read_only = sql.as_str();
@@ -569,7 +765,12 @@ pub fn show(ctx: &Context, app: &mut App) {
                 });
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, None, tr("Apply changes"), ButtonKind::Primary).clicked() {
+                    let apply_kind = if is_prod {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Primary
+                    };
+                    if button(ui, None, tr("Apply changes"), apply_kind).clicked() {
                         Submit::Save
                     } else if button(ui, None, tr("Cancel"), ButtonKind::Ghost).clicked() {
                         Submit::Dismiss
@@ -583,7 +784,7 @@ pub fn show(ctx: &Context, app: &mut App) {
                 .inner
             });
             if matches!(response.inner, Submit::Save) {
-                app.apply_table_edits(*tab, profile.clone(), sql.clone());
+                app.apply_table_edits(*tab, profile.clone(), sql.clone(), statements.clone());
                 false
             } else {
                 !(matches!(response.inner, Submit::Dismiss) || response.should_close())
@@ -680,7 +881,7 @@ pub fn show(ctx: &Context, app: &mut App) {
                 .inner
             });
             if matches!(response.inner, Submit::Save) {
-                app.perform_export(*format, *full_query);
+                app.perform_export(ctx, *format, *full_query);
                 false
             } else {
                 !(matches!(response.inner, Submit::Dismiss) || response.should_close())
@@ -1771,7 +1972,7 @@ fn settings(
                                         )
                                         .clicked()
                                         {
-                                            let _ = ai::refresh_detected_agents();
+                                            ai::refresh_detected_agents_async(ctx.clone());
                                         }
                                     });
                                     ui.add_space(6.0);
@@ -1856,6 +2057,9 @@ fn settings(
                                                             preset.base_url.to_owned();
                                                         draft.ai.model =
                                                             preset.default_model.to_owned();
+                                                        ai_draft.clear_key_if_host_changed(
+                                                            &draft.ai.base_url,
+                                                        );
                                                     }
                                                 }
                                             });
@@ -1880,11 +2084,20 @@ fn settings(
                                                 tr("API endpoint root (e.g. https://api.deepseek.com/v1)"),
                                                 240.0,
                                                 |ui| {
-                                                    ui.add(
-                                                        TextEdit::singleline(&mut draft.ai.base_url)
+                                                    if ui
+                                                        .add(
+                                                            TextEdit::singleline(
+                                                                &mut draft.ai.base_url,
+                                                            )
                                                             .desired_width(236.0)
                                                             .hint_text("https://api.openai.com/v1"),
-                                                    );
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        ai_draft.clear_key_if_host_changed(
+                                                            &draft.ai.base_url,
+                                                        );
+                                                    }
                                                 },
                                             );
                                             setting_row_sized(
@@ -1959,9 +2172,10 @@ fn settings(
                                                     );
                                                 },
                                             );
-                                            let resolved = ai::resolve_agent_binary(
+                                            let resolved = ai::resolve_agent_binary_cached(
                                                 draft.ai.agent_kind,
                                                 &draft.ai.agent_custom_path,
+                                                ctx,
                                             );
                                             setting_row_sized(
                                                 ui,
@@ -2820,7 +3034,7 @@ fn update_dialog(ctx: &Context, app: &mut App, state: &mut UpdateDialog) -> bool
             false
         }
         ActionTaken::InstallNow(path) => {
-            app.save_workspace();
+            app.save_workspace_sync();
             match updater::launch_installer(&path) {
                 Ok(()) => {
                     app.allow_exit = true;

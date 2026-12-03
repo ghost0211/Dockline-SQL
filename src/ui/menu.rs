@@ -71,7 +71,13 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         let profile = tab
             .and_then(|t| t.profile.as_deref())
             .and_then(|id| app.get_profile(id));
-        match (profile, session.and_then(|s| s.default_schema.as_deref())) {
+        let active_schema = tab
+            .and_then(|t| match &t.content {
+                Content::Query(q) => q.schema.as_deref(),
+                _ => None,
+            })
+            .or_else(|| session.and_then(|s| s.default_schema.as_deref()));
+        match (profile, active_schema) {
             (Some(p), Some(schema)) => format!("Dockline SQL  ·  {} / {}", p.name, schema),
             (Some(p), None) => format!("Dockline SQL  ·  {}", p.name),
             (None, _) => "Dockline SQL".to_owned(),
@@ -482,8 +488,12 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 connected,
                                 Action::OpenImport {
                                     profile: profile.clone(),
-                                    schema: session
-                                        .and_then(|s| s.default_schema.clone())
+                                    schema: tab
+                                        .and_then(|t| match &t.content {
+                                            Content::Query(q) => q.schema.clone(),
+                                            _ => None,
+                                        })
+                                        .or_else(|| session.and_then(|s| s.default_schema.clone()))
                                         .unwrap_or_default(),
                                     table: None,
                                 },

@@ -10,12 +10,17 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool, mpsc},
+    time::{Duration, Instant},
 };
 
 pub(super) struct ActiveAiJob {
     pub tab_id: u64,
     pub backing_file: PathBuf,
+    pub before_sql: String,
     pub inline_mode: bool,
+    pub started_at: Instant,
+    pub status: String,
+    pub trace: Vec<ai::TraceItem>,
     pub streaming_text: String,
     pub rx: mpsc::Receiver<ai::AiEvent>,
     pub cancel: Arc<AtomicBool>,
@@ -31,6 +36,7 @@ pub(super) struct AiPanelState {
     pub active_job: Option<ActiveAiJob>,
     pub error: Option<String>,
     pub last_sync_sig: u64,
+    pub pending_sync_sig: Option<(u64, Instant)>,
     pub model_catalogs: HashMap<String, ai::ModelCatalog>,
     pub model_fetch_attempted: HashSet<String>,
     pub model_fetch_key: Option<String>,
@@ -204,7 +210,10 @@ fn inspect_target(ctx: &Context, app: &App) -> Option<TargetSummary> {
         .and_then(|id| app.get_profile(id))
         .map(|p| p.name.clone());
     let session = tab.profile.as_deref().and_then(|id| app.sessions.get(id));
-    let active_schema = session.and_then(|s| s.default_schema.clone());
+    let active_schema = query
+        .schema
+        .clone()
+        .or_else(|| session.and_then(|s| s.default_schema.clone()));
     let available_tables = session
         .and_then(|s| {
             let schema = active_schema.as_deref()?;
@@ -932,64 +941,63 @@ pub(super) fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                     });
 
                     ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        let meta_hint = if let Some(info) = &active_model_info {
-                            let line = info.metadata_line();
-                            if app.settings.ai.engine == AiEngine::LocalAgent
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if is_running {
+                            if button(ui, Some(Icon::Stop), tr("Stop"), ButtonKind::Outline)
+                                .clicked()
+                            {
+                                actions.push(Action::AiCancel);
+                            }
+                        } else {
+                            let can_send = !app.ai_panel.input.trim().is_empty();
+                            if ui
+                                .add_enabled_ui(can_send, |ui| {
+                                    button(
+                                        ui,
+                                        Some(Icon::Sparkles),
+                                        tr("Send"),
+                                        ButtonKind::Primary,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                send_now = true;
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let meta_hint = if let Some(info) = &active_model_info {
+                                let line = info.metadata_line();
+                                if app.settings.ai.engine == AiEngine::LocalAgent
+                                    && app.settings.ai.agent_allow_file_edit
+                                {
+                                    if line.is_empty() {
+                                        tr("File edit on").to_owned()
+                                    } else {
+                                        msg!("{line} · File edit on", "{line} · 允许改文件")
+                                    }
+                                } else {
+                                    line
+                                }
+                            } else if let Some(err) = &app.ai_panel.model_fetch_error {
+                                msg!("Model list: {err}", "模型列表：{err}")
+                            } else if app.settings.ai.engine == AiEngine::LocalAgent
                                 && app.settings.ai.agent_allow_file_edit
                             {
-                                if line.is_empty() {
-                                    tr("File edit on").to_owned()
-                                } else {
-                                    msg!("{line} · File edit on", "{line} · 允许改文件")
-                                }
+                                tr("File edit on").to_owned()
                             } else {
-                                line
-                            }
-                        } else if let Some(err) = &app.ai_panel.model_fetch_error {
-                            msg!("Model list: {err}", "模型列表：{err}")
-                        } else if app.settings.ai.engine == AiEngine::LocalAgent
-                            && app.settings.ai.agent_allow_file_edit
-                        {
-                            tr("File edit on").to_owned()
-                        } else {
-                            String::new()
-                        };
-                        if !meta_hint.is_empty() {
-                            let color = if active_model_info.is_none()
-                                && app.ai_panel.model_fetch_error.is_some()
-                            {
-                                palette().warn
-                            } else {
-                                palette().muted
+                                String::new()
                             };
-                            ui.add(Label::new(text(&meta_hint, 10.5, color)).truncate())
-                                .on_hover_text(&meta_hint);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if is_running {
-                                if button(ui, Some(Icon::Stop), tr("Stop"), ButtonKind::Outline)
-                                    .clicked()
+                            if !meta_hint.is_empty() {
+                                let color = if active_model_info.is_none()
+                                    && app.ai_panel.model_fetch_error.is_some()
                                 {
-                                    actions.push(Action::AiCancel);
-                                }
-                                ui.spinner();
-                            } else {
-                                let can_send = !app.ai_panel.input.trim().is_empty();
-                                if ui
-                                    .add_enabled_ui(can_send, |ui| {
-                                        button(
-                                            ui,
-                                            Some(Icon::Sparkles),
-                                            tr("Send"),
-                                            ButtonKind::Primary,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    send_now = true;
-                                }
+                                    palette().warn
+                                } else {
+                                    palette().muted
+                                };
+                                ui.add(Label::new(text(&meta_hint, 10.5, color)).truncate())
+                                    .on_hover_text(&meta_hint);
                             }
                         });
                     });
@@ -1039,7 +1047,8 @@ pub(super) fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                 if let Some(job) = &app.ai_panel.active_job
                                     && !job.inline_mode
                                 {
-                                    render_streaming_message(ui, &job.streaming_text);
+                                    ctx.request_repaint_after(Duration::from_millis(200));
+                                    render_streaming_message(ui, job);
                                 }
                             }
 
@@ -1127,9 +1136,10 @@ fn render_empty_state(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                     }
                 }
                 AiEngine::LocalAgent => {
-                    let found = ai::resolve_agent_binary(
+                    let found = ai::resolve_agent_binary_cached(
                         app.settings.ai.agent_kind,
                         &app.settings.ai.agent_custom_path,
+                        ui.ctx(),
                     );
                     if let Some(path) = found {
                         ui.label(text(
@@ -1190,21 +1200,188 @@ fn render_empty_state(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
         });
 }
 
-fn render_streaming_message(ui: &mut Ui, streaming_text: &str) {
+fn format_duration_short(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+fn render_trace_items(ui: &mut Ui, trace: &[ai::TraceItem], id_prefix: &str, live: bool) {
+    let last_idx = trace.len().saturating_sub(1);
+    for (idx, item) in trace.iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(4.0);
+        }
+        ui.push_id((id_prefix, idx), |ui| match item {
+            ai::TraceItem::Thinking {
+                text: body,
+                summary,
+            } => {
+                frame(palette().canvas, 8, 5)
+                    .corner_radius(6)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let header = if let Some(sum) = summary {
+                            sum.clone()
+                        } else if live && idx == last_idx {
+                            tr("Thinking…").to_owned()
+                        } else {
+                            tr("Thinking").to_owned()
+                        };
+                        if body.trim().is_empty() {
+                            ui.label(text(header, 11.0, palette().muted));
+                        } else {
+                            CollapsingHeader::new(text(header, 11.0, palette().muted))
+                                .id_salt((id_prefix, "think", idx))
+                                .default_open(live && idx == last_idx)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(body.trim())
+                                                .font(FontId::proportional(11.5))
+                                                .color(palette().muted),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+            }
+            ai::TraceItem::ToolCall {
+                name,
+                input,
+                output,
+                status,
+                duration_ms,
+                ..
+            } => {
+                let border_col = match status {
+                    ai::ToolStatus::Running => palette().accent,
+                    ai::ToolStatus::Done => palette().border,
+                    ai::ToolStatus::Failed => palette().error,
+                };
+                frame(palette().canvas, 8, 5)
+                    .corner_radius(6)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            match status {
+                                ai::ToolStatus::Running => {
+                                    ui.add(Spinner::new().size(12.0));
+                                }
+                                ai::ToolStatus::Done => {
+                                    pill(ui, tr("Done"), palette().soft, palette().accent);
+                                }
+                                ai::ToolStatus::Failed => {
+                                    pill(ui, tr("Failed"), palette().error_bg, palette().error);
+                                }
+                            }
+                            ui.label(
+                                RichText::new(name)
+                                    .font(results_font_id(ui.ctx(), 11.0))
+                                    .color(palette().ink)
+                                    .strong(),
+                            );
+                            if let Some(ms) = duration_ms {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(text(
+                                        format_duration_short(*ms),
+                                        10.5,
+                                        palette().muted,
+                                    ));
+                                });
+                            }
+                        });
+                        if !input.trim().is_empty() {
+                            ui.add_space(2.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(input.trim())
+                                        .font(results_font_id(ui.ctx(), 10.5))
+                                        .color(palette().muted),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        }
+                        if !output.trim().is_empty() {
+                            ui.add_space(2.0);
+                            CollapsingHeader::new(text(tr("Tool output"), 10.5, palette().muted))
+                                .id_salt((id_prefix, "tool_out", idx))
+                                .default_open(*status == ai::ToolStatus::Failed)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(output.trim())
+                                                .font(results_font_id(ui.ctx(), 10.5))
+                                                .color(if *status == ai::ToolStatus::Failed {
+                                                    palette().error
+                                                } else {
+                                                    palette().muted
+                                                }),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+            }
+            ai::TraceItem::Note(note) => {
+                ui.add(
+                    Label::new(text(note.trim(), 11.5, palette().muted))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+        });
+    }
+}
+
+fn render_streaming_message(ui: &mut Ui, job: &ActiveAiJob) {
+    let elapsed_secs = job.started_at.elapsed().as_secs_f32();
+    let elapsed_text = if elapsed_secs < 60.0 {
+        format!("{elapsed_secs:.1}s")
+    } else {
+        let secs = elapsed_secs as u64;
+        format!("{}m{}s", secs / 60, secs % 60)
+    };
+    let status_label = if job.status.trim().is_empty() {
+        tr("Generating…")
+    } else {
+        tr(&job.status)
+    };
     frame(palette().surface, 10, 8)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, palette().accent))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(text(tr("Generating…"), 12.0, palette().accent).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(text(elapsed_text, 10.5, palette().muted));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Spinner::new().size(13.0));
+                    ui.add(
+                        Label::new(text(status_label, 12.0, palette().accent).strong()).truncate(),
+                    );
+                });
             });
-            if !streaming_text.trim().is_empty() {
-                ui.add_space(4.0);
+            if !job.trace.is_empty() {
+                ui.add_space(6.0);
+                render_trace_items(ui, &job.trace, "live_ai_trace", true);
+            }
+            if !job.streaming_text.trim().is_empty() {
+                ui.add_space(6.0);
                 ui.add(
                     Label::new(
-                        RichText::new(streaming_text)
+                        RichText::new(&job.streaming_text)
                             .font(results_font_id(ui.ctx(), 12.0))
                             .color(palette().ink),
                     )
@@ -1260,6 +1437,39 @@ fn render_message(
                         }
                     });
                     ui.add_space(4.0);
+
+                    if !msg.trace.is_empty() {
+                        let tool_count = msg
+                            .trace
+                            .iter()
+                            .filter(|t| matches!(t, ai::TraceItem::ToolCall { .. }))
+                            .count();
+                        let has_thinking = msg
+                            .trace
+                            .iter()
+                            .any(|t| matches!(t, ai::TraceItem::Thinking { .. }));
+                        let summary = match (has_thinking, tool_count) {
+                            (true, n) if n > 0 => {
+                                msg!("Thinking & {n} tool calls", "思考过程与 {n} 次工具调用")
+                            }
+                            (false, n) if n > 0 => {
+                                msg!("{n} tool calls", "{n} 次工具调用")
+                            }
+                            (true, 0) => tr("Thinking process").to_owned(),
+                            _ => msg!(
+                                "Agent activity ({})",
+                                "Agent 执行过程 ({})",
+                                msg.trace.len()
+                            ),
+                        };
+                        CollapsingHeader::new(text(summary, 11.5, palette().muted))
+                            .id_salt(("msg_trace", msg.text.len(), msg.trace.len()))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                render_trace_items(ui, &msg.trace, "saved_ai_trace", false);
+                            });
+                        ui.add_space(4.0);
+                    }
 
                     let segments = split_markdown_blocks(&msg.text);
                     for (seg_idx, seg) in segments.into_iter().enumerate() {

@@ -27,7 +27,8 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let active_id = app.active;
-                let active_profile_id = app.active_tab().and_then(|tab| tab.profile.clone());
+                let active_tab = app.active_tab();
+                let active_profile_id = active_tab.and_then(|tab| tab.profile.clone());
                 let profile_env = active_profile_id
                     .as_deref()
                     .and_then(|id| app.get_profile(id))
@@ -36,7 +37,12 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                     .as_deref()
                     .and_then(|id| app.sessions.get(id));
                 let info = session.and_then(|session| session.info.as_ref());
-                let default_schema = session.and_then(|s| s.default_schema.as_deref());
+                let default_schema = active_tab
+                    .and_then(|tab| match &tab.content {
+                        Content::Query(q) => q.schema.as_deref(),
+                        _ => None,
+                    })
+                    .or_else(|| session.and_then(|s| s.default_schema.as_deref()));
                 let dot_color = if info.is_some() {
                     profile_env.and_then(env_color).unwrap_or(palette().accent)
                 } else {
@@ -121,6 +127,23 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     11.5,
                                     palette().muted,
                                 ));
+                                ui.separator();
+                                if query.dirty {
+                                    let tip = query.path.as_ref().map_or_else(
+                                        || tr("Scratch query (not saved to disk) · Ctrl+S to save").to_owned(),
+                                        |p| msg!("Unsaved changes · {}", "有未保存更改 · {}", p.display()),
+                                    );
+                                    ui.label(text(tr("Unsaved"), 11.5, palette().warn))
+                                        .on_hover_text(tip);
+                                } else if let Some(path) = &query.path {
+                                    ui.label(text(tr("Saved"), 11.5, palette().accent))
+                                        .on_hover_text(path.display().to_string());
+                                } else {
+                                    ui.label(text(tr("Unsaved draft"), 11.5, palette().muted))
+                                        .on_hover_text(tr(
+                                            "Scratch query (not saved to disk) · Ctrl+S to save",
+                                        ));
+                                }
                                 let sel_count = query
                                     .selections
                                     .get(&query.selected_output)
@@ -346,9 +369,12 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                     for (idx, tab) in app.tabs.iter().enumerate() {
                         ui.push_id(tab.id, |ui| {
                             let selected = tab.id == app.active;
-                            let dirty =
-                                matches!(&tab.content, Content::Query(query) if query.dirty);
+                            let (dirty, saved_path) = match &tab.content {
+                                Content::Query(query) => (query.dirty, query.path.as_deref()),
+                                _ => (false, None),
+                            };
                             let symbol = match &tab.content {
+                                Content::Query(_) if saved_path.is_some() => Icon::Save,
                                 Content::Query(_) => Icon::Query,
                                 Content::Object(inspector) => object_icon(inspector.object.kind),
                                 Content::Console(_) => Icon::Terminal,
@@ -369,11 +395,7 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 .and_then(|p| env_color(p.environment))
                                 .unwrap_or(palette().accent);
 
-                            let title = if dirty {
-                                format!("{} •", tab.name)
-                            } else {
-                                tab.name.clone()
-                            };
+                            let title = tab.name.clone();
                             let display: String = title.chars().take(26).collect();
                             let display = if display.len() < title.len() {
                                 format!("{display}…")
@@ -438,7 +460,9 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                     &p,
                                     pos2(rect.left() + 23.0, rect.center().y),
                                     12.5,
-                                    if selected {
+                                    if dirty {
+                                        palette().warn
+                                    } else if selected {
                                         palette().accent
                                     } else {
                                         palette().muted
@@ -461,7 +485,9 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                             palette().muted
                                         },
                                     );
-                                if selected || resp.hovered() {
+                                if dirty && !close_hovered {
+                                    p.circle_filled(close_rect.center(), 4.0, palette().warn);
+                                } else if selected || resp.hovered() {
                                     if close_hovered {
                                         p.rect_filled(close_rect, 4, palette().soft);
                                     }
@@ -478,10 +504,27 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 }
                             }
 
-                            let tooltip = match profile {
+                            let save_hint = match (&tab.content, dirty, saved_path) {
+                                (Content::Query(_), true, Some(p)) => {
+                                    Some(msg!("Unsaved · {}", "未保存 · {}", p.display()))
+                                }
+                                (Content::Query(_), true, None) => Some(tr("Unsaved").to_owned()),
+                                (Content::Query(_), false, Some(p)) => {
+                                    Some(msg!("Saved · {}", "已保存 · {}", p.display()))
+                                }
+                                (Content::Query(_), false, None) => {
+                                    Some(tr("Unsaved draft").to_owned())
+                                }
+                                _ => None,
+                            };
+                            let mut tooltip = match profile {
                                 Some(p) => format!("{} · {}", tab.name, p.name),
                                 None => tab.name.clone(),
                             };
+                            if let Some(hint) = save_hint {
+                                tooltip.push('\n');
+                                tooltip.push_str(&hint);
+                            }
                             let resp = resp
                                 .on_hover_text(tooltip)
                                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -746,8 +789,50 @@ fn query_view(
             {
                 editor::transform_case(&ctx, tab, query, false);
             }
-            if button(ui, Some(Icon::Save), tr("Save SQL"), ButtonKind::Ghost)
-                .on_hover_text(tr("Ctrl+S · Save SQL file"))
+            let save_kind = if query.dirty {
+                ButtonKind::Outline
+            } else {
+                ButtonKind::Ghost
+            };
+            let save_tip = if query.dirty {
+                query.path.as_ref().map_or_else(
+                    || tr("Unsaved changes · Ctrl+S to save").to_owned(),
+                    |p| {
+                        msg!(
+                            "Unsaved changes · Ctrl+S to save ({})",
+                            "有未保存更改 · Ctrl+S 保存 ({})",
+                            p.display()
+                        )
+                    },
+                )
+            } else if let Some(path) = &query.path {
+                msg!(
+                    "Saved · Ctrl+S ({})",
+                    "已保存 · Ctrl+S ({})",
+                    path.display()
+                )
+            } else {
+                tr("Scratch query (not saved to disk) · Ctrl+S to save").to_owned()
+            };
+            if button(ui, Some(Icon::Save), tr("Save SQL"), save_kind)
+                .on_hover_text(&save_tip)
+                .clicked()
+            {
+                actions.push(Action::SaveFile(false));
+            }
+            if query.dirty {
+                if pill(ui, tr("Unsaved"), palette().warn_bg, palette().warn)
+                    .on_hover_text(&save_tip)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    actions.push(Action::SaveFile(false));
+                }
+            } else if query.path.is_some() {
+                pill(ui, tr("Saved"), palette().soft, palette().accent).on_hover_text(&save_tip);
+            } else if pill(ui, tr("Draft"), palette().canvas, palette().muted)
+                .on_hover_text(&save_tip)
+                .on_hover_cursor(CursorIcon::PointingHand)
                 .clicked()
             {
                 actions.push(Action::SaveFile(false));
@@ -835,8 +920,11 @@ fn query_view(
                         Load::Ready(list) => list.as_slice(),
                         _ => &[],
                     };
-                    let current_schema =
-                        session.default_schema.as_deref().unwrap_or(tr("No schema"));
+                    let effective_schema = query
+                        .schema
+                        .as_deref()
+                        .or(session.default_schema.as_deref());
+                    let current_schema = effective_schema.unwrap_or(tr("No schema"));
                     let schema_display: String = current_schema.chars().take(20).collect();
                     ui.add_enabled_ui(
                         running.is_none() && !cancelling && !schemas.is_empty(),
@@ -859,13 +947,13 @@ fn query_view(
                                         }
                                         if ui
                                             .selectable_label(
-                                                session.default_schema.as_deref()
-                                                    == Some(schema.as_str()),
+                                                effective_schema == Some(schema.as_str()),
                                                 schema,
                                             )
                                             .clicked()
                                         {
-                                            actions.push(Action::UseSchema(
+                                            actions.push(Action::UseTabSchema(
+                                                tab,
                                                 profile_id.to_owned(),
                                                 schema.clone(),
                                             ));
@@ -1214,23 +1302,48 @@ fn history_view(
         Stroke::new(1.0_f32, palette().border),
     );
     let needle = history_filter.trim().to_lowercase();
+    let matches_text = |hay: &str| {
+        if needle.is_empty() {
+            return true;
+        }
+        if hay.is_ascii() && needle.is_ascii() {
+            let nb = needle.as_bytes();
+            return hay
+                .as_bytes()
+                .windows(nb.len())
+                .any(|w| w.eq_ignore_ascii_case(nb));
+        }
+        hay.to_lowercase().contains(&needle)
+    };
+    let filtered: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            needle.is_empty() || matches_text(&row.sql) || matches_text(&row.connection)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if filtered.is_empty() {
+        empty(
+            ui,
+            Icon::Search,
+            tr("No matching history"),
+            tr("Try a different search keyword."),
+        );
+        return;
+    }
+    let row_height = 30.0;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut visible = 0usize;
-            for (index, row) in history.iter().enumerate() {
-                if !needle.is_empty()
-                    && !row.sql.to_lowercase().contains(&needle)
-                    && !row.connection.to_lowercase().contains(&needle)
-                {
-                    continue;
-                }
-                let bg = if visible.is_multiple_of(2) {
+        .show_rows(ui, row_height, filtered.len(), |ui, range| {
+            for visible_pos in range {
+                let index = filtered[visible_pos];
+                let row = &history[index];
+                let bg = if visible_pos.is_multiple_of(2) {
                     palette().surface
                 } else {
                     palette().stripe
                 };
-                visible += 1;
                 ui.push_id(index, |ui| {
                     frame(bg, 12, 4).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1287,14 +1400,6 @@ fn history_view(
                         });
                     });
                 });
-            }
-            if visible == 0 {
-                empty(
-                    ui,
-                    Icon::Search,
-                    tr("No matching history"),
-                    tr("Try a different search keyword."),
-                );
             }
         });
 }
@@ -1774,11 +1879,19 @@ fn inspector_view(
                 {
                     ui.ctx().copy_text(definition.text().to_owned());
                 }
+                let has_staged_edits = !inspector.edits.is_empty();
+                let refresh_enabled =
+                    online && !(inspector.kind == db::Inspection::Data && has_staged_edits);
                 if ui
-                    .add_enabled_ui(online, |ui| {
+                    .add_enabled_ui(refresh_enabled, |ui| {
                         button(ui, Some(Icon::Refresh), tr("Refresh"), ButtonKind::Ghost)
                     })
                     .inner
+                    .on_disabled_hover_text(if has_staged_edits {
+                        tr("Apply or discard staged table edits before refreshing.")
+                    } else {
+                        tr("Connection is offline")
+                    })
                     .clicked()
                 {
                     actions.push(Action::Inspect(inspector.kind, true));
@@ -1798,29 +1911,46 @@ fn inspector_view(
         && !read_only;
 
     if inspector.kind == db::Inspection::Data {
+        let has_staged = !inspector.edits.is_empty();
         let data_bar = frame(palette().surface, 10, 4).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(text("WHERE", 11.5, palette().muted).monospace());
-                let filter_resp = ui.add(
+                let filter_resp = ui.add_enabled(
+                    !has_staged,
                     TextEdit::singleline(&mut inspector.data_filter)
                         .hint_text(tr("e.g. id > 100"))
                         .desired_width(180.0),
                 );
                 ui.label(text("ORDER BY", 11.5, palette().muted).monospace());
-                let order_resp = ui.add(
+                let order_resp = ui.add_enabled(
+                    !has_staged,
                     TextEdit::singleline(&mut inspector.data_order)
                         .hint_text(tr("e.g. id DESC"))
                         .desired_width(130.0),
                 );
-                let enter = (filter_resp.lost_focus() || order_resp.lost_focus())
+                let enter = !has_staged
+                    && (filter_resp.lost_focus() || order_resp.lost_focus())
                     && ui.input(|i| i.key_pressed(Key::Enter));
-                if (button(ui, None, tr("Apply"), ButtonKind::Outline).clicked() || enter) && online
+                if (ui
+                    .add_enabled_ui(online && !has_staged, |ui| {
+                        button(ui, None, tr("Apply"), ButtonKind::Outline)
+                    })
+                    .inner
+                    .on_disabled_hover_text(if has_staged {
+                        tr("Apply or discard staged edits before filtering.")
+                    } else {
+                        tr("Connection is offline")
+                    })
+                    .clicked()
+                    || enter)
+                    && online
+                    && !has_staged
                 {
                     inspector.data_page = 0;
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
-                if (!inspector.data_filter.is_empty() || !inspector.data_order.is_empty())
+                if !has_staged
+                    && (!inspector.data_filter.is_empty() || !inspector.data_order.is_empty())
                     && button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
                         .on_hover_text(tr("Clear filter"))
                         .clicked()
@@ -1828,7 +1958,6 @@ fn inspector_view(
                     inspector.data_filter.clear();
                     inspector.data_order.clear();
                     inspector.data_page = 0;
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
 
@@ -1840,8 +1969,8 @@ fn inspector_view(
                     Some(Load::Ready(g)) => g.rows.len(),
                     _ => 0,
                 };
-                let can_prev = online && inspector.data_page > 0;
-                let can_next = online && loaded_rows >= page_size;
+                let can_prev = online && !has_staged && inspector.data_page > 0;
+                let can_next = online && !has_staged && loaded_rows >= page_size;
                 if ui
                     .add_enabled_ui(can_prev, |ui| button(ui, None, "|<", ButtonKind::Ghost))
                     .inner
@@ -1849,7 +1978,6 @@ fn inspector_view(
                     .clicked()
                 {
                     inspector.data_page = 0;
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
                 if ui
@@ -1860,7 +1988,6 @@ fn inspector_view(
                     .clicked()
                 {
                     inspector.data_page = inspector.data_page.saturating_sub(1);
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
                 ui.label(text(
@@ -1876,22 +2003,22 @@ fn inspector_view(
                     .clicked()
                 {
                     inspector.data_page += 1;
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
                 let mut chosen = page_size;
-                ComboBox::from_id_salt(("preview page size", tab))
-                    .width(66.0)
-                    .selected_text(format!("{chosen}"))
-                    .show_ui(ui, |ui| {
-                        for sz in [50usize, 100, 200, 500, 1000] {
-                            ui.selectable_value(&mut chosen, sz, format!("{sz}"));
-                        }
-                    });
-                if chosen != page_size && online {
+                ui.add_enabled_ui(!has_staged, |ui| {
+                    ComboBox::from_id_salt(("preview page size", tab))
+                        .width(66.0)
+                        .selected_text(format!("{chosen}"))
+                        .show_ui(ui, |ui| {
+                            for sz in [50usize, 100, 200, 500, 1000] {
+                                ui.selectable_value(&mut chosen, sz, format!("{sz}"));
+                            }
+                        });
+                });
+                if chosen != page_size && online && !has_staged {
                     inspector.data_page_size = Some(chosen);
                     inspector.data_page = 0;
-                    inspector.edits.clear();
                     actions.push(Action::Inspect(db::Inspection::Data, true));
                 }
 
@@ -2049,6 +2176,8 @@ mod tests {
             elapsed: Duration::ZERO,
             omitted_sets: 0,
             server_page: None,
+            in_transaction: None,
+            no_backslash_escapes: false,
         }
     }
 
@@ -2071,9 +2200,12 @@ mod tests {
         let mut settings = Preferences::default();
         settings.editor.syntax_check = false;
         let mut query = Query {
+            schema: None,
             sql: "SELECT 1;".into(),
             last_executed_sql: None,
             path: None,
+            crlf: false,
+            has_bom: false,
             dirty: false,
             report: Some(report(2_000)),
             selected_output: 0,
@@ -2145,5 +2277,106 @@ mod tests {
         render(&mut query, vec![], 480.0);
         assert_eq!(query.result_fraction, Some(fraction));
         assert!((render(&mut query, vec![], 640.0).y - moved.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn drag_drop_sql_file_opens_deduplicated_and_shows_saved_vs_unsaved_state() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.tabs.clear();
+        let initial_tabs = app.tabs.len();
+
+        let path = std::env::temp_dir().join(format!(
+            "dockline_drop_test_long_filename_{}.sql",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "SELECT 42 AS answer;\n").unwrap();
+
+        let mut drop_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+            ..Default::default()
+        };
+        drop_input.dropped_files.push(DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        });
+        let _ = ctx.run(drop_input, |ctx| {
+            app.handle_dropped_files(ctx);
+        });
+        assert_eq!(app.tabs.len(), initial_tabs + 1);
+        let opened_id = app.active;
+        let opened = app.active_tab().expect("dropped SQL tab should be active");
+        assert!(matches!(
+            &opened.content,
+            Content::Query(q) if q.path.as_deref() == Some(path.as_path()) && !q.dirty && q.sql == "SELECT 42 AS answer;\n"
+        ));
+
+        // Dropping the same file again should activate the existing tab without duplicating.
+        let mut second_drop = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+            ..Default::default()
+        };
+        second_drop.dropped_files.push(DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        });
+        let _ = ctx.run(second_drop, |ctx| {
+            app.handle_dropped_files(ctx);
+        });
+        assert_eq!(app.tabs.len(), initial_tabs + 1);
+        assert_eq!(app.active, opened_id);
+
+        // Render clean saved file tab vs dirty tab and verify amber unsaved dot appears only when dirty.
+        fn has_warn_circle(shape: &Shape, warn: Color32) -> bool {
+            match shape {
+                Shape::Circle(c) => c.fill == warn && c.radius >= 3.5,
+                Shape::Vec(list) => list.iter().any(|s| has_warn_circle(s, warn)),
+                _ => false,
+            }
+        }
+        let clean_out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                show(ctx, &mut app, &mut actions);
+            },
+        );
+        let warn = palette().warn;
+        assert!(
+            !clean_out
+                .shapes
+                .iter()
+                .any(|s| has_warn_circle(&s.shape, warn)),
+            "clean saved tab should not show amber unsaved dot"
+        );
+
+        if let Some(q) = app.active_query() {
+            q.dirty = true;
+        }
+        let dirty_out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                show(ctx, &mut app, &mut actions);
+            },
+        );
+        assert!(
+            dirty_out
+                .shapes
+                .iter()
+                .any(|s| has_warn_circle(&s.shape, warn)),
+            "dirty tab should always paint amber unsaved indicator dot even for long filenames"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

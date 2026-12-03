@@ -416,7 +416,6 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "UPDATE without WHERE clause" => "不带 WHERE 条件的 UPDATE 语句",
         "Use built-in public CAs" => "使用内置公共 CA",
-        "Use schema in a new query" => "在新建查询中使用此数据库",
         "Use ssh-agent / default key" => "使用 ssh-agent / 默认密钥",
         "Username" => "用户名",
         "Variable" => "变量",
@@ -1293,6 +1292,146 @@ pub(super) fn tr(text: &str) -> &str {
         "High" => "高",
         "XHigh" => "极高",
         "Max" => "最大",
+        "Thinking" => "思考过程",
+        "Thinking…" => "正在思考…",
+        "Thinking process" => "思考过程",
+        "Done" => "完成",
+        "Failed" => "失败",
+        "Tool output" => "工具输出",
+        "Waiting for API response…" => "正在等待 API 响应…",
+        "Starting Codex CLI…" => "正在启动 Codex CLI…",
+        "Starting AGY CLI…" => "正在启动 AGY CLI…",
+        "Starting Pi CLI…" => "正在启动 Pi CLI…",
+        "Codex session started…" => "Codex 会话已启动…",
+        "AGY session started…" => "AGY 会话已启动…",
+        "Pi session started…" => "Pi 会话已启动…",
+        "Connect to MySQL before dropping Excel/CSV files to import." => {
+            "请先连接 MySQL 再拖入 Excel/CSV 文件进行导入。"
+        }
+        "Folders cannot be dropped directly. Drop .sql, .csv, or Excel files." => {
+            "不支持直接拖入文件夹，请拖入 .sql、.csv 或 Excel 文件。"
+        }
+        "Drop files to open" => "松开鼠标以打开文件",
+        "Supports .sql scripts and .csv / .tsv / .xlsx / .xls import" => {
+            "支持打开 .sql 脚本文件，以及 .csv / .tsv / .xlsx / .xls 数据导入"
+        }
+        "Saved" => "已保存",
+        "Unsaved" => "未保存",
+        "Unsaved draft" => "临时草稿",
+        "Unsaved changes · Ctrl+S to save" => "有未保存更改 · 按 Ctrl+S 保存",
+        "Scratch query (not saved to disk) · Ctrl+S to save" => {
+            "临时查询，尚未保存到本地文件 · 按 Ctrl+S 保存"
+        }
+        "Select complete SQL tokens to format." => "请选中完整的 SQL 词法片段再格式化。",
+        "Close the quote or comment before formatting." => "格式化前请先闭合引号或注释。",
+        "Select a SQL statement inside this script to format it." => {
+            "请选中脚本中的单条 SQL 语句再格式化。"
+        }
+        "Unclosed quoted text or block comment" => "存在未闭合的引号或块注释",
+        "Unexpected closing parenthesis" => "多余的右括号",
+        "Missing closing parenthesis" => "缺少右括号",
+        "Expected an expression after SELECT" => "SELECT 后缺少表达式",
+        "Connection:" => "连接：",
+        "User:" => "用户：",
+        "TLS / SSH:" => "TLS / SSH：",
+        "Direct" => "直连",
+        "Server version:" => "服务器版本：",
+        "Connection ID:" => "连接 ID：",
+        "Session state:" => "会话状态：",
+        "Active schema:" => "当前库：",
+        "(none)" => "（无）",
+        "Auto (UTF-8 / GBK)" => "自动识别（UTF-8 / GBK）",
+        "Encoding" => "文件编码",
+        "Warning: existing rows in the target table will be cleared before importing (wrapped in a transaction when enabled)." => {
+            "警告：导入前将清空目标表已有数据（启用事务包裹时可在失败或取消时回滚）。"
+        }
+        "Wrap in transaction (roll back on failure or cancel)" => {
+            "启用事务包裹（失败或取消时全部回滚）"
+        }
+        "Wrap in transaction" => "启用事务包裹",
+        "Cancel import" => "取消导入",
+        "Failed to load file in background." => "后台加载文件失败。",
+        "Truncated values (> 64 KiB) cannot be edited inline." => {
+            "超过 64 KiB 的截断值不支持内联编辑。"
+        }
+        "Binary / BLOB values cannot be edited inline." => "二进制 / BLOB 值不支持内联编辑。",
+        "Select a cell to edit." => "请先选中一个单元格。",
+        "Revert cell edit" => "撤销该单元格修改",
+        "Edit GLOBAL value…" => "修改 GLOBAL 变量值…",
+        "Modify this MySQL GLOBAL variable dynamically (SET GLOBAL)" => {
+            "动态修改此 MySQL 全局变量（执行 SET GLOBAL）"
+        }
+        "SESSION variables are read-only here (use SET SESSION in a query tab)" => {
+            "此处仅查看 SESSION 变量（如需修改请在查询标签页中执行 SET SESSION）"
+        }
+        "Close tab with staged table edits?" => "关闭包含未提交表修改的标签页？",
+        "Pending inline table edits have not been applied and will be discarded." => {
+            "暂存的单元格修改尚未提交，关闭后将会丢弃。"
+        }
+        "Open transactions will be rolled back, unsaved edits discarded, and all sessions closed." => {
+            "未提交的事务将自动回滚，未保存的修改将被丢弃，所有会话都将关闭。"
+        }
+        "Uncommitted transaction" => "存在未提交事务",
+        "Rollback & disconnect" => "回滚并断开",
+        "PRODUCTION" => "生产环境",
+        "Confirm production change" => "确认生产环境变更",
+        "Confirm sending context to remote AI" => "确认发送上下文到远程 AI",
+        "Continue & remember" => "同意并记住",
+        "PRODUCTION connection: all statements run inside a transaction with row-count verification, and roll back on any mismatch." => {
+            "生产环境连接：所有变更语句将在事务内执行并逐条校验受影响行数，若不匹配将自动回滚。"
+        }
+        "Verify the SQL statements before applying changes to MySQL (runs atomically in a transaction)." => {
+            "提交前请核对生成的 SQL 语句（将在事务中原子执行并校验受影响行数）。"
+        }
+        "Exporting loaded view in background… Note: cells > 64 KiB are truncated (use Full query export for complete values)." => {
+            "正在后台导出当前视图… 注意：超过 64 KiB 的单元格已截断（完整导出请选择全量查询导出）。"
+        }
+        "Exporting results in background…" => "正在后台导出结果…",
+        "Connection is busy or offline. Finish the active query before applying table edits." => {
+            "当前连接繁忙或已断开，请等待活动查询完成后再提交表修改。"
+        }
+        "Commit or roll back the open transaction on this connection before applying inline table edits." => {
+            "该连接存在未提交事务，请先 Commit 或 Rollback 后再提交表内联修改。"
+        }
+        "Applying table changes…" => "正在事务中提交表修改…",
+        "Tab was edited while AI was running; agent changes were not auto-applied to avoid overwriting your edits:" => {
+            "AI 运行期间当前标签页已被手动修改，为避免覆盖您的内容未自动应用，以下为 Agent 生成的 SQL："
+        }
+        "Tab changed while AI was running; review the proposed SQL in the AI panel." => {
+            "AI 运行期间当前标签页内容已变化，请在 AI 面板查看建议的 SQL。"
+        }
+        "AI updated and saved the SQL file." => "AI 已更新并保存该 SQL 文件。",
+        "AI updated the tab buffer (save with Ctrl+S to write to disk)." => {
+            "AI 已更新当前标签页内容（按 Ctrl+S 保存到磁盘）。"
+        }
+        "Target cell is no longer present in the loaded grid." => {
+            "目标单元格已不在当前加载的数据网格中。"
+        }
+        "Cannot edit a truncated value (> 64 KiB) inline without risking data loss." => {
+            "无法内联编辑已截断的值（> 64 KiB），以免造成数据丢失。"
+        }
+        "Binary / BLOB columns cannot be edited inline." => "二进制 / BLOB 列不支持内联编辑。",
+        "This table has no primary key; inline updates require a primary key." => {
+            "该表没有主键，无法安全执行内联更新。"
+        }
+        "Row primary key is truncated or unavailable; cannot stage edit safely." => {
+            "当前行主键值被截断或不可用，无法安全暂存编辑。"
+        }
+        "This table has no primary key; deletes require a primary key." => {
+            "该表没有主键，无法安全执行删除。"
+        }
+        "Row primary key is truncated or unavailable; cannot stage delete safely." => {
+            "当前行主键值被截断或不可用，无法安全暂存删除。"
+        }
+        "Original row primary key is no longer valid." => "原始行主键值已失效。",
+        "Loaded rows changed after staging edits; discard and re-apply to avoid updating the wrong row." => {
+            "暂存修改后数据网格已发生变化，请放弃修改并刷新后重试，以避免误改其他行。"
+        }
+        "Primary key column is no longer present in the result set." => {
+            "主键列已不在当前结果集中。"
+        }
+        "Cannot match a truncated primary key value safely." => "无法安全匹配被截断的主键值。",
+        "Edited column is no longer present in the result set." => "被编辑的列已不在当前结果集中。",
         _ => text,
     }
 }

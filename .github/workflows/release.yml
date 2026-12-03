@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.0; defaults to Cargo.toml version)"
+        description: "Release tag (e.g. v0.8.1; defaults to Cargo.toml version)"
         required: false
         default: ""
+      overwrite_existing:
+        description: "Allow replacing assets if the release tag already exists"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -44,18 +49,25 @@ jobs:
       - name: Resolve and validate release version
         id: meta
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $toml = Get-Content Cargo.toml -Raw
           if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw "Could not parse version from Cargo.toml"
           }
           $crateVersion = $Matches[1]
-          $tag = if ("${{ github.ref_type }}" -eq "tag") {
-            "${{ github.ref_name }}"
-          } elseif ("${{ inputs.tag }}") {
-            "${{ inputs.tag }}"
+          $tag = if ($env:REF_TYPE -eq "tag") {
+            $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG.Trim()
           } else {
             "v$crateVersion"
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: $tag"
           }
           $tagVer = $tag.TrimStart('v', 'V')
           if ($tagVer -ne $crateVersion) {
@@ -74,16 +86,50 @@ jobs:
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
           if (-not $found) {
             choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Using pre-installed Inno Setup: $found"
           }
 
       - name: Build Windows installer
         shell: pwsh
         run: .\scripts\build-installer.ps1
 
+      - name: Optional Authenticode code signing
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          CERT_B64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "Skipping Authenticode signing (WINDOWS_SIGN_CERT_BASE64 secret not configured)."
+            exit 0
+          }
+          $setup = "dist\Dockline-SQL-Setup-$($env:RELEASE_VERSION).exe"
+          $pfx = Join-Path $env:RUNNER_TEMP "dockline-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe not found in Windows SDK."
+            }
+            $tsUrl = if ([string]::IsNullOrWhiteSpace($env:TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:TIMESTAMP_URL }
+            & $signtool sign /fd SHA256 /f $pfx /p $env:CERT_PASSWORD /tr $tsUrl /td SHA256 $setup
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            if (Test-Path $pfx) { Remove-Item $pfx -Force }
+          }
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = $env:RELEASE_VERSION
           $setup = "dist\Dockline-SQL-Setup-$ver.exe"
           if (-not (Test-Path $setup)) {
             throw "Expected installer not found at $setup"
@@ -96,14 +142,21 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          OVERWRITE_EXISTING: ${{ inputs.overwrite_existing }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
           $setup = "dist/Dockline-SQL-Setup-$ver.exe"
           $sums = "dist/SHA256SUMS.txt"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $setup $sums --clobber
+            if ($env:OVERWRITE_EXISTING -eq "true") {
+              gh release upload $tag $setup $sums --clobber
+            } else {
+              throw "Release $tag already exists. Re-run workflow_dispatch with overwrite_existing=true to replace assets intentionally."
+            }
           } else {
             gh release create $tag $setup $sums --title "Dockline SQL $tag" --generate-notes
           }

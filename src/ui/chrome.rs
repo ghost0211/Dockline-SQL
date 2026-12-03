@@ -63,13 +63,22 @@ pub(super) fn sync_native_frame(ctx: &Context) {
         }
     }
 
-    let mut hwnd: HWND = std::ptr::null_mut();
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(find_window),
-            (&mut hwnd as *mut HWND) as LPARAM,
-        );
+    thread_local! {
+        static CACHED_HWND: Cell<usize> = const { Cell::new(0) };
+    }
+    let mut hwnd: HWND = CACHED_HWND.get() as HWND;
+    if hwnd.is_null() || unsafe { IsWindowVisible(hwnd) == 0 } {
+        hwnd = std::ptr::null_mut();
+        unsafe {
+            EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(find_window),
+                (&mut hwnd as *mut HWND) as LPARAM,
+            );
+        }
+        if !hwnd.is_null() {
+            CACHED_HWND.set(hwnd as usize);
+        }
     }
     if hwnd.is_null() {
         return;
@@ -164,15 +173,14 @@ pub(super) fn paint_window_border(ctx: &Context) {
 }
 
 pub(super) fn resize_handles(ctx: &Context) {
-    let (maximized, fullscreen, focused) = ctx.input(|input| {
+    let (maximized, fullscreen) = ctx.input(|input| {
         let viewport = input.viewport();
         (
             viewport.maximized.unwrap_or(false),
             viewport.fullscreen.unwrap_or(false),
-            input.focused,
         )
     });
-    if maximized || fullscreen || !focused || ctx.is_using_pointer() {
+    if maximized || fullscreen || ctx.is_using_pointer() {
         return;
     }
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
