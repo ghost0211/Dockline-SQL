@@ -16,17 +16,19 @@ cargo test --locked
 
 ## 使用
 
-1. 选择 **New connection**，填写主机、端口和账号。**Encryption** 默认使用 **TLS · Verify identity**，验证证书的签发方和连接地址。使用私有 CA 时，可在表单选择公司提供的 CA 证书。支持设置环境标签（开发/预发/生产）、只读保护（同时在服务端执行 `SET SESSION TRANSACTION READ ONLY`），以及通过系统 OpenSSH 建立 **SSH tunnel**。
+1. 选择 **New connection**，填写主机、端口和账号。**Encryption** 默认使用 **TLS · Verify identity**，验证证书的签发方和连接地址。使用私有 CA 时，可在表单选择公司提供的 CA 证书。支持设置环境标签（开发/预发/生产）、只读保护（同时在服务端执行 `SET SESSION TRANSACTION READ ONLY`），以及通过系统 OpenSSH 建立 **SSH tunnel**（支持多跳 `ProxyJump (-J)` 与基于 `SSH_ASKPASS` 无临时文件的密码/私钥口令认证）。点击侧栏导入按钮或 **Database → Import / export saved connections…** 可从 Dockline JSON、DBeaver (`data-sources.json`)、MySQL Workbench (`connections.xml`) 与 Navicat (`.ncx`) 导入连接，或导出脱敏 JSON。
 2. 用 **Test connection** 检查连接，随后选择 **Save & connect**。新建连接默认勾选 **Remember password**。应用将密码存入 Windows 凭据管理器。如果凭据管理器不可用，则使用当前 Windows 用户的 DPAPI 加密后保存到 `%LOCALAPPDATA%\DocklineSQL\credentials`。`%LOCALAPPDATA%\DocklineSQL\connections.json` 保存连接信息和凭据引用，`workspace.json` 在后台异步定时自动保存打开的标签页、未保存草稿、窗口位置/尺寸和查询历史（含密码口令的语句会自动脱敏）。
-3. 展开左侧 schema，会看到 **Tables**、**Views**、**Stored Procedures**、**Functions**、**Triggers** 和 **Events** 以及已加载对象数量。表和视图节点支持直接在侧栏展开列清单，单击对象可查看列、数据预览（支持 `WHERE`、`ORDER BY` 分页与单表事务化内联增删改）、索引、外键、触发器、表信息和建表源码，也可通过可视化表结构编辑器修改列与索引。
-4. 在 SQL 编辑器中按 **Ctrl+Enter** 执行选中内容或光标所在单条语句（支持 `DELIMITER` 块与 `BEGIN ... END` 存储程序），按 **Ctrl+Shift+Enter** 执行整页脚本，按 **Ctrl+E** 执行 `EXPLAIN`。工具栏提供当前连接与活跃 Schema 快速切换、服务端行数上限开关，以及与服务器真实状态同步的 `Commit` / `Rollback` 事务控制。
-5. 在 **Results** 单击左上角的 `#` 全选，单击行号选中整行，点击列名选中整列（**Ctrl+单击** 多选，双击列名或右键可排序，拖动表头右缘可调整列宽，支持结果内筛选和方向键导航）。右键支持复制为 TSV、SQL `INSERT`、SQL `IN (...)`、JSON 或 Markdown，双击单元格或按 **Enter** 可打开支持 JSON 格式化的详情视图。
-6. 拖动编辑器和结果区之间的分隔条调整高度。**Export…** 支持按 CSV、Excel（`.xlsx`）、JSON、SQL `INSERT` 或 Markdown 异步导出当前已加载行，或直接从 MySQL 流式导出全量查询结果（保留完整大字段、二进制字面量与高精度数值）。**History** 支持关键字筛选、复制和载入当前标签页。
-7. **数据导入**：通过侧栏右键表/库菜单或直接拖放 `.csv`、`.tsv`、`.xlsx`、`.xls` 文件进入窗口，支持自动/UTF-8/GBK 编码识别、Excel 序列日期还原、全量列类型与精度推断、映射到已有表或新建表，以及事务包裹与取消回滚。
-8. **服务器运维**：通过连接菜单可打开实时监控面板（活动会话 `PROCESSLIST` 与即时 `KILL` / `KILL QUERY`、全局/会话系统变量与状态指标增量）、**Users & roles** 账号与权限管理，以及内嵌命令行窗口（支持 `\G` 纵向输出与历史命令）。
-9. **AI 助手**（**Ctrl+Shift+A** 侧边对话面板 / **Ctrl+K** 内联生成）：支持 OpenAI 兼容 / Anthropic 直连 API，也支持对接本机 CLI Agent（Codex / AGY / Pi）。向远程非本机 API 发送请求前会先弹窗确认上下文范围（仅发送表结构元数据及开关允许时的当前 SQL 与报错，不发送查询结果行数据与数据库密码）；非本机 `http://` 明文接口会拒绝发送 API Key；本机 CLI Agent 默认只读，开启编辑后也仅在隔离临时沙箱内修改 `active.sql` 并在检测到人工编辑冲突时拒绝覆盖。
+3. 展开左侧 schema，会看到 **Tables**、**Views**、**Stored Procedures**、**Functions**、**Triggers** 和 **Events** 以及已加载对象数量。表和视图节点支持直接在侧栏展开列清单，单击对象可查看列、数据预览（支持 `WHERE` / AI 自然语言生成 `WHERE` 筛选、`ORDER BY` 分页、单表事务化内联增删改以及外键 `Ctrl+单击` / 右键跳转父表）、索引、外键、触发器、表信息和建表源码，也可通过可视化表结构编辑器修改列与索引。右键数据库可直接打开交互式 **ER 关系图**（支持拖拽排布、缩放定位、自动推断 `*_id` 逻辑关系及导出 Mermaid / SVG）。
+4. 在 SQL 编辑器中按 **Ctrl+Enter** 执行选中内容或光标所在单条语句（支持 `DELIMITER` 块、`BEGIN ... END` 存储程序及 `:param` / `${param}` 运行前弹窗填参），按 **Ctrl+Shift+Enter** 执行整页脚本，按 **Ctrl+E** 或工具栏 **Plan** 打开**可视化执行计划**（支持 `EXPLAIN FORMAT=JSON` 与 `EXPLAIN ANALYZE` 热点诊断，并支持一键交由 AI 优化）。右键菜单完整保留选区并提供剪切、复制、粘贴、删除、全选、撤销/重做及保存为代码片段。工具栏提供当前连接与活跃 Schema 快速切换、**单标签页独立 MySQL 会话**开关（长查询与独立事务不阻塞其他标签）、服务端行数上限开关，以及与服务器真实状态同步的 `Commit` / `Rollback` 事务控制。
+5. 按 **Ctrl+P** 打开全局快速跳转（跨连接模糊检索已加载表/视图/存储过程、收藏片段、标签页与历史 SQL），按 **Ctrl+Shift+P** 打开命令面板。通过 **View → Saved queries & snippets…** 管理收藏查询、参数化模板与编辑器自动补全代码片段。
+6. 在 **Results** 单击左上角的 `#` 全选，单击行号选中整行，点击列名选中整列（**Ctrl+单击** 多选，双击列名或右键可排序，拖动表头右缘可调整列宽，支持结果内筛选和方向键导航）。右键支持复制为 TSV、SQL `INSERT`、SQL `IN (...)`、JSON 或 Markdown，选中两行可直接做**字段级并排对比**；结果栏支持固定基准进行**结果集差异对比**、一键切换**轻量数据图表**（柱状图/折线图/饼图），并支持在生产或只读连接上启用**敏感列自动脱敏**及单标签页临时明文切换。双击单元格或按 **Enter** 可打开支持 JSON 格式化的详情视图。
+7. 拖动编辑器和结果区之间的分隔条调整高度。**Export…** 支持按 CSV、Excel（`.xlsx`）、JSON、SQL `INSERT` 或 Markdown 异步导出当前已加载行，或直接从 MySQL 流式导出全量查询结果（保留完整大字段、二进制字面量与高精度数值）。**History** 支持关键字筛选、复制和载入当前标签页。
+8. **结构对比与备份恢复**：通过 **Database → Schema Diff & Migration…** 可跨连接对比任意两个库的表、视图、存储过程、函数、触发器与事件定义，自动生成可勾选导出的 `CREATE` / `ALTER` 迁移 SQL。通过 **Database → SQL Backup & Large Script Runner…** 或侧栏右键数据库，可流式导出整库/多表 `.sql` 备份（结构/数据/视图/routine/trigger/event），或低内存流式执行大体积 `.sql` 恢复脚本（支持进度条、断点遇错继续与随时取消）。
+9. **数据导入**：通过侧栏右键表/库菜单或直接拖放 `.csv`、`.tsv`、`.xlsx`、`.xls` 文件进入窗口，支持自动/UTF-8/GBK 编码识别、Excel 序列日期还原、全量列类型与精度推断、映射到已有表或新建表，以及事务包裹与取消回滚。
+10. **服务器运维**：通过连接菜单可打开实时监控面板（活动会话 `PROCESSLIST` 与即时 `KILL` / `KILL QUERY`、全局/会话系统变量与状态指标增量）、**Users & roles** 账号与权限管理，以及内嵌命令行窗口（支持 `\G` 纵向输出与历史命令）。
+11. **AI 助手**（**Ctrl+Shift+A** 侧边对话面板 / **Ctrl+K** 内联生成）：支持 OpenAI 兼容 / Anthropic 直连 API，也支持对接本机 CLI Agent（Codex / AGY / Pi）。可在 AI 设置中按需启用**人工确认只读数据库探测**（每次探测均在 `SET SESSION TRANSACTION READ ONLY` 连接上最多返回 20 行，确认后自动回传 AI）；向远程非本机 API 发送请求前会先弹窗确认上下文范围（仅发送表结构元数据及开关允许时的当前 SQL 与报错，不发送查询结果行数据与数据库密码）；非本机 `http://` 明文接口会拒绝发送 API Key；本机 CLI Agent 默认只读，开启编辑后也仅在隔离临时沙箱内修改 `active.sql` 并在检测到人工编辑冲突时拒绝覆盖。
 
-**Ctrl+T** 新建查询，**Ctrl+Tab** / **Ctrl+Shift+Tab** 切换标签，**Ctrl+O** 打开最多 4 MiB 的 UTF-8 `.sql` 文件（保存时保留原文件 CRLF 与 BOM），**Ctrl+S** 保存，**Ctrl+Shift+S** 另存为，**Ctrl+W** 关闭标签页，**Ctrl+F** / **Ctrl+H** 打开内嵌查找与替换条，**Ctrl+Shift+F** 格式化 SQL，**Ctrl+/** 切换行注释。
+**Ctrl+P** 快速跳转，**Ctrl+Shift+P** 命令面板，**Ctrl+T** 新建查询，**Ctrl+Tab** / **Ctrl+Shift+Tab** 切换标签，**Ctrl+O** 打开最多 4 MiB 的 UTF-8 `.sql` 文件（保存时保留原文件 CRLF 与 BOM），**Ctrl+S** 保存，**Ctrl+Shift+S** 另存为，**Ctrl+W** 关闭标签页，**Ctrl+F** / **Ctrl+H** 打开内嵌查找与替换条，**Ctrl+Shift+F** 格式化 SQL，**Ctrl+/** 切换行注释。
 
 ## 菜单与设置
 
@@ -59,7 +61,7 @@ Windows 的顶部菜单与窗口控件位于同一行。点击左端图标可切
 
 查询与库表浏览在后台处理。数据预览默认读取 200 行。每次执行最多保留 32 个结果集，每个结果集默认保留最多 2,000 行，并按总内存和单个值大小限制保留的数据。界面会标记省略的行及截断值。取消查询需要账号能够读取 `performance_schema.session_account_connect_attrs` 中本账号的连接属性。
 
-当前版本聚焦连接治理、SQL 编写、库表检查、表结构设计、单表事务化内联编辑、SSH 隧道、Excel/CSV 导入、多格式流式导出、实时监控、用户权限管理与 AI 辅助。ER 建模、全库备份恢复和 Workbench 连接导入尚未实现。
+当前版本涵盖连接治理与多客户端导入导出、SQL 智能编辑与收藏参数模板、全局命令面板、可视化 EXPLAIN 与 AI 辅助（含人工确认只读探测）、库表结构对比与迁移 SQL 生成、整库/多表 SQL 备份与流式大脚本恢复、交互式 ER 关系图、单标签独立会话、结果差异对比与轻量图表、外键跳转、敏感数据脱敏、实时监控与用户权限管理。
 
 ## 验证
 

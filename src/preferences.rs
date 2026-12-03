@@ -522,6 +522,7 @@ pub struct AiSettings {
     pub include_editor_sql: bool,
     pub auto_save_backing_file: bool,
     pub remote_consent_accepted: bool,
+    pub allow_read_only_probe: bool,
 }
 
 impl Default for AiSettings {
@@ -545,6 +546,78 @@ impl Default for AiSettings {
             include_editor_sql: true,
             auto_save_backing_file: false,
             remote_consent_accepted: false,
+            allow_read_only_probe: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct MaskingSettings {
+    pub enabled: bool,
+    pub prod_and_readonly_only: bool,
+    pub patterns: Vec<String>,
+}
+
+impl Default for MaskingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            prod_and_readonly_only: true,
+            patterns: vec![
+                "phone".into(),
+                "mobile".into(),
+                "tel".into(),
+                "id_card".into(),
+                "idcard".into(),
+                "ssn".into(),
+                "email".into(),
+                "bank_card".into(),
+                "card_no".into(),
+                "password".into(),
+                "secret".into(),
+                "token".into(),
+            ],
+        }
+    }
+}
+
+impl MaskingSettings {
+    pub fn matches_column(&self, column_name: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let lower = column_name.to_ascii_lowercase();
+        self.patterns
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .any(|p| lower.contains(&p))
+    }
+
+    pub fn mask_value(column_name: &str, value: &str) -> String {
+        let lower = column_name.to_ascii_lowercase();
+        if lower.contains("password") || lower.contains("secret") || lower.contains("token") {
+            return "••••••••".into();
+        }
+        if let Some((local, domain)) = value.split_once('@') {
+            let prefix: String = local.chars().take(2).collect();
+            return format!("{prefix}***@{domain}");
+        }
+        let chars: Vec<char> = value.chars().collect();
+        match chars.len() {
+            0 => String::new(),
+            1..=4 => "****".into(),
+            5..=8 => {
+                let head: String = chars[..2].iter().collect();
+                let tail: String = chars[chars.len() - 2..].iter().collect();
+                format!("{head}****{tail}")
+            }
+            _ => {
+                let head: String = chars[..3].iter().collect();
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("{head}****{tail}")
+            }
         }
     }
 }
@@ -556,6 +629,7 @@ pub struct Preferences {
     pub results: Results,
     pub fonts: Fonts,
     pub ai: AiSettings,
+    pub masking: MaskingSettings,
     pub zoom: u8,
     pub sidebar: bool,
     pub ai_panel: bool,
@@ -582,6 +656,7 @@ impl Default for Preferences {
             results: Results::default(),
             fonts: Fonts::default(),
             ai: AiSettings::default(),
+            masking: MaskingSettings::default(),
             zoom: 100,
             sidebar: true,
             ai_panel: false,
@@ -674,4 +749,27 @@ fn previous_settings_keep_their_values_when_new_options_are_added() {
         defaults.results.show_column_comments
     );
     assert_eq!(saved.query_timeout_secs, defaults.query_timeout_secs);
+}
+
+#[cfg(test)]
+#[test]
+fn masking_matches_sensitive_columns_and_masks_values() {
+    let mut cfg = MaskingSettings::default();
+    assert!(!cfg.matches_column("phone"));
+    cfg.enabled = true;
+    assert!(cfg.matches_column("user_phone"));
+    assert!(cfg.matches_column("API_SECRET_TOKEN"));
+    assert!(!cfg.matches_column("order_amount"));
+    assert_eq!(
+        MaskingSettings::mask_value("password_hash", "s3cr3t"),
+        "••••••••"
+    );
+    assert_eq!(
+        MaskingSettings::mask_value("email", "alice@example.com"),
+        "al***@example.com"
+    );
+    assert_eq!(
+        MaskingSettings::mask_value("mobile_phone", "13812345678"),
+        "138****5678"
+    );
 }

@@ -193,6 +193,8 @@ pub enum UpdateDialog {
 pub struct Connection {
     profile: Profile,
     password: String,
+    ssh_password: String,
+    ssh_password_edited: bool,
     port: String,
     ssh_port: String,
     connect_only: bool,
@@ -213,12 +215,20 @@ impl Connection {
             .transpose();
         let saved_password_unavailable = saved_password.is_err();
         let password = saved_password.ok().flatten().unwrap_or_default();
+        let ssh_password = profile
+            .ssh
+            .as_ref()
+            .and_then(|s| s.ssh_credential_id.as_deref())
+            .and_then(|id| profiles::password(id).ok())
+            .unwrap_or_default();
         let ssh_port = profile.ssh.as_ref().map_or(22, |s| s.port).to_string();
         Self {
             port: profile.port.to_string(),
             ssh_port,
             profile,
             password,
+            ssh_password,
+            ssh_password_edited: false,
             connect_only,
             remember,
             password_edited: false,
@@ -251,6 +261,7 @@ impl Connection {
         {
             ssh.host = ssh.host.trim().into();
             ssh.user = ssh.user.trim().into();
+            ssh.proxy_jump = ssh.proxy_jump.trim().into();
             ssh.port = self
                 .ssh_port
                 .trim()
@@ -273,11 +284,14 @@ impl Connection {
     fn test(&mut self, ctx: &Context, profile: Profile) {
         let (sender, receiver) = mpsc::channel();
         let password = self.password.clone();
+        let ssh_secret = (!self.ssh_password.is_empty()).then(|| self.ssh_password.clone());
         let ctx = ctx.clone();
         self.feedback = None;
         self.testing = Some(receiver);
         thread::spawn(move || {
-            let _ = sender.send(db::test_connection(&profile, password));
+            let _ = sender.send(db::test_connection_with_ssh_secret(
+                &profile, password, ssh_secret,
+            ));
             ctx.request_repaint();
         });
     }
@@ -929,6 +943,18 @@ pub fn show(ctx: &Context, app: &mut App) {
                 !response.should_close()
             }
         }
+        Dialog::Palette(state) => {
+            let (keep, chosen) = super::palette::show_palette(ctx, app, state);
+            if let Some(act) = chosen {
+                app.action(ctx, act);
+            }
+            keep
+        }
+        Dialog::Snippets(state) => super::palette::show_snippets_dialog(ctx, app, state),
+        Dialog::SqlParams(state) => super::palette::show_sql_params_dialog(ctx, app, state),
+        Dialog::BackupRestore(state) => super::backup_dialog::show(ctx, app, state),
+        Dialog::ResultDiff(state) => super::result_diff::show(ctx, state),
+        Dialog::ProfileTransfer { feedback } => profile_transfer_dialog(ctx, app, feedback),
     };
     if keep {
         app.dialog = Some(dialog);
@@ -1716,6 +1742,42 @@ fn settings(
                                         &mut draft.results.copy_headers,
                                     );
                                 });
+                                settings_card(ui, tr("Sensitive data masking"), |ui| {
+                                    setting_toggle(
+                                        ui,
+                                        tr("Mask sensitive columns in result grids"),
+                                        tr("Automatically obscure matching column names (phone, email, password, token, id_card, etc.)"),
+                                        &mut draft.masking.enabled,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Apply on Production and read-only connections only"),
+                                        tr("Leave Development / default connections unmasked while protecting Production and Read-only tabs"),
+                                        &mut draft.masking.prod_and_readonly_only,
+                                    );
+                                    let mut csv = draft.masking.patterns.join(", ");
+                                    setting_row_sized(
+                                        ui,
+                                        tr("Sensitive column keywords"),
+                                        tr("Comma-separated case-insensitive substrings"),
+                                        240.0,
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    TextEdit::singleline(&mut csv)
+                                                        .desired_width(236.0),
+                                                )
+                                                .changed()
+                                            {
+                                                draft.masking.patterns = csv
+                                                    .split(',')
+                                                    .map(|s| s.trim().to_owned())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                            }
+                                        },
+                                    );
+                                });
                                 settings_card(ui, tr("Pagination & limits"), |ui| {
                                     setting_row(
                                         ui,
@@ -2278,6 +2340,12 @@ fn settings(
                                         tr("Auto-save .sql file after applying AI SQL"),
                                         tr("Automatically save changes to disk when applying AI SQL on a saved file tab"),
                                         &mut draft.ai.auto_save_backing_file,
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Allow user-approved read-only SQL probes"),
+                                        tr("Let AI propose read-only EXPLAIN / SHOW / sample SELECT queries (max 20 rows) that run only after your explicit click"),
+                                        &mut draft.ai.allow_read_only_probe,
                                     );
                                     ui.add_space(4.0);
                                     ui.label(text(tr("Custom system prompt"), 13.0, palette().ink));
@@ -3547,6 +3615,8 @@ fn shortcuts(ctx: &Context) -> bool {
                 for (label, key) in [
                     (tr("New query"), "Ctrl+T"),
                     (tr("Switch tab"), "Ctrl+Tab / Ctrl+Shift+Tab"),
+                    (tr("Quick open (tables, snippets, tabs)"), "Ctrl+P"),
+                    (tr("Command palette"), "Ctrl+Shift+P"),
                     (tr("Open SQL"), "Ctrl+O"),
                     (tr("Save SQL"), "Ctrl+S"),
                     (tr("Run current statement"), "Ctrl+Enter"),
@@ -3843,6 +3913,24 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                     false,
                                 );
                                 ui.end_row();
+                                changed |= field(
+                                    ui,
+                                    tr("ProxyJump (-J)"),
+                                    &mut ssh.proxy_jump,
+                                    tr("Optional: user@bastion1,user@bastion2:2222"),
+                                    false,
+                                );
+                                ui.end_row();
+                                let ssh_pw_changed = field(
+                                    ui,
+                                    tr("SSH password / passphrase"),
+                                    &mut form.ssh_password,
+                                    tr("Optional (uses OpenSSH SSH_ASKPASS)"),
+                                    true,
+                                );
+                                form.ssh_password_edited |= ssh_pw_changed;
+                                changed |= ssh_pw_changed;
+                                ui.end_row();
                                 ui.label(text(tr("Private key"), 13.0, palette().ink));
                                 ui.horizontal(|ui| {
                                     if button(
@@ -3974,18 +4062,33 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
         Ok(profile) => match response.inner {
             Submit::Test => form.test(ctx, profile),
             Submit::Connect | Submit::Save => {
-                let saved =
-                    if form.connect_only && !form.remember && profile.credential_id.is_none() {
-                        Ok(profile)
-                    } else {
-                        let password = (form.password_edited || profile.credential_id.is_none())
-                            .then_some(form.password.as_str());
-                        app.save_profile(profile, password, form.remember)
-                    };
+                let saved = if form.connect_only
+                    && !form.remember
+                    && profile.credential_id.is_none()
+                {
+                    Ok(profile)
+                } else {
+                    let password = (form.password_edited || profile.credential_id.is_none())
+                        .then_some(form.password.as_str());
+                    let ssh_secret = (form.ssh_password_edited
+                        || profile
+                            .ssh
+                            .as_ref()
+                            .is_some_and(|s| s.enabled && s.ssh_credential_id.is_none()))
+                    .then_some(form.ssh_password.as_str());
+                    app.save_profile_with_ssh_secret(profile, password, ssh_secret, form.remember)
+                };
                 match saved {
                     Ok(profile) => {
                         if matches!(response.inner, Submit::Connect) {
-                            app.connect(ctx, profile, std::mem::take(&mut form.password));
+                            let ssh_sec = (!form.ssh_password.is_empty())
+                                .then(|| std::mem::take(&mut form.ssh_password));
+                            app.connect_with_ssh_secret(
+                                ctx,
+                                profile,
+                                std::mem::take(&mut form.password),
+                                ssh_sec,
+                            );
                         } else {
                             let saved = if profile.credential_id.is_some() {
                                 tr("Connection and password saved")
@@ -4053,6 +4156,143 @@ fn confirm(ctx: &Context, title: &str, description: &str, verb: &str) -> Choice 
     } else {
         response.inner
     }
+}
+
+fn profile_transfer_dialog(
+    ctx: &Context,
+    app: &mut App,
+    feedback: &mut Option<(String, bool)>,
+) -> bool {
+    let mut close = false;
+    let resp = modal("connection import export").show(ctx, |ui| {
+        ui.set_width(500.0);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Import, 19.0, palette().accent);
+            ui.label(
+                text(tr("Import / Export Saved Connections"), 18.0, palette().ink).strong(),
+            );
+        });
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(text(
+                tr("Import connections from Dockline JSON, DBeaver (data-sources.json), MySQL Workbench (connections.xml), or Navicat (.ncx). Exported JSON never includes passwords or credential IDs."),
+                12.5,
+                palette().muted,
+            ))
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if button(
+                ui,
+                Some(Icon::Import),
+                tr("Import connections…"),
+                ButtonKind::Primary,
+            )
+            .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter(
+                        tr("Connection files"),
+                        &["json", "xml", "ncx"],
+                    )
+                    .pick_file()
+            {
+                match profiles::import_profiles_from_file(&path) {
+                    Ok(imported) => {
+                        let count = imported.len();
+                        let mut merged = app.profiles.clone();
+                        for mut p in imported {
+                            if merged.iter().any(|e| e.id == p.id) {
+                                p.id = profiles::new_id();
+                            }
+                            merged.push(p);
+                        }
+                        match app.persist(merged) {
+                            Ok(()) => {
+                                *feedback = Some((
+                                    msg!(
+                                        "Imported {count} connections (re-enter passwords on first connect).",
+                                        "已导入 {count} 个连接（首次连接时需输入密码）。"
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(err) => *feedback = Some((err, true)),
+                        }
+                    }
+                    Err(err) => *feedback = Some((err, true)),
+                }
+            }
+
+            if ui
+                .add_enabled_ui(!app.profiles.is_empty(), |ui| {
+                    button(
+                        ui,
+                        Some(Icon::Export),
+                        tr("Export redacted JSON…"),
+                        ButtonKind::Outline,
+                    )
+                })
+                .inner
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .set_file_name("dockline-connections.json")
+                    .save_file()
+            {
+                match profiles::export_profiles_redacted(&app.profiles)
+                    .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        *feedback = Some((
+                            msg!(
+                                "Exported {} connections (without passwords) to {}",
+                                "已导出 {} 个脱敏连接至 {}",
+                                app.profiles.len(),
+                                path.display()
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(err) => *feedback = Some((err, true)),
+                }
+            }
+        });
+        if let Some((msg_text, is_err)) = feedback {
+            ui.add_space(8.0);
+            frame(
+                if *is_err {
+                    palette().error_bg
+                } else {
+                    palette().soft
+                },
+                10,
+                6,
+            )
+            .corner_radius(6)
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(text(
+                        msg_text.as_str(),
+                        12.0,
+                        if *is_err {
+                            palette().error
+                        } else {
+                            palette().accent
+                        },
+                    ))
+                    .wrap(),
+                );
+            });
+        }
+        ui.add_space(10.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, None, tr("Close"), ButtonKind::Outline).clicked() {
+                close = true;
+            }
+        });
+    });
+    !(close || resp.should_close())
 }
 
 #[cfg(test)]

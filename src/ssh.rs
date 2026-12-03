@@ -43,11 +43,39 @@ fn validate_ssh_token(value: &str, field: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_proxy_jump(value: &str) -> Result<Option<String>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut hops = Vec::new();
+    for raw in trimmed.split(',') {
+        let hop = validate_ssh_token(raw, "ProxyJump hop")?;
+        hops.push(hop);
+    }
+    Ok(Some(hops.join(",")))
+}
+
 impl Tunnel {
     pub fn open(config: &SshConfig, target_host: &str, target_port: u16) -> Result<Self, String> {
+        let ssh_secret = config
+            .ssh_credential_id
+            .as_deref()
+            .and_then(|id| crate::profiles::password(id).ok())
+            .filter(|s| !s.is_empty());
+        Self::open_with_secret(config, target_host, target_port, ssh_secret.as_deref())
+    }
+
+    pub fn open_with_secret(
+        config: &SshConfig,
+        target_host: &str,
+        target_port: u16,
+        ssh_secret: Option<&str>,
+    ) -> Result<Self, String> {
         let ssh_user = validate_ssh_token(&config.user, "username")?;
         let ssh_host = validate_ssh_token(&config.host, "host")?;
         let fwd_host = validate_ssh_token(target_host, "target host")?;
+        let proxy_jump = validate_proxy_jump(&config.proxy_jump)?;
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|err| format!("Could not allocate local tunnel port: {err}"))?;
@@ -57,12 +85,11 @@ impl Tunnel {
             .port();
         drop(listener);
 
+        let has_secret = ssh_secret.is_some_and(|s| !s.is_empty());
         let mut cmd = Command::new("ssh");
         cmd.arg("-N")
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
-            .arg("-o")
-            .arg("BatchMode=yes")
             .arg("-o")
             .arg("ServerAliveInterval=30")
             .arg("-o")
@@ -78,6 +105,26 @@ impl Tunnel {
                 "127.0.0.1:{local_port}:{}:{target_port}",
                 format_forward_host(&fwd_host)
             ));
+        if let Some(jumps) = &proxy_jump {
+            cmd.arg("-J").arg(jumps);
+        }
+        if has_secret {
+            if let Some(secret) = ssh_secret
+                && let Ok(exe) = std::env::current_exe()
+            {
+                cmd.arg("-o")
+                    .arg("BatchMode=no")
+                    .arg("-o")
+                    .arg("NumberOfPasswordPrompts=1")
+                    .env("SSH_ASKPASS", exe)
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .env("DISPLAY", "dockline:0")
+                    .env("DOCKLINE_SSH_ASKPASS_MODE", "1")
+                    .env("DOCKLINE_SSH_ASKPASS_SECRET", secret);
+            }
+        } else {
+            cmd.arg("-o").arg("BatchMode=yes");
+        }
         if let Some(key) = &config.identity_file {
             cmd.arg("-i").arg(key);
         }
@@ -177,5 +224,14 @@ mod tests {
         assert_eq!(format_forward_host("::1"), "[::1]");
         assert_eq!(format_forward_host("[::1]"), "[::1]");
         assert_eq!(format_forward_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(validate_proxy_jump("").unwrap(), None);
+        assert_eq!(
+            validate_proxy_jump("ops@jump1, ops@jump2:2222")
+                .unwrap()
+                .as_deref(),
+            Some("ops@jump1,ops@jump2:2222")
+        );
+        assert!(validate_proxy_jump("-oProxyCommand=calc").is_err());
+        assert!(validate_proxy_jump("jump1, -bad").is_err());
     }
 }

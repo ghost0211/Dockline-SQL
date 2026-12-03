@@ -1459,6 +1459,32 @@ pub fn extract_sql_blocks(markdown: &str) -> Vec<String> {
     blocks
 }
 
+pub fn extract_probe_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut lines = markdown.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let lang = rest.trim().to_ascii_lowercase();
+            let mut body = String::new();
+            for inner in lines.by_ref() {
+                if inner.trim().starts_with("```") {
+                    break;
+                }
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(inner);
+            }
+            let cleaned = body.trim();
+            if !cleaned.is_empty() && (lang == "probe" || lang == "sql-probe") {
+                blocks.push(cleaned.to_owned());
+            }
+        }
+    }
+    blocks
+}
+
 fn build_system_instruction(settings: &AiSettings, sql_only: bool) -> String {
     let mut s = String::from(
         "You are an expert MySQL database engineer embedded inside Dockline SQL.\n\
@@ -1473,6 +1499,11 @@ fn build_system_instruction(settings: &AiSettings, sql_only: bool) -> String {
         );
     } else {
         s.push_str("- Keep explanations concise and match the user's language (Simplified Chinese if asked in Chinese).\n");
+        if settings.allow_read_only_probe {
+            s.push_str(
+                "- Read-only database probe is enabled: when you need to inspect live indexes, SHOW CREATE TABLE, EXPLAIN, or a small sample (LIMIT <= 20) to answer accurately, emit a single read-only SQL statement inside a fenced ```probe ... ``` block. The user will review and approve running it in a READ ONLY transaction before sending the result back.\n",
+            );
+        }
     }
     if !settings.system_prompt.trim().is_empty() {
         s.push_str("\nAdditional user instructions:\n");
@@ -3933,5 +3964,15 @@ mod tests {
         assert!(!block.contains("XYZ"));
         assert!(!block.contains("secret_col"));
         assert!(block.contains("orders(id, amount)"));
+
+        // Read-only probe block extraction and prompt gating
+        let md = "Let me check indexes first:\n```probe\nSHOW INDEX FROM orders;\n```\nThen:\n```sql\nSELECT * FROM orders;\n```";
+        assert_eq!(extract_probe_blocks(md), vec!["SHOW INDEX FROM orders;"]);
+        let sys_off = build_system_instruction(&settings, false);
+        assert!(!sys_off.contains("```probe"));
+        let mut settings_on = settings;
+        settings_on.allow_read_only_probe = true;
+        let sys_on = build_system_instruction(&settings_on, false);
+        assert!(sys_on.contains("```probe"));
     }
 }

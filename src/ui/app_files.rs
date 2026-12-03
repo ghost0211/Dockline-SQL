@@ -348,7 +348,10 @@ impl App {
                 online && i.kind == db::Inspection::Data,
             ),
             Content::Monitor(m) => (m.active_grid().is_some(), false),
-            Content::Console(_) | Content::Users(_) => (false, false),
+            Content::Console(_)
+            | Content::Users(_)
+            | Content::SchemaDiff(_)
+            | Content::ErDiagram(_) => (false, false),
         };
         if !has_grid {
             return;
@@ -377,7 +380,11 @@ impl App {
                 db::MonitorKind::Variables => format!("server_variables.{ext}"),
                 db::MonitorKind::Status => format!("server_status.{ext}"),
             },
-            Content::Query(_) | Content::Console(_) | Content::Users(_) => {
+            Content::Query(_)
+            | Content::Console(_)
+            | Content::Users(_)
+            | Content::SchemaDiff(_)
+            | Content::ErDiagram(_) => {
                 format!("results.{ext}")
             }
         };
@@ -390,9 +397,12 @@ impl App {
         };
         let table_name = match &tab.content {
             Content::Object(i) => Some(i.object.qualified()),
-            Content::Query(_) | Content::Console(_) | Content::Monitor(_) | Content::Users(_) => {
-                None
-            }
+            Content::Query(_)
+            | Content::Console(_)
+            | Content::Monitor(_)
+            | Content::Users(_)
+            | Content::SchemaDiff(_)
+            | Content::ErDiagram(_) => None,
         };
         let cfg = db::ExportOptions {
             format,
@@ -489,7 +499,10 @@ impl App {
                 Some(grid) => grid.clone(),
                 None => return,
             },
-            Content::Console(_) | Content::Users(_) => return,
+            Content::Console(_)
+            | Content::Users(_)
+            | Content::SchemaDiff(_)
+            | Content::ErDiagram(_) => return,
         };
         let had_truncated = grid_owned.truncated_cells;
         let active_session = tab

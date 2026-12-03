@@ -3,17 +3,24 @@ mod ai_panel;
 mod app_ai;
 mod app_events;
 mod app_files;
+mod backup_dialog;
+mod chart;
 #[cfg(windows)]
 mod chrome;
 mod console;
 mod dialog;
 mod editor;
 mod edits;
+mod er_diagram;
+mod explain_view;
 mod grid;
 mod import_dialog;
 mod locale;
 mod menu;
 mod monitor;
+mod palette;
+mod result_diff;
+mod schema_diff_dialog;
 mod sidebar;
 mod style;
 mod suggestions;
@@ -96,6 +103,14 @@ struct ObjectGroup {
     objects: Option<Load<Vec<db::SchemaObject>>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ResultViewMode {
+    #[default]
+    Grid,
+    Chart,
+    Explain,
+}
+
 struct Query {
     selections: HashMap<usize, grid::Selection>,
     assist: Box<editor::Assist>,
@@ -115,6 +130,10 @@ struct Query {
     total_row_count: Option<u64>,
     counting_rows: bool,
     page_jump: String,
+    dedicated: Option<Box<db::DedicatedSession>>,
+    explain: Box<explain_view::ExplainTabState>,
+    result_view_mode: ResultViewMode,
+    chart: chart::ChartState,
 }
 
 struct Inspector {
@@ -127,6 +146,13 @@ struct Inspector {
     data_page: usize,
     data_page_size: Option<usize>,
     edits: edits::TableEdits,
+    foreign_keys: Vec<db::TableForeignKeyDef>,
+    fk_rx: Option<mpsc::Receiver<Result<Vec<db::TableForeignKeyDef>, db::Failure>>>,
+    fk_loaded: bool,
+    nl_filter_open: bool,
+    nl_filter_prompt: String,
+    nl_filter_rx: Option<mpsc::Receiver<ai::AiEvent>>,
+    nl_filter_error: Option<String>,
 }
 
 enum Content {
@@ -135,6 +161,8 @@ enum Content {
     Console(console::Console),
     Monitor(monitor::Monitor),
     Users(users::UsersView),
+    SchemaDiff(Box<schema_diff_dialog::SchemaDiffView>),
+    ErDiagram(Box<er_diagram::ErDiagramView>),
 }
 
 struct Tab {
@@ -255,8 +283,17 @@ enum Dialog {
         name: String,
         objects: Vec<db::SchemaObject>,
     },
+    Palette(palette::PaletteState),
+    Snippets(palette::SnippetsDialogState),
+    SqlParams(palette::SqlParamsDialogState),
+    BackupRestore(Box<backup_dialog::BackupRestoreDialog>),
+    ResultDiff(Box<result_diff::ResultDiffState>),
+    ProfileTransfer {
+        feedback: Option<(String, bool)>,
+    },
 }
 
+#[derive(Clone)]
 enum Action {
     ConnectionForm,
     Edit(String),
@@ -391,11 +428,62 @@ enum Action {
     ToggleDeleteRow(usize),
     AddTableRow,
     ReviewTableEdits,
+    OpenPalette(palette::PaletteMode),
+    OpenSnippets,
+    SaveSelectionAsSnippet(String),
+    InsertOrRunSnippet(String),
+    OpenSchemaDiff,
+    OpenMigrationSql {
+        profile_id: String,
+        schema: String,
+        sql: String,
+    },
+    OpenBackupRestore,
+    OpenBackupForSchema(String, String),
+    OpenRestoreForSchema(String, String),
+    OpenErDiagram(String, String),
+    VisualExplain {
+        tab: u64,
+        analyze: bool,
+    },
+    AiOptimizeExplain {
+        tab: u64,
+        prompt: String,
+    },
+    ToggleDedicatedSession(u64),
+    OpenProfileTransfer,
+    PinDiffBaseline(String, db::Grid),
+    CompareWithBaseline(String, db::Grid),
+    CompareRows {
+        columns: Vec<String>,
+        left_label: String,
+        right_label: String,
+        left: Vec<String>,
+        right: Vec<String>,
+    },
+    JumpForeignKey {
+        profile: String,
+        schema: String,
+        table: String,
+        column: String,
+        value: String,
+    },
+    ToggleMaskReveal(u64),
+    AiApproveProbe {
+        sql: String,
+    },
+    NlFilterSubmit {
+        tab: u64,
+        prompt: String,
+    },
 }
 
 pub struct App {
     settings: Preferences,
     profiles: Vec<Profile>,
+    snippets: Vec<crate::snippets::SavedSnippet>,
+    diff_baseline: Option<(String, db::Grid)>,
+    masking_revealed: HashSet<u64>,
     profile_read_failed: bool,
     sessions: HashMap<String, Session>,
     collapsed_connections: HashSet<String>,
@@ -473,11 +561,15 @@ impl App {
             ));
         }
         ctx.set_zoom_factor(f32::from(settings.zoom) / 100.0);
+        let snippets = crate::snippets::load().unwrap_or_default();
         let mut app = Self {
             settings,
             preferred: profiles.first().map(|p| p.id.clone()),
             profile_read_failed,
             profiles,
+            snippets,
+            diff_baseline: None,
+            masking_revealed: HashSet::new(),
             notice,
             sessions: HashMap::new(),
             collapsed_connections: HashSet::new(),
@@ -563,6 +655,10 @@ impl App {
                         total_row_count: None,
                         counting_rows: false,
                         page_jump: String::new(),
+                        dedicated: None,
+                        explain: Box::default(),
+                        result_view_mode: ResultViewMode::Grid,
+                        chart: chart::ChartState::default(),
                     }),
                 });
             }
@@ -749,6 +845,10 @@ impl App {
                 total_row_count: None,
                 counting_rows: false,
                 page_jump: String::new(),
+                dedicated: None,
+                explain: Box::default(),
+                result_view_mode: ResultViewMode::Grid,
+                chart: chart::ChartState::default(),
             }),
         });
         self.active = id;
@@ -1364,6 +1464,16 @@ impl App {
     }
 
     fn connect(&mut self, ctx: &Context, profile: Profile, password: String) {
+        self.connect_with_ssh_secret(ctx, profile, password, None);
+    }
+
+    fn connect_with_ssh_secret(
+        &mut self,
+        ctx: &Context,
+        profile: Profile,
+        password: String,
+        ssh_secret: Option<String>,
+    ) {
         let id = profile.id.clone();
         if self.sessions.contains_key(&id) {
             return;
@@ -1386,7 +1496,13 @@ impl App {
                 default_schema: (!profile.database.is_empty()).then(|| profile.database.clone()),
                 columns: HashMap::new(),
                 expanded_tables: HashSet::new(),
-                workers: db::Workers::new(&profile, password, timeout, ctx.clone()),
+                workers: db::Workers::new_with_ssh_secret(
+                    &profile,
+                    password,
+                    ssh_secret,
+                    timeout,
+                    ctx.clone(),
+                ),
                 info: None,
                 running: None,
                 cancelling: false,
@@ -1416,10 +1532,21 @@ impl App {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn save_profile(
+        &mut self,
+        profile: Profile,
+        password: Option<&str>,
+        remember: bool,
+    ) -> Result<Profile, String> {
+        self.save_profile_with_ssh_secret(profile, password, None, remember)
+    }
+
+    fn save_profile_with_ssh_secret(
         &mut self,
         mut profile: Profile,
         password: Option<&str>,
+        ssh_secret: Option<&str>,
         remember: bool,
     ) -> Result<Profile, String> {
         profile.group = profile.group.trim().to_owned();
@@ -1433,7 +1560,32 @@ impl App {
         } else {
             previous.clone()
         };
+        let previous_ssh = profile
+            .ssh
+            .as_mut()
+            .and_then(|s| s.ssh_credential_id.take());
+        if let Some(ssh) = &mut profile.ssh
+            && ssh.enabled
+        {
+            ssh.ssh_credential_id = if !remember {
+                None
+            } else if let Some(sec) = ssh_secret {
+                if sec.is_empty() {
+                    None
+                } else {
+                    let cred = format!("{}-ssh-{}", std::process::id(), profiles::new_id());
+                    Some(profiles::store_password(&cred, sec)?)
+                }
+            } else {
+                previous_ssh.clone()
+            };
+        }
         let changed = profile.credential_id != previous;
+        let new_ssh_cred = profile
+            .ssh
+            .as_ref()
+            .and_then(|s| s.ssh_credential_id.clone());
+        let ssh_changed = new_ssh_cred != previous_ssh;
         let mut list = self.profiles.clone();
         if let Some(existing) = list.iter_mut().find(|item| item.id == profile.id) {
             *existing = profile.clone();
@@ -1450,6 +1602,9 @@ impl App {
                     "{error}。无法删除新建的 Windows 凭据：{cleanup}"
                 ));
             }
+            if ssh_changed && let Some(cred) = &new_ssh_cred {
+                let _ = profiles::forget_password(cred);
+            }
             return Err(error);
         }
         if changed
@@ -1464,6 +1619,9 @@ impl App {
                 true,
             );
         }
+        if ssh_changed && let Some(prev_ssh) = previous_ssh {
+            let _ = profiles::forget_password(&prev_ssh);
+        }
         Ok(profile)
     }
 
@@ -1471,10 +1629,17 @@ impl App {
         let credential = self
             .get_profile(id)
             .and_then(|profile| profile.credential_id.clone());
+        let ssh_credential = self
+            .get_profile(id)
+            .and_then(|p| p.ssh.as_ref())
+            .and_then(|s| s.ssh_credential_id.clone());
         let mut list = self.profiles.clone();
         list.retain(|p| p.id != id);
         match self.persist(list) {
             Ok(()) => {
+                if let Some(ssh_cred) = ssh_credential {
+                    let _ = profiles::forget_password(&ssh_cred);
+                }
                 for tab in &mut self.tabs {
                     if tab.profile.as_deref() == Some(id) {
                         tab.profile = None;
@@ -1581,6 +1746,63 @@ impl App {
         if sql.trim().is_empty() {
             return;
         }
+        // Route to dedicated independent session if this Query tab has one active
+        let dedicated_schema = self
+            .sessions
+            .get(&profile_id)
+            .and_then(|s| s.default_schema.clone());
+        let has_dedicated = self.tabs.iter().any(|t| {
+            t.id == tab_id && matches!(&t.content, Content::Query(q) if q.dedicated.is_some())
+        });
+        if has_dedicated {
+            let row_limit = self.settings.results.query_rows;
+            let auto_limit = self.settings.results.auto_limit;
+            let mut failed_send = false;
+            if let Some(Tab {
+                content: Content::Query(q),
+                ..
+            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                && let Some(ded) = &mut q.dedicated
+            {
+                if ded.info.is_none() || ded.running {
+                    return;
+                }
+                let schema = q.schema.clone().or(dedicated_schema);
+                if ded
+                    .query
+                    .send(db::QueryJob::Execute(db::Run {
+                        tab: tab_id,
+                        sql: sql.clone(),
+                        schema,
+                        row_limit,
+                        auto_limit,
+                        server_page,
+                    }))
+                    .is_ok()
+                {
+                    ded.running = true;
+                    q.last_executed_sql = Some(sql.clone());
+                    q.history = false;
+                    if reset_count {
+                        q.total_row_count = None;
+                        q.counting_rows = false;
+                        q.page_jump.clear();
+                    }
+                } else {
+                    q.dedicated = None;
+                    failed_send = true;
+                }
+            }
+            if failed_send {
+                self.notice(
+                    tr("The dedicated session ended. Re-enable or run on the shared session."),
+                    true,
+                );
+            } else {
+                self.notice(tr("Running on dedicated session…"), false);
+            }
+            return;
+        }
         let Some(session) = self
             .sessions
             .get(&profile_id)
@@ -1644,12 +1866,22 @@ impl App {
             return;
         };
         let tab_id = tab.id;
+        let tab_name = tab.name.clone();
         let page_size = query
             .server_page_size
             .unwrap_or(self.settings.results.page_size);
         let mut sql = editor::active_sql(ctx, tab_id, &query.sql, run_all);
         if sql.trim().is_empty() {
             return;
+        }
+        if !explain && !run_all {
+            let params = crate::snippets::extract_sql_params(&sql);
+            if !params.is_empty() {
+                self.dialog = Some(Dialog::SqlParams(palette::SqlParamsDialogState::new(
+                    tab_name, sql, tab_id, id, params, true,
+                )));
+                return;
+            }
         }
         if explain {
             sql = format!("EXPLAIN {sql}");
@@ -1706,6 +1938,13 @@ impl App {
                 data_page: 0,
                 data_page_size: None,
                 edits: edits::TableEdits::default(),
+                foreign_keys: Vec::new(),
+                fk_rx: None,
+                fk_loaded: false,
+                nl_filter_open: false,
+                nl_filter_prompt: String::new(),
+                nl_filter_rx: None,
+                nl_filter_error: None,
             }),
         });
         self.active = id;
@@ -1858,6 +2097,17 @@ impl App {
         {
             inspector.results.insert(kind, Load::Loading);
         }
+        if kind == db::Inspection::Data
+            && inspector.object.kind == db::ObjectKind::Table
+            && !inspector.fk_loaded
+            && inspector.fk_rx.is_none()
+            && let Ok(rx) = session.workers.load_table_fks_async(
+                inspector.object.schema.clone(),
+                inspector.object.name.clone(),
+            )
+        {
+            inspector.fk_rx = Some(rx);
+        }
     }
 
     fn stage_table_cell(&mut self, tab_id: u64, row: usize, col: usize, value: Option<String>) {
@@ -1942,12 +2192,22 @@ impl App {
         match &tab.content {
             Content::Query(query) => query.dirty,
             Content::Object(inspector) => !inspector.edits.is_empty(),
-            Content::Console(_) | Content::Monitor(_) | Content::Users(_) => false,
+            Content::Console(_)
+            | Content::Monitor(_)
+            | Content::Users(_)
+            | Content::SchemaDiff(_)
+            | Content::ErDiagram(_) => false,
         }
     }
 
     fn has_open_transactions(&self) -> bool {
         self.sessions.values().any(|s| s.in_transaction)
+            || self.tabs.iter().any(|t| {
+                matches!(
+                    &t.content,
+                    Content::Query(q) if q.dedicated.as_ref().is_some_and(|d| d.in_transaction)
+                )
+            })
     }
 
     fn open_settings(&mut self, page: dialog::SettingsPage) {
@@ -2431,32 +2691,56 @@ impl App {
                         t.profile.clone()?,
                         q.last_executed_sql.clone()?,
                         q.schema.clone(),
+                        q.dedicated.is_some(),
                     )),
                     _ => None,
                 });
-                if let Some((profile_id, sql, tab_schema)) = target
-                    && let Some(session) = self
-                        .sessions
-                        .get(&profile_id)
-                        .filter(|s| s.info.is_some() && s.running.is_none() && !s.cancelling)
-                {
-                    let schema = tab_schema.or_else(|| session.default_schema.clone());
-                    if session
-                        .workers
-                        .query
-                        .send(db::QueryJob::CountRows { tab, sql, schema })
-                        .is_ok()
-                    {
+                if let Some((profile_id, sql, tab_schema, is_dedicated)) = target {
+                    if is_dedicated {
+                        let fallback_schema = self
+                            .sessions
+                            .get(&profile_id)
+                            .and_then(|s| s.default_schema.clone());
                         if let Some(Tab {
                             content: Content::Query(q),
                             ..
                         }) = self.tabs.iter_mut().find(|t| t.id == tab)
+                            && let Some(ded) = &mut q.dedicated
+                            && ded.info.is_some()
+                            && !ded.running
                         {
-                            q.counting_rows = true;
+                            let schema = tab_schema.or(fallback_schema);
+                            if ded
+                                .query
+                                .send(db::QueryJob::CountRows { tab, sql, schema })
+                                .is_ok()
+                            {
+                                q.counting_rows = true;
+                            }
                         }
-                    } else {
-                        self.disconnect(&profile_id);
-                        self.notice(tr("The query session ended. Reconnect to run SQL."), true);
+                    } else if let Some(session) = self
+                        .sessions
+                        .get(&profile_id)
+                        .filter(|s| s.info.is_some() && s.running.is_none() && !s.cancelling)
+                    {
+                        let schema = tab_schema.or_else(|| session.default_schema.clone());
+                        if session
+                            .workers
+                            .query
+                            .send(db::QueryJob::CountRows { tab, sql, schema })
+                            .is_ok()
+                        {
+                            if let Some(Tab {
+                                content: Content::Query(q),
+                                ..
+                            }) = self.tabs.iter_mut().find(|t| t.id == tab)
+                            {
+                                q.counting_rows = true;
+                            }
+                        } else {
+                            self.disconnect(&profile_id);
+                            self.notice(tr("The query session ended. Reconnect to run SQL."), true);
+                        }
                     }
                 }
             }
@@ -2622,6 +2906,7 @@ impl App {
                 tab.profile = Some(profile.clone());
                 if let Content::Query(query) = &mut tab.content {
                     query.schema = default_schema;
+                    query.dedicated = None;
                 }
                 self.preferred = Some(profile);
             }
@@ -2825,6 +3110,347 @@ impl App {
                     }
                 }
             }
+            Action::OpenPalette(mode) => {
+                self.dialog = Some(Dialog::Palette(palette::PaletteState::new(mode)));
+            }
+            Action::OpenSnippets => {
+                self.dialog = Some(Dialog::Snippets(palette::SnippetsDialogState::new(None)));
+            }
+            Action::SaveSelectionAsSnippet(sql) => {
+                self.dialog = Some(Dialog::Snippets(palette::SnippetsDialogState::new(Some(
+                    sql,
+                ))));
+            }
+            Action::InsertOrRunSnippet(id) => {
+                if let Some(snip) = self.snippets.iter().find(|s| s.id == id).cloned() {
+                    let params = crate::snippets::extract_sql_params(&snip.sql);
+                    if !params.is_empty() {
+                        let tab = self.active;
+                        let profile_id = self
+                            .active_tab()
+                            .and_then(|t| t.profile.clone())
+                            .or_else(|| self.preferred.clone())
+                            .unwrap_or_default();
+                        self.dialog = Some(Dialog::SqlParams(palette::SqlParamsDialogState::new(
+                            snip.title, snip.sql, tab, profile_id, params, false,
+                        )));
+                    } else {
+                        self.action(ctx, Action::InsertSql(snip.sql));
+                    }
+                }
+            }
+            Action::OpenSchemaDiff => {
+                let default_profile = self
+                    .active_tab()
+                    .and_then(|t| t.profile.clone())
+                    .or_else(|| self.preferred.clone())
+                    .unwrap_or_default();
+                let default_schema = self
+                    .active_tab()
+                    .and_then(|t| match &t.content {
+                        Content::Query(q) => q.schema.clone(),
+                        Content::Object(i) => Some(i.object.schema.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.sessions
+                            .get(&default_profile)
+                            .and_then(|s| s.default_schema.clone())
+                    })
+                    .unwrap_or_default();
+                let id = self.next;
+                self.next += 1;
+                self.tabs.push(Tab {
+                    id,
+                    name: tr("Schema Diff").into(),
+                    profile: (!default_profile.is_empty()).then_some(default_profile.clone()),
+                    content: Content::SchemaDiff(Box::new(
+                        schema_diff_dialog::SchemaDiffView::new(default_profile, default_schema),
+                    )),
+                });
+                self.active = id;
+            }
+            Action::OpenMigrationSql {
+                profile_id,
+                schema,
+                sql,
+            } => {
+                let title = msg!("Migration · {schema}", "迁移脚本 · {schema}");
+                self.new_query_titled(
+                    Some(title),
+                    sql,
+                    (!profile_id.is_empty()).then_some(profile_id),
+                    (!schema.is_empty()).then_some(schema),
+                    None,
+                );
+            }
+            Action::OpenBackupRestore => {
+                let pid = self
+                    .active_tab()
+                    .and_then(|t| t.profile.clone())
+                    .or_else(|| self.preferred.clone())
+                    .unwrap_or_default();
+                let schema = self
+                    .active_tab()
+                    .and_then(|t| match &t.content {
+                        Content::Query(q) => q.schema.clone(),
+                        Content::Object(i) => Some(i.object.schema.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.sessions
+                            .get(&pid)
+                            .and_then(|s| s.default_schema.clone())
+                    })
+                    .unwrap_or_default();
+                self.dialog = Some(Dialog::BackupRestore(Box::new(
+                    backup_dialog::BackupRestoreDialog::new(
+                        pid,
+                        schema,
+                        backup_dialog::BackupMode::ExportSql,
+                    ),
+                )));
+            }
+            Action::OpenBackupForSchema(pid, schema) => {
+                self.dialog = Some(Dialog::BackupRestore(Box::new(
+                    backup_dialog::BackupRestoreDialog::new(
+                        pid,
+                        schema,
+                        backup_dialog::BackupMode::ExportSql,
+                    ),
+                )));
+            }
+            Action::OpenRestoreForSchema(pid, schema) => {
+                self.dialog = Some(Dialog::BackupRestore(Box::new(
+                    backup_dialog::BackupRestoreDialog::new(
+                        pid,
+                        schema,
+                        backup_dialog::BackupMode::RestoreScript,
+                    ),
+                )));
+            }
+            Action::OpenErDiagram(profile_id, schema) => {
+                if let Some(existing) = self.tabs.iter().find_map(|t| match &t.content {
+                    Content::ErDiagram(er)
+                        if t.profile.as_deref() == Some(profile_id.as_str())
+                            && er.schema == schema =>
+                    {
+                        Some(t.id)
+                    }
+                    _ => None,
+                }) {
+                    self.active = existing;
+                    return;
+                }
+                let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some())
+                else {
+                    self.notice(tr("Connect to MySQL to open the ER diagram."), true);
+                    return;
+                };
+                match session.workers.load_er_diagram_async(schema.clone()) {
+                    Ok(rx) => {
+                        let id = self.next;
+                        self.next += 1;
+                        self.tabs.push(Tab {
+                            id,
+                            name: msg!("ER · {schema}", "ER 图 · {schema}"),
+                            profile: Some(profile_id),
+                            content: Content::ErDiagram(Box::new(er_diagram::ErDiagramView::new(
+                                schema, rx,
+                            ))),
+                        });
+                        self.active = id;
+                    }
+                    Err(e) => self.notice(e, true),
+                }
+            }
+            Action::VisualExplain { tab, analyze } => {
+                let target = self.tabs.iter().find_map(|t| match &t.content {
+                    Content::Query(q) if t.id == tab => Some((
+                        t.profile.clone()?,
+                        q.schema.clone(),
+                        editor::active_sql(ctx, tab, &q.sql, false),
+                    )),
+                    _ => None,
+                });
+                let Some((pid, tab_schema, sql)) = target else {
+                    return;
+                };
+                if sql.trim().is_empty() {
+                    return;
+                }
+                let Some(session) = self.sessions.get(&pid).filter(|s| s.info.is_some()) else {
+                    self.notice(tr("Connect to MySQL before running EXPLAIN."), true);
+                    return;
+                };
+                let effective_schema = tab_schema.or_else(|| session.default_schema.clone());
+                match session
+                    .workers
+                    .run_explain_async(sql.clone(), effective_schema, analyze)
+                {
+                    Ok(rx) => {
+                        if let Some(Tab {
+                            content: Content::Query(q),
+                            ..
+                        }) = self.tabs.iter_mut().find(|t| t.id == tab)
+                        {
+                            q.explain.sql = sql;
+                            q.explain.loading = true;
+                            q.explain.plan = None;
+                            q.explain.rx = Some(rx);
+                            q.history = false;
+                            q.result_view_mode = ResultViewMode::Explain;
+                        }
+                    }
+                    Err(e) => self.notice(e, true),
+                }
+            }
+            Action::AiOptimizeExplain { tab, prompt } => {
+                if !self.settings.ai_panel {
+                    self.change_view(ctx, menu::View::AiPanel);
+                }
+                self.start_ai_request(ctx, Some(tab), prompt, false);
+            }
+            Action::ToggleDedicatedSession(tab_id) => {
+                let currently_dedicated = self.tabs.iter().any(|t| {
+                    t.id == tab_id
+                        && matches!(&t.content, Content::Query(q) if q.dedicated.is_some())
+                });
+                if currently_dedicated {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        if q.dedicated.as_ref().is_some_and(|d| d.in_transaction) {
+                            self.notice(
+                                tr("Commit or roll back the open transaction on this dedicated session before closing it."),
+                                true,
+                            );
+                            return;
+                        }
+                        q.dedicated = None;
+                    }
+                    self.notice(tr("Switched tab back to shared connection session."), false);
+                } else {
+                    let pid = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.profile.clone());
+                    let Some(pid) = pid else {
+                        return;
+                    };
+                    let Some(session) = self.sessions.get(&pid).filter(|s| s.info.is_some()) else {
+                        self.notice(
+                            tr("Connect to MySQL before opening a dedicated session."),
+                            true,
+                        );
+                        return;
+                    };
+                    match session.workers.spawn_dedicated_session() {
+                        Ok(ded) => {
+                            if let Some(Tab {
+                                content: Content::Query(q),
+                                ..
+                            }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                            {
+                                q.dedicated = Some(Box::new(ded));
+                            }
+                            self.notice(tr("Opening dedicated MySQL session for this tab…"), false);
+                        }
+                        Err(e) => self.notice(e, true),
+                    }
+                }
+            }
+            Action::OpenProfileTransfer => {
+                self.dialog = Some(Dialog::ProfileTransfer { feedback: None });
+            }
+            Action::PinDiffBaseline(label, grid) => {
+                self.diff_baseline = Some((label.clone(), grid));
+                self.notice(
+                    msg!("Pinned diff baseline · {label}", "已固定对比基准 · {label}"),
+                    false,
+                );
+            }
+            Action::CompareWithBaseline(right_label, right_grid) => {
+                if let Some((left_label, left_grid)) = self.diff_baseline.clone() {
+                    self.dialog = Some(Dialog::ResultDiff(Box::new(
+                        result_diff::ResultDiffState::Grids {
+                            left_label,
+                            right_label,
+                            left: left_grid,
+                            right: right_grid,
+                            changed_only: false,
+                        },
+                    )));
+                } else {
+                    self.notice(
+                        tr("Pin a result set as baseline first, then compare with another result."),
+                        true,
+                    );
+                }
+            }
+            Action::CompareRows {
+                columns,
+                left_label,
+                right_label,
+                left,
+                right,
+            } => {
+                self.dialog = Some(Dialog::ResultDiff(Box::new(
+                    result_diff::ResultDiffState::Rows {
+                        left_label,
+                        right_label,
+                        columns,
+                        left,
+                        right,
+                        changed_only: false,
+                    },
+                )));
+            }
+            Action::JumpForeignKey {
+                profile,
+                schema,
+                table,
+                column,
+                value,
+            } => {
+                let no_bs = self
+                    .sessions
+                    .get(&profile)
+                    .is_some_and(|s| s.no_backslash_escapes);
+                let val_sql = if db::is_sql_decimal_literal(&value) {
+                    value
+                } else {
+                    db::format_sql_string(&value, no_bs)
+                };
+                let filter_expr = format!("{} = {val_sql}", db::identifier(&column));
+                let obj = db::SchemaObject {
+                    schema,
+                    name: table,
+                    kind: db::ObjectKind::Table,
+                };
+                self.open_object(profile, obj, Some(db::Inspection::Data));
+                if let Some(Tab {
+                    content: Content::Object(insp),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == self.active)
+                {
+                    insp.data_filter = filter_expr;
+                    insp.data_page = 0;
+                }
+                self.inspect(db::Inspection::Data, true);
+            }
+            Action::ToggleMaskReveal(tab_id) => {
+                if !self.masking_revealed.remove(&tab_id) {
+                    self.masking_revealed.insert(tab_id);
+                }
+            }
+            Action::AiApproveProbe { sql } => self.approve_ai_probe(sql),
+            Action::NlFilterSubmit { tab, prompt } => {
+                self.start_nl_where_filter(ctx, tab, prompt);
+            }
         }
     }
 }
@@ -2901,6 +3527,16 @@ impl eframe::App for App {
 
         if self.dialog.is_none() {
             for (mods, key, action) in [
+                (
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    Key::P,
+                    Action::OpenPalette(palette::PaletteMode::Commands),
+                ),
+                (
+                    Modifiers::CTRL,
+                    Key::P,
+                    Action::OpenPalette(palette::PaletteMode::QuickOpen),
+                ),
                 (
                     Modifiers::CTRL | Modifiers::SHIFT,
                     Key::Enter,

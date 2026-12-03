@@ -50,23 +50,28 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
             );
             ui.horizontal(|ui| {
                 ui.label(text(tr("CONNECTIONS"), 11.0, palette().nav_muted).strong());
-                if !app.profiles.is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, Some(Icon::Plus), "", ButtonKind::Nav)
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !app.profiles.is_empty()
+                        && button(ui, Some(Icon::Plus), "", ButtonKind::Nav)
                             .on_hover_text(tr("New MySQL connection"))
                             .clicked()
-                        {
-                            actions.push(Action::ConnectionForm);
-                        }
-                        if !app.sessions.is_empty()
-                            && button(ui, Some(Icon::CollapseAll), "", ButtonKind::Nav)
-                                .on_hover_text(tr("Collapse all connections"))
-                                .clicked()
-                        {
-                            actions.push(Action::CollapseAll(None));
-                        }
-                    });
-                }
+                    {
+                        actions.push(Action::ConnectionForm);
+                    }
+                    if button(ui, Some(Icon::Import), "", ButtonKind::Nav)
+                        .on_hover_text(tr("Import / export saved connections…"))
+                        .clicked()
+                    {
+                        actions.push(Action::OpenProfileTransfer);
+                    }
+                    if !app.sessions.is_empty()
+                        && button(ui, Some(Icon::CollapseAll), "", ButtonKind::Nav)
+                            .on_hover_text(tr("Collapse all connections"))
+                            .clicked()
+                    {
+                        actions.push(Action::CollapseAll(None));
+                    }
+                });
             });
             ui.add_space(6.0);
             if app.profiles.is_empty() {
@@ -656,6 +661,23 @@ fn schema_tree(
                         schema: schema.clone(),
                         table: None,
                     });
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr("ER Diagram")).clicked() {
+                    actions.push(Action::OpenErDiagram(id.into(), schema.clone()));
+                    ui.close();
+                }
+                if ui.button(tr("Schema Diff & Migration…")).clicked() {
+                    actions.push(Action::OpenSchemaDiff);
+                    ui.close();
+                }
+                if ui.button(tr("Backup schema (.sql)…")).clicked() {
+                    actions.push(Action::OpenBackupForSchema(id.into(), schema.clone()));
+                    ui.close();
+                }
+                if ui.button(tr("Run large SQL script…")).clicked() {
+                    actions.push(Action::OpenRestoreForSchema(id.into(), schema.clone()));
                     ui.close();
                 }
                 ui.separator();

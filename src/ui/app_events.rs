@@ -565,6 +565,218 @@ impl App {
                 }
             }
         }
+
+        // Poll dedicated per-tab MySQL sessions independently so long queries never block shared tabs
+        let mut dedicated_events: Vec<(u64, String, db::Event)> = Vec::new();
+        for tab in &mut self.tabs {
+            if let Content::Query(q) = &mut tab.content
+                && let Some(ded) = &q.dedicated
+            {
+                let pid = tab.profile.clone().unwrap_or_default();
+                while let Ok(ev) = ded.events.try_recv() {
+                    dedicated_events.push((tab.id, pid.clone(), ev));
+                }
+            }
+        }
+        for (tab_id, profile_id, ev) in dedicated_events {
+            let conn_name = self
+                .get_profile(&profile_id)
+                .map_or_else(|| profile_id.clone(), |p| p.name.clone());
+            match ev {
+                db::Event::Connected(Ok(info)) => {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                        && let Some(ded) = &mut q.dedicated
+                    {
+                        ded.info = Some(info.clone());
+                    }
+                    self.notice(
+                        msg!(
+                            "Dedicated session ready · #{} · {conn_name}",
+                            "独立会话已就绪 · #{} · {conn_name}",
+                            info.id
+                        ),
+                        false,
+                    );
+                }
+                db::Event::Connected(Err(err)) => {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        q.dedicated = None;
+                    }
+                    self.notice(
+                        msg!(
+                            "Dedicated session failed: {}",
+                            "独立会话连接失败：{}",
+                            err.message
+                        ),
+                        true,
+                    );
+                }
+                db::Event::Executed { mut report, .. } => {
+                    let error = report.failure.is_some();
+                    let disconnected = report.failure.as_ref().is_some_and(|e| e.disconnected);
+                    for output in &mut report.outputs {
+                        if let db::Output::Grid(grid) = output {
+                            self.enrich_grid_and_fetch_missing(&profile_id, grid);
+                        }
+                    }
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        if let Some(ded) = &mut q.dedicated {
+                            ded.running = false;
+                            ded.no_backslash_escapes = report.no_backslash_escapes;
+                            if let Some(tx) = report.in_transaction {
+                                ded.in_transaction = tx;
+                            }
+                        }
+                        if disconnected {
+                            q.dedicated = None;
+                        }
+                        q.selected_output = report
+                            .outputs
+                            .iter()
+                            .position(|out| matches!(out, db::Output::Grid(_)))
+                            .unwrap_or_default();
+                        if let Some((p, sz)) = report.server_page {
+                            q.server_page = p;
+                            q.server_page_size = Some(sz);
+                        }
+                        q.report = Some(report);
+                        q.selections.clear();
+                        q.history = false;
+                    }
+                    self.notice(
+                        if error {
+                            msg!(
+                                "Dedicated query returned an error · {conn_name}",
+                                "独立会话查询失败 · {conn_name}"
+                            )
+                        } else {
+                            msg!(
+                                "Dedicated query completed · {conn_name}",
+                                "独立会话查询完成 · {conn_name}"
+                            )
+                        },
+                        error,
+                    );
+                }
+                db::Event::RowCounted { result, .. } => {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        q.counting_rows = false;
+                        match result {
+                            Ok(total) => q.total_row_count = Some(total),
+                            Err(err) => {
+                                self.notice(
+                                    msg!(
+                                        "Could not count rows: {}",
+                                        "统计总行数失败：{}",
+                                        err.message
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                db::Event::SchemaChanged {
+                    schema,
+                    result: Ok(()),
+                    ..
+                } => {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        q.schema = Some(schema);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Poll async foreign-key metadata & natural-language WHERE filter on Inspector tabs
+        let mut trigger_inspect_data: Option<u64> = None;
+        for tab in &mut self.tabs {
+            if let Content::Object(insp) = &mut tab.content {
+                if let Some(rx) = &insp.fk_rx {
+                    match rx.try_recv() {
+                        Ok(Ok(fks)) => {
+                            insp.foreign_keys = fks;
+                            insp.fk_rx = None;
+                            insp.fk_loaded = true;
+                        }
+                        Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                            insp.fk_rx = None;
+                            insp.fk_loaded = true;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if let Some(rx) = &insp.nl_filter_rx {
+                    let mut done: Option<Result<String, String>> = None;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(crate::ai::AiEvent::Done { full_text, .. }) => {
+                                done = Some(Ok(full_text));
+                                break;
+                            }
+                            Ok(crate::ai::AiEvent::Error(e)) => {
+                                done = Some(Err(e));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                done = Some(Err(tr("AI filter request stopped.").into()));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(res) = done {
+                        insp.nl_filter_rx = None;
+                        match res {
+                            Ok(raw) => {
+                                let extracted = crate::ai::extract_sql_blocks(&raw)
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(raw);
+                                let cleaned = extracted.trim().trim_end_matches(';').trim();
+                                let cleaned = cleaned
+                                    .strip_prefix("WHERE ")
+                                    .or_else(|| cleaned.strip_prefix("where "))
+                                    .unwrap_or(cleaned)
+                                    .trim()
+                                    .to_owned();
+                                insp.data_filter = cleaned;
+                                insp.data_page = 0;
+                                insp.nl_filter_open = false;
+                                trigger_inspect_data = Some(tab.id);
+                            }
+                            Err(e) => insp.nl_filter_error = Some(e),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tid) = trigger_inspect_data
+            && self.active == tid
+        {
+            self.inspect(db::Inspection::Data, true);
+        }
     }
 
     pub(super) fn disconnect(&mut self, id: &str) {
@@ -573,12 +785,18 @@ impl App {
             self.lookup = None;
         }
         for tab in &mut self.tabs {
-            if tab.profile.as_deref() == Some(id)
-                && let Content::Object(inspector) = &mut tab.content
-            {
-                inspector
-                    .results
-                    .retain(|_, value| !matches!(value, Load::Loading));
+            if tab.profile.as_deref() == Some(id) {
+                match &mut tab.content {
+                    Content::Object(inspector) => {
+                        inspector
+                            .results
+                            .retain(|_, value| !matches!(value, Load::Loading));
+                    }
+                    Content::Query(query) => {
+                        query.dedicated = None;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -641,7 +859,11 @@ impl App {
                         Self::apply_column_info_to_grid(grid, schema, table, cols);
                     }
                 }
-                Content::Console(_) | Content::Monitor(_) | Content::Users(_) => {}
+                Content::Console(_)
+                | Content::Monitor(_)
+                | Content::Users(_)
+                | Content::SchemaDiff(_)
+                | Content::ErDiagram(_) => {}
             }
         }
     }

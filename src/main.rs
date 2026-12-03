@@ -1,12 +1,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod ai;
+mod backup;
 mod db;
 mod excel;
+mod explain;
 mod import;
 mod preferences;
 mod profiles;
+mod schema_diff;
 mod session_store;
+mod snippets;
 mod sql;
 mod ssh;
 mod ui;
@@ -16,6 +20,17 @@ const APP_NAME: &str = "Dockline SQL";
 pub(crate) const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
 
 fn main() -> eframe::Result {
+    // Ephemeral OpenSSH SSH_ASKPASS responder: prints secret to OpenSSH's pipe without temp files.
+    if std::env::var_os("DOCKLINE_SSH_ASKPASS_MODE").is_some() {
+        use std::io::Write;
+        if let Ok(secret) = std::env::var("DOCKLINE_SSH_ASKPASS_SECRET") {
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{secret}");
+            let _ = stdout.flush();
+        }
+        std::process::exit(0);
+    }
+
     use eframe::egui::{IconData, ViewportBuilder, pos2, vec2};
     use std::{path::PathBuf, sync::Arc};
 

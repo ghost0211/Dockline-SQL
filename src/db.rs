@@ -318,6 +318,40 @@ pub struct TableStructure {
     pub indexes: Vec<TableIndexDef>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TableForeignKeyDef {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub referenced_schema: String,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: String,
+    pub on_update: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ErTableInfo {
+    pub name: String,
+    pub columns: Vec<ColumnInfo>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchemaErData {
+    pub schema: String,
+    pub tables: Vec<ErTableInfo>,
+    pub foreign_keys: Vec<TableForeignKeyDef>,
+}
+
+pub struct DedicatedSession {
+    pub query: Sender<QueryJob>,
+    pub events: Receiver<Event>,
+    pub info: Option<SessionInfo>,
+    pub running: bool,
+    pub in_transaction: bool,
+    pub no_backslash_escapes: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Grid {
     pub columns: Vec<String>,
@@ -383,7 +417,7 @@ pub struct RunReport {
     pub no_backslash_escapes: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectKind {
     Table,
     View,
@@ -463,7 +497,7 @@ pub enum LookupKind {
     Exact(ObjectKind),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectLookup {
     pub schema: Option<String>,
     pub name: String,
@@ -1010,9 +1044,11 @@ impl Events {
 
 #[derive(Clone)]
 struct EndpointInfo {
+    query_opts: Opts,
     browse_opts: Opts,
     bulk_opts: Opts,
     read_only: bool,
+    tls_tunnel_downgraded: bool,
     tunnel: Option<Arc<ssh::Tunnel>>,
 }
 
@@ -1050,9 +1086,20 @@ pub struct Workers {
 }
 
 impl Workers {
+    #[cfg(test)]
     pub fn new(
         profile: &Profile,
         password: String,
+        query_timeout: Duration,
+        wake: eframe::egui::Context,
+    ) -> Self {
+        Self::new_with_ssh_secret(profile, password, None, query_timeout, wake)
+    }
+
+    pub fn new_with_ssh_secret(
+        profile: &Profile,
+        password: String,
+        ssh_secret: Option<String>,
         query_timeout: Duration,
         wake: eframe::egui::Context,
     ) -> Self {
@@ -1069,7 +1116,16 @@ impl Workers {
         thread::spawn(move || {
             let tunnel = match profile_clone.ssh.as_ref().filter(|s| s.enabled) {
                 Some(cfg) => {
-                    match ssh::Tunnel::open(cfg, &profile_clone.host, profile_clone.port) {
+                    let open_res = match ssh_secret.as_deref().filter(|s| !s.is_empty()) {
+                        Some(sec) => ssh::Tunnel::open_with_secret(
+                            cfg,
+                            &profile_clone.host,
+                            profile_clone.port,
+                            Some(sec),
+                        ),
+                        None => ssh::Tunnel::open(cfg, &profile_clone.host, profile_clone.port),
+                    };
+                    match open_res {
                         Ok(t) => Some(Arc::new(t)),
                         Err(message) => {
                             sink.send(Event::Connected(Err(Failure::local(message, true))));
@@ -1101,9 +1157,11 @@ impl Workers {
             match connect(query_opts.clone(), read_only, tls_tunnel_downgraded) {
                 Ok((mut conn, mut session_info)) => {
                     let ep_info = EndpointInfo {
+                        query_opts: query_opts.clone(),
                         browse_opts: browse_opts.clone(),
                         bulk_opts,
                         read_only,
+                        tls_tunnel_downgraded,
                         tunnel: tunnel.clone(),
                     };
                     if let Ok(mut guard) = ep_query.lock() {
@@ -1734,14 +1792,673 @@ impl Workers {
         });
         Ok(rx)
     }
+
+    pub fn load_schema_snapshot_async(
+        &self,
+        schema: String,
+    ) -> Result<Receiver<Result<crate::schema_diff::SchemaSnapshot, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<crate::schema_diff::SchemaSnapshot, Failure> {
+                let mut conn = Conn::new(ep.bulk_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                load_schema_snapshot(&mut conn, &schema)
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn load_er_diagram_async(
+        &self,
+        schema: String,
+    ) -> Result<Receiver<Result<SchemaErData, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<SchemaErData, Failure> {
+                let mut conn = Conn::new(ep.browse_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                load_schema_er_data(&mut conn, &schema)
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn load_table_fks_async(
+        &self,
+        schema: String,
+        table: String,
+    ) -> Result<Receiver<Result<Vec<TableForeignKeyDef>, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<Vec<TableForeignKeyDef>, Failure> {
+                let mut conn = Conn::new(ep.browse_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                load_table_foreign_keys(&mut conn, &schema, Some(&table))
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn start_backup(
+        &self,
+        job: crate::backup::BackupJob,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Receiver<crate::backup::BackupProgress>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            match Conn::new(ep.bulk_opts) {
+                Ok(mut conn) => {
+                    if ep.read_only
+                        && let Err(e) = enforce_read_only(&mut conn)
+                    {
+                        let _ = tx.send(crate::backup::BackupProgress::Error(e.message));
+                        wake.request_repaint();
+                        return;
+                    }
+                    crate::backup::run_backup(&mut conn, &job, &cancel, |p| {
+                        let _ = tx.send(p);
+                        wake.request_repaint();
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(crate::backup::BackupProgress::Error(err.to_string()));
+                    wake.request_repaint();
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    pub fn start_restore(
+        &self,
+        job: crate::backup::RestoreJob,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Receiver<crate::backup::RestoreProgress>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        if ep.read_only {
+            return Err(
+                "Script restore is blocked because this connection is in read-only mode.".into(),
+            );
+        }
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            match Conn::new(ep.bulk_opts) {
+                Ok(mut conn) => {
+                    crate::backup::run_restore(&mut conn, &job, &cancel, |p| {
+                        let _ = tx.send(p);
+                        wake.request_repaint();
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(crate::backup::RestoreProgress::Fatal(err.to_string()));
+                    wake.request_repaint();
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    pub fn run_explain_async(
+        &self,
+        sql: String,
+        schema: Option<String>,
+        analyze: bool,
+    ) -> Result<Receiver<Result<crate::explain::ExplainPlan, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<crate::explain::ExplainPlan, Failure> {
+                let mut conn = Conn::new(ep.query_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                if let Some(db) = schema.as_deref().filter(|s| !s.is_empty()) {
+                    conn.query_drop(format!("USE {};", identifier(db)))?;
+                }
+                let trimmed = sql.trim().trim_end_matches(';');
+                if analyze {
+                    let text: Option<String> =
+                        conn.query_first(format!("EXPLAIN ANALYZE {trimmed}"))?;
+                    let body = text.ok_or_else(|| {
+                        Failure::local("MySQL returned no EXPLAIN ANALYZE output.", false)
+                    })?;
+                    crate::explain::ExplainPlan::parse_analyze_tree(&body)
+                        .map_err(|e| Failure::local(e, false))
+                } else {
+                    let json: Option<String> =
+                        conn.query_first(format!("EXPLAIN FORMAT=JSON {trimmed}"))?;
+                    let body = json.ok_or_else(|| {
+                        Failure::local("MySQL returned no EXPLAIN JSON output.", false)
+                    })?;
+                    crate::explain::ExplainPlan::parse_json(&body)
+                        .map_err(|e| Failure::local(e, false))
+                }
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    /// Executes a user-approved read-only SQL probe for the AI assistant on a dedicated
+    /// `SET SESSION TRANSACTION READ ONLY` connection, capped to 20 rows and 6 KiB output.
+    pub fn run_read_only_probe_async(
+        &self,
+        sql: String,
+        schema: Option<String>,
+    ) -> Result<Receiver<Result<String, Failure>>, String> {
+        if crate::sql::write_statement_risk(&sql) != crate::sql::WriteRisk::ReadOnly {
+            return Err("AI probe rejected: only read-only statements are allowed.".into());
+        }
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<String, Failure> {
+                let mut conn = Conn::new(ep.browse_opts)?;
+                enforce_read_only(&mut conn)?;
+                if let Some(db) = schema.as_deref().filter(|s| !s.is_empty()) {
+                    conn.query_drop(format!("USE {};", identifier(db)))?;
+                }
+                let report = execute(&mut conn, &sql, 20, false, None);
+                if let Some(failure) = report.failure {
+                    return Err(failure);
+                }
+                let mut out = String::new();
+                for output in &report.outputs {
+                    if let Output::Grid(grid) = output {
+                        out.push_str(&grid.columns.join(" | "));
+                        out.push('\n');
+                        out.push_str(
+                            &grid
+                                .columns
+                                .iter()
+                                .map(|_| "---")
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                        );
+                        out.push('\n');
+                        for row in grid.rows.iter().take(20) {
+                            let line = row
+                                .iter()
+                                .map(|c| {
+                                    let t = c.text().replace(['\r', '\n'], " ");
+                                    if t.chars().count() > 160 {
+                                        format!("{}…", t.chars().take(160).collect::<String>())
+                                    } else {
+                                        t
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            out.push_str(&line);
+                            out.push('\n');
+                            if out.len() >= 6000 {
+                                out.push_str("... [truncated]\n");
+                                break;
+                            }
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    out.push_str("(0 rows returned)");
+                }
+                Ok(out)
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    /// Spawns a dedicated independent MySQL query connection for a single query tab
+    /// so long-running queries or transactions do not block other tabs on the same server.
+    pub fn spawn_dedicated_session(&self) -> Result<DedicatedSession, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let (query_tx, jobs) = mpsc::channel::<QueryJob>();
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let sink = Events {
+            sender: ev_tx,
+            wake: self.cancel_events.wake.clone(),
+        };
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let (mut conn, session_info) = match connect(
+                ep.query_opts.clone(),
+                ep.read_only,
+                ep.tls_tunnel_downgraded,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    sink.send(Event::Connected(Err(err)));
+                    return;
+                }
+            };
+            sink.send(Event::Connected(Ok(session_info)));
+            let mut active_schema: Option<String> = None;
+            let mut in_tx = false;
+            let mut autocommit = true;
+            for job in jobs {
+                match job {
+                    QueryJob::UseSchema { schema, notify } => {
+                        let res = conn
+                            .query_drop(format!("USE {};", identifier(&schema)))
+                            .map_err(Failure::from);
+                        if res.is_ok() {
+                            active_schema = Some(schema.clone());
+                        }
+                        sink.send(Event::SchemaChanged {
+                            schema,
+                            notify,
+                            result: res,
+                        });
+                    }
+                    QueryJob::CountRows { tab, sql, schema } => {
+                        if let Some(target) = &schema
+                            && active_schema.as_deref() != Some(target.as_str())
+                            && conn
+                                .query_drop(format!("USE {};", identifier(target)))
+                                .is_ok()
+                        {
+                            active_schema = Some(target.clone());
+                        }
+                        let result = match crate::sql::count_query_sql(&sql) {
+                            Some(count_sql) => conn
+                                .query_first::<u64, _>(count_sql)
+                                .map(|n| n.unwrap_or(0))
+                                .map_err(Failure::from),
+                            None => Err(Failure::local(
+                                "Cannot count rows for this statement.",
+                                false,
+                            )),
+                        };
+                        sink.send(Event::RowCounted { tab, result });
+                    }
+                    QueryJob::Execute(run) => {
+                        if let Some(target) = &run.schema
+                            && active_schema.as_deref() != Some(target.as_str())
+                            && conn
+                                .query_drop(format!("USE {};", identifier(target)))
+                                .is_ok()
+                        {
+                            active_schema = Some(target.clone());
+                        }
+                        let mut report = execute(
+                            &mut conn,
+                            &run.sql,
+                            run.row_limit,
+                            run.auto_limit,
+                            run.server_page,
+                        );
+                        report.no_backslash_escapes = conn.no_backslash_escape();
+                        let tx_hint = crate::sql::transaction_change(&run.sql);
+                        if in_tx
+                            || !autocommit
+                            || tx_hint.is_some()
+                            || report.failure.is_some()
+                            || run.sql.contains(';')
+                        {
+                            if let Some((srv_tx, srv_ac)) = query_server_tx_state(&mut conn) {
+                                in_tx = srv_tx;
+                                autocommit = srv_ac;
+                                report.in_transaction = Some(srv_tx);
+                            }
+                        } else {
+                            report.in_transaction = Some(false);
+                        }
+                        sink.send(Event::Executed {
+                            tab: run.tab,
+                            report,
+                        });
+                    }
+                    QueryJob::ApplyTableEdits { tab, .. } => {
+                        sink.send(Event::Executed {
+                            tab,
+                            report: RunReport {
+                                outputs: Vec::new(),
+                                failure: Some(Failure::local(
+                                    "Table edits must run on the primary table session.",
+                                    false,
+                                )),
+                                elapsed: Duration::ZERO,
+                                omitted_sets: 0,
+                                server_page: None,
+                                in_transaction: Some(in_tx),
+                                no_backslash_escapes: conn.no_backslash_escape(),
+                            },
+                        });
+                    }
+                }
+            }
+        });
+        Ok(DedicatedSession {
+            query: query_tx,
+            events: ev_rx,
+            info: None,
+            running: false,
+            in_transaction: false,
+            no_backslash_escapes: false,
+        })
+    }
 }
 
+fn load_table_foreign_keys(
+    conn: &mut Conn,
+    schema: &str,
+    table: Option<&str>,
+) -> Result<Vec<TableForeignKeyDef>, Failure> {
+    type RawFkRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<RawFkRow> = if let Some(tbl) = table {
+        conn.exec(
+            "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, \
+                    k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, \
+                    COALESCE(r.DELETE_RULE, 'RESTRICT'), COALESCE(r.UPDATE_RULE, 'RESTRICT') \
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
+             LEFT JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r \
+               ON r.CONSTRAINT_SCHEMA = k.TABLE_SCHEMA \
+              AND r.TABLE_NAME = k.TABLE_NAME \
+              AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+             WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+            (schema, tbl),
+        )?
+    } else {
+        conn.exec(
+            "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, \
+                    k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, \
+                    COALESCE(r.DELETE_RULE, 'RESTRICT'), COALESCE(r.UPDATE_RULE, 'RESTRICT') \
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
+             LEFT JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r \
+               ON r.CONSTRAINT_SCHEMA = k.TABLE_SCHEMA \
+              AND r.TABLE_NAME = k.TABLE_NAME \
+              AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+             WHERE k.TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+            (schema,),
+        )?
+    };
+    let mut out: Vec<TableForeignKeyDef> = Vec::new();
+    for (name, tbl, col, ref_schema, ref_tbl, ref_col, on_del, on_upd) in rows {
+        if let Some(last) = out.last_mut().filter(|f| f.table == tbl && f.name == name) {
+            last.columns.push(col);
+            last.referenced_columns.push(ref_col);
+        } else {
+            out.push(TableForeignKeyDef {
+                name,
+                table: tbl,
+                columns: vec![col],
+                referenced_schema: ref_schema,
+                referenced_table: ref_tbl,
+                referenced_columns: vec![ref_col],
+                on_delete: on_del,
+                on_update: on_upd,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn load_schema_er_data(conn: &mut Conn, schema: &str) -> Result<SchemaErData, Failure> {
+    type RawColRow = (String, String, String, String, String);
+    let rows: Vec<RawColRow> = conn.exec(
+        "SELECT c.TABLE_NAME, c.COLUMN_NAME, COALESCE(c.COLUMN_TYPE, ''), \
+                COALESCE(c.COLUMN_COMMENT, ''), COALESCE(c.COLUMN_KEY, '') \
+         FROM INFORMATION_SCHEMA.COLUMNS c \
+         JOIN INFORMATION_SCHEMA.TABLES t \
+           ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
+         WHERE c.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'BASE TABLE' \
+         ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+        (schema,),
+    )?;
+    let mut tables: Vec<ErTableInfo> = Vec::new();
+    for (tbl, col, ty, comment, key) in rows {
+        let info = ColumnInfo {
+            name: col,
+            column_type: ty,
+            comment,
+            is_primary_key: key == "PRI",
+        };
+        if let Some(last) = tables.last_mut().filter(|t| t.name == tbl) {
+            last.columns.push(info);
+        } else {
+            tables.push(ErTableInfo {
+                name: tbl,
+                columns: vec![info],
+            });
+        }
+    }
+    let foreign_keys = load_table_foreign_keys(conn, schema, None)?;
+    Ok(SchemaErData {
+        schema: schema.to_owned(),
+        tables,
+        foreign_keys,
+    })
+}
+
+fn load_schema_snapshot(
+    conn: &mut Conn,
+    schema: &str,
+) -> Result<crate::schema_diff::SchemaSnapshot, Failure> {
+    let table_names: Vec<String> = conn.exec(
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
+         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+        (schema,),
+    )?;
+    let all_fks = load_table_foreign_keys(conn, schema, None).unwrap_or_default();
+    let mut tables = Vec::with_capacity(table_names.len());
+    let schema_id = identifier(schema);
+    for tname in table_names {
+        let structure = load_table_structure(conn, schema, &tname)?;
+        let fks: Vec<TableForeignKeyDef> = all_fks
+            .iter()
+            .filter(|f| f.table.eq_ignore_ascii_case(&tname))
+            .cloned()
+            .collect();
+        let create_sql: String = conn
+            .query_first::<(String, String), _>(format!(
+                "SHOW CREATE TABLE {schema_id}.{}",
+                identifier(&tname)
+            ))
+            .ok()
+            .flatten()
+            .map(|(_, ddl)| ddl)
+            .unwrap_or_default();
+        tables.push(crate::schema_diff::TableSnapshot {
+            structure,
+            foreign_keys: fks,
+            create_sql,
+        });
+    }
+
+    let mut objects = Vec::new();
+    let views: Vec<String> = conn
+        .exec(
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+            (schema,),
+        )
+        .unwrap_or_default();
+    for v in views {
+        if let Ok(Some(row)) = conn.query_first::<mysql::Row, _>(format!(
+            "SHOW CREATE VIEW {schema_id}.{}",
+            identifier(&v)
+        )) && let Some(ddl) = row.get::<String, _>(1)
+        {
+            objects.push(crate::schema_diff::ObjectDdl {
+                kind: ObjectKind::View,
+                name: v,
+                create_sql: ddl,
+            });
+        }
+    }
+    let routines: Vec<(String, String)> = conn
+        .exec(
+            "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+            (schema,),
+        )
+        .unwrap_or_default();
+    for (rtype, rname) in routines {
+        let kind = if rtype.eq_ignore_ascii_case("FUNCTION") {
+            ObjectKind::Function
+        } else {
+            ObjectKind::Procedure
+        };
+        if let Ok(Some(row)) = conn.query_first::<mysql::Row, _>(format!(
+            "SHOW CREATE {} {schema_id}.{}",
+            kind.keyword(),
+            identifier(&rname)
+        )) && let Some(ddl) = row.get::<String, _>(2)
+        {
+            objects.push(crate::schema_diff::ObjectDdl {
+                kind,
+                name: rname,
+                create_sql: ddl,
+            });
+        }
+    }
+    let triggers: Vec<String> = conn
+        .exec(
+            "SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME",
+            (schema,),
+        )
+        .unwrap_or_default();
+    for tr in triggers {
+        if let Ok(Some(row)) = conn.query_first::<mysql::Row, _>(format!(
+            "SHOW CREATE TRIGGER {schema_id}.{}",
+            identifier(&tr)
+        )) && let Some(ddl) = row.get::<String, _>(2)
+        {
+            objects.push(crate::schema_diff::ObjectDdl {
+                kind: ObjectKind::Trigger,
+                name: tr,
+                create_sql: ddl,
+            });
+        }
+    }
+    let events: Vec<String> = conn
+        .exec(
+            "SELECT EVENT_NAME FROM INFORMATION_SCHEMA.EVENTS WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME",
+            (schema,),
+        )
+        .unwrap_or_default();
+    for ev in events {
+        if let Ok(Some(row)) = conn.query_first::<mysql::Row, _>(format!(
+            "SHOW CREATE EVENT {schema_id}.{}",
+            identifier(&ev)
+        )) && let Some(ddl) = row.get::<String, _>(3)
+        {
+            objects.push(crate::schema_diff::ObjectDdl {
+                kind: ObjectKind::Event,
+                name: ev,
+                create_sql: ddl,
+            });
+        }
+    }
+
+    Ok(crate::schema_diff::SchemaSnapshot {
+        schema: schema.to_owned(),
+        tables,
+        objects,
+    })
+}
+
+#[cfg(test)]
 pub fn test_connection(profile: &Profile, password: String) -> Result<SessionInfo, Failure> {
+    test_connection_with_ssh_secret(profile, password, None)
+}
+
+pub fn test_connection_with_ssh_secret(
+    profile: &Profile,
+    password: String,
+    ssh_secret: Option<String>,
+) -> Result<SessionInfo, Failure> {
     let tunnel = match profile.ssh.as_ref().filter(|s| s.enabled) {
-        Some(cfg) => Some(
-            ssh::Tunnel::open(cfg, &profile.host, profile.port)
-                .map_err(|message| Failure::local(message, true))?,
-        ),
+        Some(cfg) => {
+            let open_res = match ssh_secret.as_deref().filter(|s| !s.is_empty()) {
+                Some(sec) => {
+                    ssh::Tunnel::open_with_secret(cfg, &profile.host, profile.port, Some(sec))
+                }
+                None => ssh::Tunnel::open(cfg, &profile.host, profile.port),
+            };
+            Some(open_res.map_err(|message| Failure::local(message, true))?)
+        }
         None => None,
     };
     let local_port = tunnel.as_ref().map(|t| t.local_port);

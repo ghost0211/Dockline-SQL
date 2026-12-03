@@ -115,6 +115,8 @@ pub(super) struct Assist {
     scroll_to_caret: bool,
     composing: bool,
     request_menu: bool,
+    context_selection: Option<CCursorRange>,
+    context_menu_open: bool,
     pub find: FindBar,
     pub ai: InlineAiBar,
 }
@@ -132,6 +134,8 @@ impl Default for Assist {
             scroll_to_caret: false,
             composing: false,
             request_menu: false,
+            context_selection: None,
+            context_menu_open: false,
             find: FindBar::default(),
             ai: InlineAiBar::default(),
         }
@@ -363,6 +367,118 @@ fn replace(
     ctx.request_repaint();
 }
 
+#[cfg(windows)]
+fn read_clipboard_text() -> Option<String> {
+    use core::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            // Cap clipboard read to 4 MiB of UTF-16 units (~8 MiB) to protect UI responsiveness.
+            while len < 4 * 1024 * 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(handle);
+            Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_text() -> Option<String> {
+    None
+}
+
+fn restore_cursor_range(ctx: &Context, tab: u64, range: CCursorRange) {
+    let mut state = TextEdit::load_state(ctx, id(tab)).unwrap_or_default();
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id(tab));
+}
+
+fn copy_selection(ctx: &Context, query: &Query, range: CCursorRange) -> bool {
+    let chars = range.as_sorted_char_range();
+    if chars.is_empty() {
+        return false;
+    }
+    let start_b = sql::byte_at_char(&query.sql, chars.start);
+    let end_b = sql::byte_at_char(&query.sql, chars.end);
+    ctx.copy_text(query.sql[start_b..end_b].to_owned());
+    true
+}
+
+fn cut_selection(ctx: &Context, tab: u64, query: &mut Query, range: CCursorRange) -> bool {
+    if !copy_selection(ctx, query, range) {
+        return false;
+    }
+    delete_selection(ctx, tab, query, range)
+}
+
+fn delete_selection(ctx: &Context, tab: u64, query: &mut Query, range: CCursorRange) -> bool {
+    let chars = range.as_sorted_char_range();
+    if chars.is_empty() {
+        return false;
+    }
+    let start_b = sql::byte_at_char(&query.sql, chars.start);
+    let end_b = sql::byte_at_char(&query.sql, chars.end);
+    replace(
+        ctx,
+        tab,
+        query,
+        start_b..end_b,
+        "",
+        CCursorRange::one(CCursor::new(chars.start)),
+    );
+    true
+}
+
+fn paste_at_range(ctx: &Context, tab: u64, query: &mut Query, range: CCursorRange) -> bool {
+    let Some(text) = read_clipboard_text() else {
+        ctx.memory_mut(|mem| mem.request_focus(id(tab)));
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        return false;
+    };
+    let chars = range.as_sorted_char_range();
+    let start_b = sql::byte_at_char(&query.sql, chars.start);
+    let end_b = sql::byte_at_char(&query.sql, chars.end);
+    let new_caret = chars.start + text.chars().count();
+    replace(
+        ctx,
+        tab,
+        query,
+        start_b..end_b,
+        &text,
+        CCursorRange::one(CCursor::new(new_caret)),
+    );
+    true
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Command {
     Undo,
     Redo,
@@ -387,10 +503,21 @@ pub(super) fn command(
     ctx.memory_mut(|mem| mem.request_focus(id(tab)));
     ctx.request_repaint();
     query.assist.menu = None;
+    let current_range = cursor_range(ctx, tab);
     match command {
-        Command::Cut => ctx.send_viewport_cmd(ViewportCommand::RequestCut),
-        Command::Copy => ctx.send_viewport_cmd(ViewportCommand::RequestCopy),
-        Command::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
+        Command::Cut => {
+            if !cut_selection(ctx, tab, query, current_range) {
+                ctx.send_viewport_cmd(ViewportCommand::RequestCut);
+            }
+        }
+        Command::Copy => {
+            if !copy_selection(ctx, query, current_range) {
+                ctx.send_viewport_cmd(ViewportCommand::RequestCopy);
+            }
+        }
+        Command::Paste => {
+            paste_at_range(ctx, tab, query, current_range);
+        }
         Command::Format => format(ctx, tab, query, settings),
         Command::Complete => query.assist.request_menu = true,
         Command::ToggleComment => toggle_comment(ctx, tab, query),
@@ -895,12 +1022,14 @@ pub(super) fn status(ui: &mut Ui, tab: u64, query: &mut Query, syntax_check: boo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     tab: u64,
     query: &mut Query,
     focus: bool,
     connection: Option<(&str, &Session)>,
+    snippets: &[crate::snippets::SavedSnippet],
     actions: &mut Vec<Action>,
     settings: &EditorSettings,
 ) {
@@ -1332,6 +1461,13 @@ pub fn show(
     } else {
         None
     };
+    let pre_range = TextEdit::load_state(&ctx, id(tab)).and_then(|s| s.cursor.char_range());
+    let secondary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
+    let preserved_selection = if !focused && query.assist.context_menu_open {
+        query.assist.context_selection
+    } else {
+        None
+    };
     let out = code_view(
         ui,
         id(tab),
@@ -1343,6 +1479,7 @@ pub fn show(
             .filter(|_| settings.syntax_check),
         &find_highlights,
         find_query,
+        preserved_selection,
         focus,
         scroll,
         settings,
@@ -1356,26 +1493,137 @@ pub fn show(
         return;
     }
     let changed = out.response.changed();
+    // Preserve active text selection on right-click (egui's TextEdit clears/hides selection on focus loss/secondary click).
+    if (secondary_pressed || out.response.secondary_clicked())
+        && out
+            .response
+            .hover_pos()
+            .or_else(|| out.response.interact_pointer_pos())
+            .is_some_and(|p| out.response.rect.contains(p))
+    {
+        let chosen = pre_range
+            .filter(|r| !r.is_empty())
+            .or_else(|| out.state.cursor.char_range())
+            .or(pre_range);
+        if let Some(range) = chosen {
+            query.assist.context_selection = Some(range);
+            if out.state.cursor.char_range() != Some(range) {
+                restore_cursor_range(&ctx, tab, range);
+            }
+        }
+    } else if out.response.has_focus()
+        && let Some(range) = out.state.cursor.char_range()
+    {
+        query.assist.context_selection = Some(range);
+    }
+    let mut menu_rendered = false;
+    let menu_range = query
+        .assist
+        .context_selection
+        .or_else(|| out.state.cursor.char_range())
+        .unwrap_or_default();
+    let has_selection = !menu_range.is_empty();
+    let has_sql = !query.sql.is_empty();
     context_menu(&out.response, |ui| {
+        menu_rendered = true;
         if ui
-            .button(tr("Run current statement  ·  Ctrl+Enter"))
+            .add_enabled(has_selection, Button::new(tr("Cut  ·  Ctrl+X")))
             .clicked()
         {
             ui.close();
+            cut_selection(&ctx, tab, query, menu_range);
+        }
+        if ui
+            .add_enabled(has_selection, Button::new(tr("Copy  ·  Ctrl+C")))
+            .clicked()
+        {
+            ui.close();
+            copy_selection(&ctx, query, menu_range);
+            restore_cursor_range(&ctx, tab, menu_range);
+            out.response.request_focus();
+        }
+        if ui.button(tr("Paste  ·  Ctrl+V")).clicked() {
+            ui.close();
+            paste_at_range(&ctx, tab, query, menu_range);
+        }
+        if ui
+            .add_enabled(has_selection, Button::new(tr("Delete")))
+            .clicked()
+        {
+            ui.close();
+            delete_selection(&ctx, tab, query, menu_range);
+        }
+        if ui
+            .add_enabled(has_sql, Button::new(tr("Select all  ·  Ctrl+A")))
+            .clicked()
+        {
+            ui.close();
+            select_range(&ctx, tab, query, 0..query.sql.chars().count());
+        }
+        ui.separator();
+        if ui.button(tr("Undo  ·  Ctrl+Z")).clicked() {
+            ui.close();
+            command(&ctx, tab, query, Command::Undo, settings);
+        }
+        if ui.button(tr("Redo  ·  Ctrl+Y")).clicked() {
+            ui.close();
+            command(&ctx, tab, query, Command::Redo, settings);
+        }
+        ui.separator();
+        let run_label = if has_selection {
+            tr("Run selected SQL  ·  Ctrl+Enter")
+        } else {
+            tr("Run current statement  ·  Ctrl+Enter")
+        };
+        if ui.button(run_label).clicked() {
+            ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             actions.push(Action::Run);
         }
         if ui.button(tr("EXPLAIN statement  ·  Ctrl+E")).clicked() {
             ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             actions.push(Action::Explain);
+        }
+        if ui.button(tr("Visual EXPLAIN (JSON)")).clicked() {
+            ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
+            actions.push(Action::VisualExplain {
+                tab,
+                analyze: false,
+            });
+        }
+        if ui.button(tr("Ask AI  ·  Ctrl+K")).clicked() {
+            ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
+            open_inline_ai(query);
+        }
+        if ui
+            .add_enabled(has_sql, Button::new(tr("Save as snippet…")))
+            .clicked()
+        {
+            ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
+            let snippet_sql = if has_selection {
+                let chars = menu_range.as_sorted_char_range();
+                let s = sql::byte_at_char(&query.sql, chars.start);
+                let e = sql::byte_at_char(&query.sql, chars.end);
+                query.sql[s..e].to_owned()
+            } else {
+                active_sql(&ctx, tab, &query.sql, false)
+            };
+            actions.push(Action::SaveSelectionAsSnippet(snippet_sql));
         }
         ui.separator();
         if ui.button(tr("Complete SQL  ·  Ctrl+Space")).clicked() {
+            restore_cursor_range(&ctx, tab, menu_range);
             query.assist.request_menu = true;
             ui.close();
             out.response.request_focus();
         }
         if ui.button(tr("Format SQL  ·  Ctrl+Shift+F")).clicked() {
             ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             format(&ctx, tab, query, settings);
         }
         if ui
@@ -1383,6 +1631,7 @@ pub fn show(
             .clicked()
         {
             ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             transform_case(&ctx, tab, query, true);
         }
         if ui
@@ -1390,13 +1639,16 @@ pub fn show(
             .clicked()
         {
             ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             transform_case(&ctx, tab, query, false);
         }
         if ui.button(tr("Toggle comment  ·  Ctrl+/")).clicked() {
             ui.close();
+            restore_cursor_range(&ctx, tab, menu_range);
             toggle_comment(&ctx, tab, query);
         }
     });
+    query.assist.context_menu_open = menu_rendered;
     if changed {
         if let Some(ch) = typed_char
             && let Some(range) = out.state.cursor.char_range().filter(|r| r.is_empty())
@@ -1501,12 +1753,31 @@ pub fn show(
         quote_identifiers: settings.completion_quote_identifiers,
         auto_parens: settings.completion_auto_parens,
     };
-    let found = suggestions::complete(
+    let mut found = suggestions::complete(
         &context,
         connection.map(|(_, s)| s),
         query.schema.as_deref(),
         completion_options,
     );
+    if context.qualifier.is_none() && !snippets.is_empty() {
+        let prefix_lower = context.prefix.to_ascii_lowercase();
+        for snip in snippets.iter().filter(|s| s.is_snippet) {
+            if prefix_lower.is_empty()
+                || snip.title.to_ascii_lowercase().contains(&prefix_lower)
+                || snip
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(&prefix_lower))
+            {
+                found.items.push(Choice {
+                    label: snip.title.clone(),
+                    kind: crate::sql::completion::ChoiceKind::Snippet,
+                    insert: snip.sql.clone(),
+                    back: 0,
+                });
+            }
+        }
+    }
     if let Some((profile, _)) = connection {
         for need in found.requests {
             actions.push(Action::Metadata(profile.into(), need));
@@ -1648,6 +1919,7 @@ pub(super) fn show_definition(
         None,
         &[],
         None,
+        None,
         false,
         false,
         settings,
@@ -1747,6 +2019,7 @@ fn code_view(
     check: Option<&Check>,
     find_matches: &[Range<usize>],
     find_query: Option<(&str, bool)>,
+    preserved_selection: Option<CCursorRange>,
     focus: bool,
     scroll_to_caret: bool,
     settings: &EditorSettings,
@@ -1806,8 +2079,37 @@ fn code_view(
                     .layouter(&mut layouter)
                     .show(ui);
 
-                // Subtle active-line indicator, matching parentheses, and find match highlights
+                // Subtle active-line indicator, matching parentheses, preserved context-menu selection, and find match highlights
                 let text_painter = ui.painter_at(out.text_clip_rect);
+                if !out.response.has_focus()
+                    && let Some(sel) = preserved_selection.filter(|r| !r.is_empty())
+                {
+                    let sorted = sel.as_sorted_char_range();
+                    let min_c = out.galley.layout_from_cursor(CCursor::new(sorted.start));
+                    let max_c = out.galley.layout_from_cursor(CCursor::new(sorted.end));
+                    let sel_color = palette().selection;
+                    for ri in min_c.row..=max_c.row.min(out.galley.rows.len().saturating_sub(1)) {
+                        let row = &out.galley.rows[ri];
+                        let left = if ri == min_c.row {
+                            row.x_offset(min_c.column)
+                        } else {
+                            0.0
+                        };
+                        let right = if ri == max_c.row {
+                            row.x_offset(max_c.column)
+                        } else {
+                            row.size.x.max(left + 6.0)
+                        };
+                        let r = Rect::from_min_max(
+                            pos2(out.galley_pos.x + left, out.galley_pos.y + row.rect().top()),
+                            pos2(
+                                out.galley_pos.x + right,
+                                out.galley_pos.y + row.rect().bottom(),
+                            ),
+                        );
+                        text_painter.rect_filled(r, 2.0, sel_color);
+                    }
+                }
                 if let Some(cursor_r) = out.cursor_range {
                     if settings.highlight_active_line
                         && cursor_r.is_empty()
@@ -2180,6 +2482,10 @@ mod tests {
             total_row_count: None,
             counting_rows: false,
             page_jump: String::new(),
+            dedicated: None,
+            explain: Default::default(),
+            result_view_mode: Default::default(),
+            chart: Default::default(),
         }
     }
 
@@ -2197,6 +2503,7 @@ mod tests {
                     q,
                     focus,
                     None,
+                    &[],
                     &mut Vec::new(),
                     &EditorSettings::default(),
                 )
@@ -2320,6 +2627,7 @@ mod tests {
                             None,
                             &[],
                             None,
+                            None,
                             false,
                             false,
                             &settings,
@@ -2370,6 +2678,7 @@ mod tests {
                         None,
                         &[],
                         None,
+                        None,
                         false,
                         false,
                         &EditorSettings::default(),
@@ -2404,6 +2713,7 @@ mod tests {
                         &mut q,
                         false,
                         None,
+                        &[],
                         &mut actions,
                         &EditorSettings::default(),
                     )
@@ -2449,6 +2759,7 @@ mod tests {
                             &mut buffer,
                             None,
                             &[],
+                            None,
                             None,
                             false,
                             false,
@@ -2551,6 +2862,7 @@ mod tests {
                         &mut buf,
                         None,
                         &[],
+                        None,
                         None,
                         false,
                         false,
@@ -2716,5 +3028,31 @@ mod tests {
         st.store(&ctx, id(12));
         toggle_comment(&ctx, 12, &mut q_hash);
         assert_eq!(q_hash.sql, "SELECT 1;\nSELECT 2;");
+    }
+
+    #[test]
+    fn right_click_preserves_selection_and_context_edit_helpers_work() {
+        let ctx = Context::default();
+        let mut q = query("SELECT id, name\nFROM users\nWHERE id = 1;");
+        let mut st = TextEdit::load_state(&ctx, id(15)).unwrap_or_default();
+        let sel = CCursorRange::two(CCursor::new(7), CCursor::new(15)); // "id, name"
+        st.cursor.set_char_range(Some(sel));
+        st.store(&ctx, id(15));
+        assert_eq!(selected_text(&ctx, 15, &q.sql), "id, name");
+
+        // Context-menu Cut removes exact selected span and marks buffer dirty
+        assert!(cut_selection(&ctx, 15, &mut q, sel));
+        assert_eq!(q.sql, "SELECT \nFROM users\nWHERE id = 1;");
+        assert!(q.dirty);
+
+        // Delete removes exact span too
+        let del_sel = CCursorRange::two(CCursor::new(8), CCursor::new(18)); // "FROM users"
+        assert!(delete_selection(&ctx, 15, &mut q, del_sel));
+        assert_eq!(q.sql, "SELECT \n\nWHERE id = 1;");
+
+        // Restoring cursor range preserves selection across secondary click
+        let target_sel = CCursorRange::two(CCursor::new(0), CCursor::new(6));
+        restore_cursor_range(&ctx, 15, target_sel);
+        assert_eq!(cursor_range(&ctx, 15), target_sel);
     }
 }

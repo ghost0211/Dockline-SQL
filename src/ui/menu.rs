@@ -9,6 +9,7 @@ use eframe::egui::*;
 #[cfg(windows)]
 use super::chrome;
 
+#[derive(Clone, Copy)]
 pub(super) enum View {
     Sidebar,
     AiPanel,
@@ -59,7 +60,10 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                 && matches!(i.results.get(&i.kind), Some(Load::Ready(_)))
         }
         Content::Monitor(m) => m.active_grid().is_some(),
-        Content::Console(_) | Content::Users(_) => false,
+        Content::Console(_)
+        | Content::Users(_)
+        | Content::SchemaDiff(_)
+        | Content::ErDiagram(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -254,6 +258,31 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                         item(
                             ui,
                             actions,
+                            tr("Quick open (tables, snippets, tabs)…"),
+                            "Ctrl+P",
+                            true,
+                            Action::OpenPalette(super::palette::PaletteMode::QuickOpen),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Command palette…"),
+                            "Ctrl+Shift+P",
+                            true,
+                            Action::OpenPalette(super::palette::PaletteMode::Commands),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Saved queries & snippets…"),
+                            "",
+                            true,
+                            Action::OpenSnippets,
+                        );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
                             if app.settings.sidebar {
                                 tr("Hide connections sidebar")
                             } else {
@@ -358,6 +387,21 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             can_run,
                             Action::Explain,
                         );
+                        if let Some(tab) = tab
+                            && query.is_some()
+                        {
+                            item(
+                                ui,
+                                actions,
+                                tr("Visual EXPLAIN (JSON)"),
+                                "",
+                                can_run,
+                                Action::VisualExplain {
+                                    tab: tab.id,
+                                    analyze: false,
+                                },
+                            );
+                        }
                         if let Some(profile) = tab.and_then(|t| t.profile.clone()) {
                             let can_stop = session.is_some_and(|s| {
                                 s.running.is_some()
@@ -400,6 +444,50 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             true,
                             Action::ConnectionForm,
                         );
+                        item(
+                            ui,
+                            actions,
+                            tr("Import / export saved connections…"),
+                            "",
+                            true,
+                            Action::OpenProfileTransfer,
+                        );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
+                            tr("Schema Diff & Migration…"),
+                            "",
+                            !app.sessions.is_empty(),
+                            Action::OpenSchemaDiff,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("SQL Backup & Large Script Runner…"),
+                            "",
+                            !app.sessions.is_empty(),
+                            Action::OpenBackupRestore,
+                        );
+                        if let Some(pid) = tab.and_then(|t| t.profile.clone()) {
+                            let er_schema = tab
+                                .and_then(|t| match &t.content {
+                                    Content::Query(q) => q.schema.clone(),
+                                    Content::Object(i) => Some(i.object.schema.clone()),
+                                    _ => None,
+                                })
+                                .or_else(|| session.and_then(|s| s.default_schema.clone()))
+                                .unwrap_or_default();
+                            item(
+                                ui,
+                                actions,
+                                tr("ER Diagram"),
+                                "",
+                                connected && !er_schema.is_empty(),
+                                Action::OpenErDiagram(pid, er_schema),
+                            );
+                        }
+                        ui.separator();
                         ui.menu_button(tr("Saved connections"), |ui| {
                             if app.profiles.is_empty() {
                                 ui.label(tr("No saved connections"));

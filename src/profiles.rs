@@ -75,6 +75,10 @@ pub struct SshConfig {
     pub port: u16,
     pub user: String,
     pub identity_file: Option<PathBuf>,
+    #[serde(default)]
+    pub proxy_jump: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_credential_id: Option<String>,
 }
 
 impl Default for SshConfig {
@@ -85,6 +89,8 @@ impl Default for SshConfig {
             port: 22,
             user: String::new(),
             identity_file: None,
+            proxy_jump: String::new(),
+            ssh_credential_id: None,
         }
     }
 }
@@ -276,9 +282,313 @@ pub fn forget_password(id: &str) -> Result<(), String> {
     }
 }
 
+pub fn export_profiles_redacted(profiles: &[Profile]) -> Result<String, String> {
+    let sanitized: Vec<Profile> = profiles
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.credential_id = None;
+            if let Some(ssh) = &mut p.ssh {
+                ssh.ssh_credential_id = None;
+            }
+            p
+        })
+        .collect();
+    serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())
+}
+
+pub fn import_profiles_from_file(path: &Path) -> Result<Vec<Profile>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("Could not read file: {e}"))?;
+    import_profiles_from_str(&raw)
+}
+
+pub fn import_profiles_from_str(raw: &str) -> Result<Vec<Profile>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let mut list: Vec<Profile> =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid Dockline JSON: {e}"))?;
+        for p in &mut list {
+            p.id = new_id();
+            p.credential_id = None;
+            if let Some(ssh) = &mut p.ssh {
+                ssh.ssh_credential_id = None;
+            }
+        }
+        return Ok(list);
+    }
+    if trimmed.starts_with('{') {
+        return parse_dbeaver_json(trimmed);
+    }
+    if trimmed.contains("db.mgmt.Connection") || trimmed.contains("<data grt_format") {
+        return parse_workbench_xml(trimmed);
+    }
+    if trimmed.contains("<Connections") && trimmed.contains("ConnectionName=") {
+        return parse_navicat_ncx(trimmed);
+    }
+    Err("Unrecognized connection export format. Supports Dockline JSON, DBeaver data-sources.json, MySQL Workbench connections.xml, and Navicat .ncx.".into())
+}
+
+fn parse_dbeaver_json(raw: &str) -> Result<Vec<Profile>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid DBeaver JSON: {e}"))?;
+    let Some(conns) = val.get("connections").and_then(|v| v.as_object()) else {
+        return Err("DBeaver file missing 'connections' object.".into());
+    };
+    let mut out = Vec::new();
+    for (_key, entry) in conns {
+        let provider = entry
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let driver = entry
+            .get("driver")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !provider.contains("mysql")
+            && !provider.contains("maria")
+            && !driver.contains("mysql")
+            && !driver.contains("maria")
+        {
+            continue;
+        }
+        let cfg = entry.get("configuration");
+        let host = cfg
+            .and_then(|c| c.get("host"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("127.0.0.1")
+            .to_owned();
+        let port = cfg
+            .and_then(|c| c.get("port"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(3306);
+        let user = cfg
+            .and_then(|c| c.get("user"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("root")
+            .to_owned();
+        let database = cfg
+            .and_then(|c| c.get("database"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{user} @ {host}"));
+        let folder = entry
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let mut profile = Profile {
+            id: new_id(),
+            name,
+            host,
+            port,
+            user,
+            database,
+            group: folder,
+            ..Profile::default()
+        };
+        if entry
+            .get("read-only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            profile.read_only = true;
+        }
+        out.push(profile);
+    }
+    if out.is_empty() {
+        return Err("No MySQL / MariaDB connections found in DBeaver JSON.".into());
+    }
+    Ok(out)
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(xml_unescape(&tag[start..start + end]))
+}
+
+fn parse_workbench_xml(raw: &str) -> Result<Vec<Profile>, String> {
+    let mut out = Vec::new();
+    let mut search = raw;
+    let marker = "struct-name=\"db.mgmt.Connection\"";
+    while let Some(pos) = search.find(marker) {
+        search = &search[pos + marker.len()..];
+        let end = search.find(marker).unwrap_or(search.len());
+        let block = &search[..end];
+        let extract_key = |k: &str| -> Option<String> {
+            let needle = format!("key=\"{k}\">");
+            let s = block.find(&needle)? + needle.len();
+            let e = block[s..].find("</value>")?;
+            Some(xml_unescape(block[s..s + e].trim()))
+        };
+        let host = extract_key("hostName").unwrap_or_default();
+        if host.is_empty() {
+            continue;
+        }
+        let port = extract_key("port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(3306);
+        let user = extract_key("userName").unwrap_or_else(|| "root".into());
+        let database = extract_key("schema").unwrap_or_default();
+        let name = extract_key("name")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{user} @ {host}"));
+        let ssh_host_raw = extract_key("sshHost").unwrap_or_default();
+        let ssh = if !ssh_host_raw.trim().is_empty() {
+            let (shost, sport) = match ssh_host_raw.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_owned(), p.parse().unwrap()),
+                _ => (ssh_host_raw, 22),
+            };
+            Some(SshConfig {
+                enabled: true,
+                host: shost,
+                port: sport,
+                user: extract_key("sshUserName").unwrap_or_else(|| "root".into()),
+                identity_file: extract_key("sshKeyFile")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from),
+                proxy_jump: String::new(),
+                ssh_credential_id: None,
+            })
+        } else {
+            None
+        };
+        out.push(Profile {
+            id: new_id(),
+            name,
+            host,
+            port,
+            user,
+            database,
+            ssh,
+            ..Profile::default()
+        });
+    }
+    if out.is_empty() {
+        return Err("No MySQL Workbench connections found in XML.".into());
+    }
+    Ok(out)
+}
+
+fn parse_navicat_ncx(raw: &str) -> Result<Vec<Profile>, String> {
+    let mut out = Vec::new();
+    let mut search = raw;
+    while let Some(pos) = search.find("<Connection ") {
+        search = &search[pos..];
+        let Some(end) = search.find('>') else {
+            break;
+        };
+        let tag = &search[..=end];
+        search = &search[end + 1..];
+        let conn_type = xml_attr(tag, "ConnType").unwrap_or_default();
+        if !conn_type.is_empty()
+            && !conn_type.eq_ignore_ascii_case("MYSQL")
+            && !conn_type.eq_ignore_ascii_case("MARIADB")
+        {
+            continue;
+        }
+        let host = xml_attr(tag, "Host").unwrap_or_default();
+        if host.is_empty() {
+            continue;
+        }
+        let port = xml_attr(tag, "Port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(3306);
+        let user = xml_attr(tag, "UserName").unwrap_or_else(|| "root".into());
+        let name = xml_attr(tag, "ConnectionName")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{user} @ {host}"));
+        let ssh = if xml_attr(tag, "SSH").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            let shost = xml_attr(tag, "SSH_Host").unwrap_or_default();
+            (!shost.is_empty()).then(|| SshConfig {
+                enabled: true,
+                host: shost,
+                port: xml_attr(tag, "SSH_Port")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(22),
+                user: xml_attr(tag, "SSH_UserName").unwrap_or_else(|| "root".into()),
+                identity_file: None,
+                proxy_jump: String::new(),
+                ssh_credential_id: None,
+            })
+        } else {
+            None
+        };
+        out.push(Profile {
+            id: new_id(),
+            name,
+            host,
+            port,
+            user,
+            ssh,
+            ..Profile::default()
+        });
+    }
+    if out.is_empty() {
+        return Err("No MySQL connections found in Navicat .ncx file.".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_workbench_dbeaver_navicat_and_exports_redacted_json() {
+        let p = Profile {
+            name: "Prod".into(),
+            credential_id: Some("secret-id".into()),
+            ..Profile::default()
+        };
+        let exported = export_profiles_redacted(&[p]).unwrap();
+        assert!(!exported.contains("secret-id"));
+        let reimported = import_profiles_from_str(&exported).unwrap();
+        assert_eq!(reimported.len(), 1);
+        assert_eq!(reimported[0].name, "Prod");
+        assert!(reimported[0].credential_id.is_none());
+
+        let dbeaver = r#"{"connections":{"mysql-1":{"provider":"mysql","driver":"mysql8","name":"Shop DB","folder":"Work","read-only":true,"configuration":{"host":"10.0.0.5","port":"3307","database":"shop","user":"readonly"}}}}"#;
+        let db_list = import_profiles_from_str(dbeaver).unwrap();
+        assert_eq!(db_list.len(), 1);
+        assert_eq!(db_list[0].host, "10.0.0.5");
+        assert_eq!(db_list[0].port, 3307);
+        assert!(db_list[0].read_only);
+        assert_eq!(db_list[0].group, "Work");
+
+        let wb = r#"<data grt_format="2.0"><value type="object" struct-name="db.mgmt.Connection"><value type="string" key="name">WB Local</value><value type="string" key="hostName">127.0.0.1</value><value type="int" key="port">3306</value><value type="string" key="userName">dev</value><value type="string" key="schema">app</value></value></data>"#;
+        let wb_list = import_profiles_from_str(wb).unwrap();
+        assert_eq!(wb_list.len(), 1);
+        assert_eq!(wb_list[0].name, "WB Local");
+        assert_eq!(wb_list[0].database, "app");
+
+        let ncx = r#"<Connections Ver="1.1"><Connection ConnectionName="Nav Prod" ConnType="MYSQL" Host="db.internal" Port="3306" UserName="ops" SSH="true" SSH_Host="bastion" SSH_Port="2222" SSH_UserName="jump" /></Connections>"#;
+        let ncx_list = import_profiles_from_str(ncx).unwrap();
+        assert_eq!(ncx_list.len(), 1);
+        assert_eq!(ncx_list[0].name, "Nav Prod");
+        assert_eq!(ncx_list[0].ssh.as_ref().unwrap().port, 2222);
+    }
 
     #[test]
     fn tls_modes_round_trip_with_legacy_profiles() {

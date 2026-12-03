@@ -394,6 +394,44 @@ impl App {
             self.ensure_ai_models(ctx, false);
         }
 
+        // Poll active read-only database probe if one was approved by the user
+        let mut probe_done: Option<(String, Option<u64>, Result<String, db::Failure>)> = None;
+        if let Some(rx) = &self.ai_panel.probe_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let sql = self.ai_panel.probe_sql.take().unwrap_or_default();
+                    let tab = self.ai_panel.probe_tab.take();
+                    self.ai_panel.probe_rx = None;
+                    probe_done = Some((sql, tab, res));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ai_panel.probe_rx = None;
+                    self.ai_panel.probe_sql = None;
+                    self.ai_panel.probe_tab = None;
+                    self.ai_panel.error =
+                        Some(tr("Read-only database probe ended unexpectedly.").into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((sql, tab, res)) = probe_done {
+            match res {
+                Ok(output) => {
+                    let follow_up = format!(
+                        "[Read-only probe executed]\n```sql\n{sql}\n```\n[Result]\n```\n{output}\n```\nPlease continue based on this live MySQL output."
+                    );
+                    self.start_ai_request(ctx, tab, follow_up, false);
+                }
+                Err(err) => {
+                    let msg_err = err.display_text();
+                    self.ai_panel.error = Some(msg!(
+                        "Read-only probe failed: {msg_err}",
+                        "只读探测执行失败：{msg_err}"
+                    ));
+                }
+            }
+        }
+
         let mut finished: Option<ai::AiEvent> = None;
         let mut inline_delta: Option<(u64, String)> = None;
         if let Some(job) = &mut self.ai_panel.active_job {
@@ -636,12 +674,19 @@ impl App {
                             *status = ai::ToolStatus::Done;
                         }
                     }
+                    let has_probe = !ai::extract_probe_blocks(&full_text).is_empty();
                     self.ai_panel.messages.push(ai::ChatMessage {
                         role: ai::ChatRole::Assistant,
                         text: full_text,
                         trace,
                         updated_file: applied_file,
                     });
+                    if has_probe {
+                        self.notice(
+                            tr("AI proposed a read-only database probe. Review and click Approve in the AI panel."),
+                            false,
+                        );
+                    }
                 }
             }
             ai::AiEvent::Error(err) => {
@@ -738,5 +783,119 @@ impl App {
         }
         self.active = tab_id;
         self.run_sql(sql, profile_id, tab_id);
+    }
+
+    pub(super) fn approve_ai_probe(&mut self, sql: String) {
+        let target_tab = self.ai_panel.target_tab_id(self);
+        let (profile_id, schema) = target_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| {
+                let s = match &t.content {
+                    Content::Query(q) => q.schema.clone(),
+                    _ => None,
+                };
+                (t.profile.clone(), s)
+            })
+            .unwrap_or_else(|| (self.preferred.clone(), None));
+        let Some(profile_id) = profile_id else {
+            self.ai_panel.error =
+                Some(tr("Select an online MySQL connection to run this probe.").into());
+            return;
+        };
+        let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some()) else {
+            self.ai_panel.error =
+                Some(tr("Connect to MySQL before running a read-only probe.").into());
+            return;
+        };
+        let effective_schema = schema.or_else(|| session.default_schema.clone());
+        match session
+            .workers
+            .run_read_only_probe_async(sql.clone(), effective_schema)
+        {
+            Ok(rx) => {
+                self.ai_panel.error = None;
+                self.ai_panel.probe_sql = Some(sql);
+                self.ai_panel.probe_tab = target_tab;
+                self.ai_panel.probe_rx = Some(rx);
+            }
+            Err(err) => {
+                self.ai_panel.error = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn start_nl_where_filter(&mut self, ctx: &Context, tab_id: u64, prompt: String) {
+        let (profile_id, object) = match self.tabs.iter().find(|t| t.id == tab_id) {
+            Some(Tab {
+                profile: Some(pid),
+                content: Content::Object(insp),
+                ..
+            }) => (pid.clone(), insp.object.clone()),
+            _ => return,
+        };
+        let cols_summary = self
+            .sessions
+            .get(&profile_id)
+            .and_then(|s| s.columns.get(&(object.schema.clone(), object.name.clone())))
+            .and_then(|load| match load {
+                Load::Ready(cols) => Some(
+                    cols.iter()
+                        .map(|c| {
+                            if c.comment.is_empty() {
+                                format!("`{}` {}", c.name, c.column_type)
+                            } else {
+                                format!("`{}` {} -- {}", c.name, c.column_type, c.comment)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let snapshot = ai::TabContextSnapshot {
+            tab_id,
+            tab_title: object.name.clone(),
+            backing_file: ai::draft_path(tab_id),
+            is_draft: true,
+            connection_name: self.get_profile(&profile_id).map(|p| p.name.clone()),
+            mysql_version: self
+                .sessions
+                .get(&profile_id)
+                .and_then(|s| s.info.as_ref())
+                .map(|i| i.version.clone()),
+            active_schema: Some(object.schema.clone()),
+            cursor_line: 1,
+            cursor_col: 1,
+            full_sql: String::new(),
+            selection: String::new(),
+            last_error: None,
+            schema_summary: format!(
+                "Table `{}`.`{}` columns: {cols_summary}",
+                object.schema, object.name
+            ),
+        };
+        let full_prompt = format!(
+            "Convert this filter description into a MySQL WHERE condition ONLY (do NOT include the word WHERE, SELECT, or semicolon) for table `{}`.`{}`:\n{}",
+            object.schema, object.name, prompt
+        );
+        let api_key = ai::load_api_key(&self.settings.ai);
+        let (rx, _cancel) = ai::start_request(
+            ctx.clone(),
+            self.settings.ai.clone(),
+            api_key,
+            snapshot,
+            Vec::new(),
+            full_prompt,
+            true,
+        );
+        if let Some(Tab {
+            content: Content::Object(insp),
+            ..
+        }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            insp.nl_filter_rx = Some(rx);
+            insp.nl_filter_error = None;
+        }
     }
 }

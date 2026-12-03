@@ -34,6 +34,9 @@ pub(super) struct AiPanelState {
     pub lock_tab: Option<u64>,
     pub pinned_tables: Vec<String>,
     pub active_job: Option<ActiveAiJob>,
+    pub probe_rx: Option<mpsc::Receiver<Result<String, db::Failure>>>,
+    pub probe_sql: Option<String>,
+    pub probe_tab: Option<u64>,
     pub error: Option<String>,
     pub last_sync_sig: u64,
     pub pending_sync_sig: Option<(u64, Instant)>,
@@ -75,6 +78,7 @@ impl AiPanelState {
 enum MdSegment {
     Prose(String),
     Sql(String),
+    Probe(String),
     Code { lang: String, body: String },
 }
 
@@ -108,7 +112,9 @@ fn split_markdown_blocks(input: &str) -> Vec<MdSegment> {
             }
             let cleaned = body.trim();
             if !cleaned.is_empty() {
-                if lang.is_empty() || lang == "sql" || lang == "mysql" {
+                if lang == "probe" || lang == "sql-probe" {
+                    segments.push(MdSegment::Probe(cleaned.to_owned()));
+                } else if lang.is_empty() || lang == "sql" || lang == "mysql" {
                     segments.push(MdSegment::Sql(cleaned.to_owned()));
                 } else {
                     segments.push(MdSegment::Code {
@@ -1050,6 +1056,29 @@ pub(super) fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     ctx.request_repaint_after(Duration::from_millis(200));
                                     render_streaming_message(ui, job);
                                 }
+                                if let Some(probe_sql) = &app.ai_panel.probe_sql {
+                                    ctx.request_repaint_after(Duration::from_millis(120));
+                                    ui.add_space(6.0);
+                                    frame(palette().surface, 10, 8)
+                                        .corner_radius(8)
+                                        .stroke(Stroke::new(1.0_f32, palette().accent))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    text(
+                                                        tr("Running read-only database probe…"),
+                                                        12.0,
+                                                        palette().accent,
+                                                    )
+                                                    .strong(),
+                                                );
+                                            });
+                                            ui.label(
+                                                text(probe_sql, 11.0, palette().muted).monospace(),
+                                            );
+                                        });
+                                }
                             }
 
                             if let Some(err) = &app.ai_panel.error {
@@ -1493,6 +1522,72 @@ fn render_message(
                                     target_has_sel,
                                     actions,
                                 );
+                            }
+                            MdSegment::Probe(sql) => {
+                                frame(palette().warn_bg, 8, 6)
+                                    .corner_radius(6)
+                                    .stroke(Stroke::new(1.0_f32, palette().warn))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            pill(
+                                                ui,
+                                                tr("READ-ONLY PROBE"),
+                                                palette().surface,
+                                                palette().warn,
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if button(
+                                                        ui,
+                                                        Some(Icon::Copy),
+                                                        "",
+                                                        ButtonKind::Ghost,
+                                                    )
+                                                    .on_hover_text(tr("Copy SQL"))
+                                                    .clicked()
+                                                    {
+                                                        ui.ctx().copy_text(sql.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&sql)
+                                                    .font(results_font_id(ui.ctx(), 11.5))
+                                                    .color(palette().ink),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                        ui.add_space(6.0);
+                                        if target_profile.is_some() {
+                                            if button(
+                                                ui,
+                                                Some(Icon::Play),
+                                                tr("Approve & run read-only probe"),
+                                                ButtonKind::Primary,
+                                            )
+                                            .on_hover_text(tr(
+                                                "Runs in a SET SESSION TRANSACTION READ ONLY connection (max 20 rows) and sends the result back to AI.",
+                                            ))
+                                            .clicked()
+                                            {
+                                                actions.push(Action::AiApproveProbe {
+                                                    sql: sql.clone(),
+                                                });
+                                            }
+                                        } else {
+                                            ui.label(text(
+                                                tr("Connect a tab to MySQL to run this probe."),
+                                                11.0,
+                                                palette().muted,
+                                            ));
+                                        }
+                                    });
                             }
                             MdSegment::Code { lang, body } => {
                                 frame(palette().canvas, 8, 6)

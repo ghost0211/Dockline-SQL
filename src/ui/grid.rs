@@ -19,6 +19,50 @@ pub(super) struct GridPaging {
     pub server_paged: bool,
 }
 
+#[derive(Default)]
+pub(super) struct GridExtras<'a> {
+    pub masking: Option<(&'a crate::preferences::MaskingSettings, bool)>,
+    pub foreign_keys: &'a [db::TableForeignKeyDef],
+    pub fk_profile: Option<&'a str>,
+}
+
+fn find_fk_for_column<'a>(
+    fks: &'a [db::TableForeignKeyDef],
+    col_name: &str,
+) -> Option<(&'a db::TableForeignKeyDef, usize)> {
+    for fk in fks {
+        if let Some(pos) = fk
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(col_name))
+            && pos < fk.referenced_columns.len()
+        {
+            return Some((fk, pos));
+        }
+    }
+    None
+}
+
+fn display_cell_text(
+    grid: &db::Grid,
+    scol: usize,
+    value: &db::Cell,
+    masking: Option<(&crate::preferences::MaskingSettings, bool)>,
+) -> (String, bool) {
+    if let Some((cfg, active)) = masking
+        && active
+        && !matches!(value, db::Cell::Null)
+        && let Some(col_name) = grid.columns.get(scol)
+        && cfg.matches_column(col_name)
+    {
+        return (
+            crate::preferences::MaskingSettings::mask_value(col_name, value.text()),
+            true,
+        );
+    }
+    (value.text().to_owned(), false)
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Cell {
     row: usize,
@@ -744,10 +788,17 @@ pub(crate) fn sql_literal_typed(
     }
 }
 
-fn inspect(grid: &db::Grid, selection: &Selection, cell: Cell, actions: &mut Vec<Action>) {
+fn inspect(
+    grid: &db::Grid,
+    selection: &Selection,
+    cell: Cell,
+    masking: Option<(&crate::preferences::MaskingSettings, bool)>,
+    actions: &mut Vec<Action>,
+) {
     if let Some(value) = selection.cell_ref(grid, cell.row, cell.col) {
         let orig_row = selection.source_row(cell.row).unwrap_or(cell.row);
         let scol = selection.source_col(cell.col);
+        let (shown, _) = display_cell_text(grid, scol, value, masking);
         actions.push(Action::Cell(
             msg!(
                 "{} · Row {}",
@@ -755,7 +806,7 @@ fn inspect(grid: &db::Grid, selection: &Selection, cell: Cell, actions: &mut Vec
                 grid.columns[scol],
                 orig_row + 1
             ),
-            value.text().into(),
+            shown,
         ));
     }
 }
@@ -768,6 +819,7 @@ fn handle_input(
     grid: &db::Grid,
     visible_rows: usize,
     selection: &mut Selection,
+    extras: &GridExtras<'_>,
     actions: &mut Vec<Action>,
     headers: bool,
     editable: bool,
@@ -818,9 +870,33 @@ fn handle_input(
         && let Some(cell) = cell
     {
         response.request_focus();
-        selection.click(cell, modifiers);
-        if response.double_clicked_by(primary) && !modifiers.shift && !modifiers.ctrl {
-            inspect(grid, selection, cell, actions);
+        let mut jumped_fk = false;
+        if modifiers.ctrl
+            && !modifiers.shift
+            && let Some(pid) = extras.fk_profile
+            && !extras.foreign_keys.is_empty()
+        {
+            let scol = selection.source_col(cell.col);
+            if let Some(col_name) = grid.columns.get(scol)
+                && let Some((fk, idx)) = find_fk_for_column(extras.foreign_keys, col_name)
+                && let Some(val) = selection.cell_ref(grid, cell.row, cell.col)
+                && !matches!(val, db::Cell::Null)
+            {
+                actions.push(Action::JumpForeignKey {
+                    profile: pid.to_owned(),
+                    schema: fk.referenced_schema.clone(),
+                    table: fk.referenced_table.clone(),
+                    column: fk.referenced_columns[idx].clone(),
+                    value: val.text().to_owned(),
+                });
+                jumped_fk = true;
+            }
+        }
+        if !jumped_fk {
+            selection.click(cell, modifiers);
+            if response.double_clicked_by(primary) && !modifiers.shift && !modifiers.ctrl {
+                inspect(grid, selection, cell, extras.masking, actions);
+            }
         }
     }
 
@@ -882,8 +958,64 @@ fn handle_input(
         ui.separator();
         if ui.button(tr("Inspect cell")).clicked() {
             if let Some(cell) = selection.context_cell.or(selection.cursor) {
-                inspect(grid, selection, cell, actions);
+                inspect(grid, selection, cell, extras.masking, actions);
             }
+            ui.close();
+        }
+        // Foreign-key jump to parent row
+        if let Some(pid) = extras.fk_profile
+            && !extras.foreign_keys.is_empty()
+            && let Some(cell) = selection.context_cell.or(selection.cursor)
+        {
+            let scol = selection.source_col(cell.col);
+            if let Some(col_name) = grid.columns.get(scol)
+                && let Some((fk, idx)) = find_fk_for_column(extras.foreign_keys, col_name)
+                && let Some(val) = selection.cell_ref(grid, cell.row, cell.col)
+                && !matches!(val, db::Cell::Null)
+            {
+                let target_col = &fk.referenced_columns[idx];
+                let label = msg!(
+                    "Jump to {}.{} = {}",
+                    "跳转到 {}.{} = {}",
+                    fk.referenced_table,
+                    target_col,
+                    val.text()
+                );
+                if ui.button(label).clicked() {
+                    actions.push(Action::JumpForeignKey {
+                        profile: pid.to_owned(),
+                        schema: fk.referenced_schema.clone(),
+                        table: fk.referenced_table.clone(),
+                        column: target_col.clone(),
+                        value: val.text().to_owned(),
+                    });
+                    ui.close();
+                }
+            }
+        }
+        // Compare 2 selected rows side-by-side
+        let sel_rows = selection.selected_source_rows(visible_rows);
+        if sel_rows.len() == 2 && ui.button(tr("Compare 2 selected rows")).clicked() {
+            let r1 = sel_rows[0];
+            let r2 = sel_rows[1];
+            let fmt_row = |r: usize| -> Vec<String> {
+                grid.rows
+                    .get(r)
+                    .map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .map(|(c, cell)| display_cell_text(grid, c, cell, extras.masking).0)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            actions.push(Action::CompareRows {
+                columns: grid.columns.clone(),
+                left_label: msg!("Row {}", "第 {} 行", r1 + 1),
+                right_label: msg!("Row {}", "第 {} 行", r2 + 1),
+                left: fmt_row(r1),
+                right: fmt_row(r2),
+            });
             ui.close();
         }
         if editable {
@@ -986,7 +1118,7 @@ fn handle_input(
         } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
             && let Some(cell) = selection.cursor
         {
-            inspect(grid, selection, cell, actions);
+            inspect(grid, selection, cell, extras.masking, actions);
         }
     }
 }
@@ -1073,6 +1205,7 @@ pub(super) fn row_summary(grid: &db::Grid) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) fn show(
     ui: &mut Ui,
     id: impl std::hash::Hash,
@@ -1087,6 +1220,7 @@ pub(super) fn show(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_with_edits(
     ui: &mut Ui,
@@ -1096,6 +1230,33 @@ pub(super) fn show_with_edits(
     paging: GridPaging,
     edits: Option<&TableEdits>,
     editable: bool,
+    actions: &mut Vec<Action>,
+    settings: &Results,
+) {
+    show_full(
+        ui,
+        id,
+        grid,
+        selection,
+        paging,
+        edits,
+        editable,
+        &GridExtras::default(),
+        actions,
+        settings,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_full(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    grid: &db::Grid,
+    selection: &mut Selection,
+    paging: GridPaging,
+    edits: Option<&TableEdits>,
+    editable: bool,
+    extras: &GridExtras<'_>,
     actions: &mut Vec<Action>,
     settings: &Results,
 ) {
@@ -1183,6 +1344,7 @@ pub(super) fn show_with_edits(
                 grid,
                 visible_rows,
                 selection,
+                extras,
                 actions,
                 settings.copy_headers,
                 editable,
@@ -1360,13 +1522,19 @@ pub(super) fn show_with_edits(
                             NullStyle::Empty => {}
                         }
                     } else {
-                        let first_line =
-                            value.text().split(['\n', '\r']).next().unwrap_or_default();
+                        let (display_raw, is_masked) =
+                            display_cell_text(grid, scol, value, extras.masking);
+                        let is_fk_cell = extras.fk_profile.is_some()
+                            && !extras.foreign_keys.is_empty()
+                            && grid.columns.get(scol).is_some_and(|c| {
+                                find_fk_for_column(extras.foreign_keys, c).is_some()
+                            });
+                        let first_line = display_raw.split(['\n', '\r']).next().unwrap_or_default();
                         let mut chars = first_line.chars();
                         let mut label: String = chars.by_ref().take(64).collect();
                         if (chars.next().is_some()
-                            || first_line.len() < value.text().len()
-                            || matches!(value, db::Cell::Truncated(_)))
+                            || first_line.len() < display_raw.len()
+                            || (!is_masked && matches!(value, db::Cell::Truncated(_))))
                             && !label.ends_with('…')
                         {
                             label.push('…');
@@ -1382,12 +1550,22 @@ pub(super) fn show_with_edits(
                                 Align2::LEFT_CENTER,
                             )
                         };
+                        let text_color = if is_masked {
+                            palette().warn
+                        } else if is_fk_cell
+                            && hovered == Some(cell)
+                            && ui.input(|i| i.modifiers.ctrl)
+                        {
+                            palette().accent
+                        } else {
+                            palette().ink
+                        };
                         p.with_clip_rect(cell_clip).text(
                             pos,
                             align,
                             label,
                             results_font_id(ui.ctx(), font),
-                            palette().ink,
+                            text_color,
                         );
                     }
                 }

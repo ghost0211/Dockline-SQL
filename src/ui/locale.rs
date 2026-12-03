@@ -1432,6 +1432,247 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "Cannot match a truncated primary key value safely." => "无法安全匹配被截断的主键值。",
         "Edited column is no longer present in the result set." => "被编辑的列已不在当前结果集中。",
+        "Cut  ·  Ctrl+X" => "剪切  ·  Ctrl+X",
+        "Copy  ·  Ctrl+C" => "复制  ·  Ctrl+C",
+        "Paste  ·  Ctrl+V" => "粘贴  ·  Ctrl+V",
+        "Delete" => "删除",
+        "Select all  ·  Ctrl+A" => "全选  ·  Ctrl+A",
+        "Undo  ·  Ctrl+Z" => "撤销  ·  Ctrl+Z",
+        "Redo  ·  Ctrl+Y" => "重做  ·  Ctrl+Y",
+        "Run selected SQL  ·  Ctrl+Enter" => "执行选中 SQL  ·  Ctrl+Enter",
+        "Ask AI  ·  Ctrl+K" => "询问 AI  ·  Ctrl+K",
+        "Visual EXPLAIN (JSON)" => "可视化执行计划 (EXPLAIN JSON)",
+        "Save as snippet…" => "保存为代码片段…",
+        "Online" => "在线",
+        "Offline" => "离线",
+        "In transaction" => "事务中",
+        "Quick open (tables, snippets, tabs)…" => "全局快速跳转（表、片段、标签页）…",
+        "Quick open (tables, snippets, tabs)" => "全局快速跳转（表、片段、标签页）",
+        "Command palette…" => "命令面板…",
+        "Command palette" => "命令面板",
+        "Saved queries & snippets…" => "收藏查询与 SQL 片段…",
+        "Saved queries & snippets" => "收藏查询与 SQL 片段",
+        "Templates & parameterized SQL" => "SQL 模板与参数化查询",
+        "Schema diff & migration…" => "结构对比与迁移 SQL…",
+        "Schema Diff & Migration…" => "结构对比与迁移 SQL…",
+        "Schema Diff & Migration" => "库表结构对比与迁移 SQL",
+        "Schema Diff" => "结构对比",
+        "Compare two schemas and generate ALTER SQL" => "对比两个库表结构并自动生成 ALTER 迁移脚本",
+        "SQL backup & large script restore…" => "SQL 备份导出与大脚本执行…",
+        "SQL Backup & Large Script Runner…" => "SQL 备份导出与大脚本执行…",
+        "SQL Backup & Large Script Runner" => "SQL 备份导出与大脚本执行器",
+        "Dump schema/tables or stream big .sql files" => {
+            "导出整库/多表 SQL 备份或流式执行大体积 .sql 脚本"
+        }
+        "Interactive table relationship canvas" => "交互式表关系图画布（支持拖拽、缩放与导出）",
+        "Import Excel / CSV…" => "导入 Excel / CSV…",
+        "Import / export saved connections…" => "导入 / 导出已保存的连接…",
+        "Import / Export Saved Connections" => "导入 / 导出已保存的连接",
+        "Import connections from Dockline JSON, DBeaver (data-sources.json), MySQL Workbench (connections.xml), or Navicat (.ncx). Exported JSON never includes passwords or credential IDs." => {
+            "支持从 Dockline JSON、DBeaver (data-sources.json)、MySQL Workbench (connections.xml) 或 Navicat (.ncx) 导入连接；导出的 JSON 绝不包含密码与凭据 ID。"
+        }
+        "Import connections…" => "导入连接文件…",
+        "Connection files" => "连接配置文件",
+        "Export redacted JSON…" => "导出脱敏 JSON…",
+        "Add MySQL server" => "添加新的 MySQL 服务器连接",
+        "Switch to open tab" => "切换到已打开的标签页",
+        "Search tables, views, routines, snippets, tabs, or commands…" => {
+            "搜索数据表、视图、存储过程、片段、标签页或命令…"
+        }
+        "Type a command to execute…" => "输入要执行的命令名称…",
+        "Commands" => "命令",
+        "No matching items" => "没有匹配项",
+        "Tab" => "标签",
+        "Connection" => "连接",
+        "New" => "新建",
+        "Load starter templates" => "载入常用模板",
+        "Title" => "标题",
+        "Folder" => "分类文件夹",
+        "Tags" => "标签",
+        "Description" => "说明",
+        "Also expose as SQL editor autocomplete snippet" => "同时作为 SQL 编辑器自动补全代码片段",
+        "Tip: use :param_name or ${table_name} placeholders for runtime parameter prompts." => {
+            "提示：使用 :param_name 或 ${table_name} 占位符可在执行/插入前弹窗填参。"
+        }
+        "Title and SQL are required." => "标题和 SQL 内容不能为空。",
+        "Filter by title, folder, tag, or SQL…" => "按标题、分类、标签或 SQL 搜索…",
+        "No saved queries yet. Click 'New' or right-click selected SQL in the editor to save." => {
+            "尚未保存任何查询。点击右上角「新建」，或在编辑器右键选中 SQL 保存为片段。"
+        }
+        "Enter values for the named SQL parameters." => "请填写 SQL 命名参数的运行值：",
+        "Auto quote" => "自动引号",
+        "Run query" => "执行查询",
+        "Insert into editor" => "插入编辑器",
+        "Plan" => "执行计划",
+        "Visual EXPLAIN (FORMAT=JSON & ANALYZE) with AI optimization" => {
+            "可视化执行计划（EXPLAIN JSON / ANALYZE），支持一键交给 AI 优化"
+        }
+        "EXPLAIN JSON" => "EXPLAIN JSON",
+        "EXPLAIN ANALYZE" => "EXPLAIN ANALYZE",
+        "Executes the SELECT query on MySQL to measure actual runtime and row counts" => {
+            "实际在 MySQL 上执行该 SELECT 语句，测量真实耗时与扫描行数"
+        }
+        "Raw output" => "原始输出",
+        "Optimize with AI" => "一键 AI 优化",
+        "Analyzing execution plan…" => "正在分析执行计划…",
+        "EXPLAIN request ended unexpectedly." => "EXPLAIN 请求意外中断。",
+        "Click 'EXPLAIN JSON' or 'EXPLAIN ANALYZE' (or press Ctrl+E) to inspect the visual execution plan." => {
+            "点击上方「EXPLAIN JSON」或「EXPLAIN ANALYZE」查看可视化执行计划树与性能热点。"
+        }
+        "Detected performance hotspots" => "检测到潜在性能热点",
+        "Source" => "源库",
+        "Target" => "目标库",
+        "Compare schemas" => "开始对比",
+        "Ignore DEFINER" => "忽略 DEFINER",
+        "Ignore AUTO_INCREMENT" => "忽略 AUTO_INCREMENT",
+        "Ignore comments" => "忽略表/列注释",
+        "Include DROP statements" => "包含 DROP 删除语句",
+        "Open migration SQL in tab" => "在新标签打开迁移 SQL",
+        "Loading source and target schema snapshots…" => "正在读取源库与目标库结构快照…",
+        "Pick two connected schemas above and click Compare schemas to generate ALTER / CREATE migration SQL." => {
+            "在上方选择两个已连接的数据库并点击「开始对比」，自动生成 ALTER / CREATE 迁移脚本。"
+        }
+        "Schemas are identical" => "两侧数据库结构一致",
+        "No structural differences were found under the active diff options." => {
+            "在当前对比选项下未发现任何结构差异。"
+        }
+        "Filter differences…" => "筛选差异对象…",
+        "Generated migration SQL" => "生成的迁移 SQL",
+        "Source snapshot channel closed." => "源库快照通道意外关闭。",
+        "Target snapshot channel closed." => "目标库快照通道意外关闭。",
+        "Export database / tables" => "导出库 / 多表 SQL 备份",
+        "Run large SQL script" => "流式执行大 SQL 脚本",
+        "Run large SQL script…" => "流式执行大 SQL 脚本…",
+        "Backup schema (.sql)…" => "备份此数据库 (.sql)…",
+        "Select all" => "全选",
+        "Expand Tables in the sidebar or click Refresh if table list is not yet loaded." => {
+            "正在加载数据表列表，如未显示可在侧栏展开该库的数据表节点。"
+        }
+        "Structure (DDL)" => "表结构 (DDL)",
+        "Data (INSERT)" => "表数据 (INSERT)",
+        "DROP IF EXISTS" => "包含 DROP IF EXISTS",
+        "Disable FK checks" => "关闭外键检查",
+        "Procedures & Functions" => "存储过程与函数",
+        "Backup cancelled." => "备份导出已取消。",
+        "Read-only connection: SQL script restore is disabled." => {
+            "只读连接：已禁止执行 SQL 恢复脚本。"
+        }
+        "WARNING: Target is a PRODUCTION connection. Verify the SQL script carefully before running." => {
+            "警告：目标为生产环境连接，执行大脚本前请仔细核对 SQL 内容。"
+        }
+        "Choose .sql file…" => "选择 .sql 文件…",
+        "Streams large .sql dump files directly to MySQL without loading into memory." => {
+            "按流式分块直接向 MySQL 执行大体积 .sql 备份文件，无需整文件载入内存。"
+        }
+        "Wrap in transaction (for pure DML scripts)" => "事务包裹（适用于纯 DML 脚本）",
+        "Continue on statement errors" => "遇单条报错继续执行",
+        "Export SQL…" => "导出 SQL 备份…",
+        "Execute script" => "开始执行脚本",
+        "ER Diagram" => "ER 关系图",
+        "Locate table…" => "搜索定位表…",
+        "Inferred *_id relations" => "推断 *_id 逻辑外键",
+        "Auto layout" => "自动排布",
+        "Copy Mermaid" => "复制 Mermaid",
+        "Copied Mermaid erDiagram to clipboard." => "已复制 Mermaid erDiagram 代码到剪贴板。",
+        "Export SVG" => "导出 SVG",
+        "Loading schema tables and foreign keys…" => "正在加载数据表字段与外键关系…",
+        "ER metadata load stopped unexpectedly." => "ER 元数据加载意外中断。",
+        "No tables in this schema" => "该数据库下暂无数据表",
+        "Create tables first to visualize relationships." => "请先创建数据表再生成 ER 关系图。",
+        "Connect to MySQL to open the ER diagram." => "请先连接 MySQL 再打开 ER 关系图。",
+        "Shared" => "共享会话",
+        "Dedicated…" => "独立会话连接中…",
+        "This tab has its own independent MySQL connection & transaction state. Click to return to shared session." => {
+            "当前标签页使用独立 MySQL 连接与独立事务状态，不阻塞其他标签页。点击切回共享会话。"
+        }
+        "Click to open an independent dedicated MySQL connection for this tab so queries/transactions do not block other tabs." => {
+            "点击为当前标签页开启独立 MySQL 会话，长查询和事务不会阻塞同连接上的其他标签页。"
+        }
+        "Commit or roll back the open transaction on this dedicated session before closing it." => {
+            "当前独立会话存在未提交事务，请先提交或回滚后再关闭独立会话。"
+        }
+        "Switched tab back to shared connection session." => "该标签页已切回共享连接会话。",
+        "Connect to MySQL before opening a dedicated session." => "请先连接 MySQL 再开启独立会话。",
+        "Opening dedicated MySQL session for this tab…" => "正在为该标签页建立独立 MySQL 会话…",
+        "The dedicated session ended. Re-enable or run on the shared session." => {
+            "该标签页的独立会话已断开，请重新开启或切回共享会话执行。"
+        }
+        "Running on dedicated session…" => "正在独立会话上执行查询…",
+        "Chart" => "图表",
+        "Bar chart" => "柱状图",
+        "Line chart" => "折线图",
+        "Pie chart" => "饼图",
+        "X / Label" => "X 轴 / 标签列",
+        "Y / Value" => "Y 轴 / 数值列",
+        "Max items" => "最大点数",
+        "No data to visualize." => "暂无可供可视化的数据。",
+        "No tabular result to chart" => "当前无可供绘图的表格结果",
+        "Run a SELECT query with numeric columns to visualize Bar, Line, or Pie charts." => {
+            "执行包含数值列的 SELECT 查询即可切换为柱状图、折线图或饼图。"
+        }
+        "Diff" => "对比",
+        "Compare this result grid against the pinned baseline" => {
+            "将当前结果集与已固定的基准结果逐行对比"
+        }
+        "Pin this result grid as diff baseline" => "将当前结果集固定为对比基准",
+        "Pin a result set as baseline first, then compare with another result." => {
+            "请先点击图钉图标固定一份基准结果集，再与其他结果集进行对比。"
+        }
+        "Compare 2 selected rows" => "对比选中的 2 行",
+        "Row comparison" => "双行字段差异对比",
+        "Result set comparison" => "结果集差异对比",
+        "Masked" => "已脱敏",
+        "Unmasked" => "已显明文",
+        "Sensitive column masking active on this connection. Click to toggle temporary reveal for this tab." => {
+            "当前连接已启用敏感列自动脱敏保护。点击可临时切换当前标签页的明文显示。"
+        }
+        "Toggle sensitive column masking for this tab" => "切换当前标签页的敏感列脱敏显示",
+        "Sensitive data masking" => "敏感数据脱敏保护",
+        "Mask sensitive columns in result grids" => "在查询结果网格中自动脱敏敏感字段",
+        "Automatically obscure matching column names (phone, email, password, token, id_card, etc.)" => {
+            "自动遮蔽命中敏感关键词的列值（如手机号、邮箱、密码、Token、身份证号等）"
+        }
+        "Apply on Production and read-only connections only" => "仅对生产环境与只读连接生效",
+        "Leave Development / default connections unmasked while protecting Production and Read-only tabs" => {
+            "开发环境与默认连接保持原样，重点保护生产环境与只读连接的数据展示"
+        }
+        "Sensitive column keywords" => "敏感字段匹配关键词",
+        "Comma-separated case-insensitive substrings" => "英文逗号分隔，不区分大小写的列名子串",
+        "ProxyJump (-J)" => "多跳跳板机 (-J)",
+        "Optional: user@bastion1,user@bastion2:2222" => "选填：user@jump1,user@jump2:2222",
+        "SSH password / passphrase" => "SSH 密码 / 私钥口令",
+        "Optional (uses OpenSSH SSH_ASKPASS)" => {
+            "选填（通过 OpenSSH SSH_ASKPASS 安全传入，不落盘）"
+        }
+        "Allow user-approved read-only SQL probes" => "允许 AI 发起需人工确认的只读探测查询",
+        "Let AI propose read-only EXPLAIN / SHOW / sample SELECT queries (max 20 rows) that run only after your explicit click" => {
+            "允许 AI 在需要核实索引、表结构或样本数据时提出只读探测语句（最多 20 行），每次均需您点击确认后在只读事务中执行"
+        }
+        "READ-ONLY PROBE" => "只读探测请求",
+        "Approve & run read-only probe" => "批准并执行只读探测",
+        "Runs in a SET SESSION TRANSACTION READ ONLY connection (max 20 rows) and sends the result back to AI." => {
+            "将在 SET SESSION TRANSACTION READ ONLY 独立连接中执行（最多返回 20 行），并将结果自动回传给 AI 继续分析。"
+        }
+        "Connect a tab to MySQL to run this probe." => {
+            "请先为活动标签绑定在线 MySQL 连接再执行探测。"
+        }
+        "Running read-only database probe…" => "正在执行只读数据库探测…",
+        "Read-only database probe ended unexpectedly." => "只读数据库探测意外中断。",
+        "Select an online MySQL connection to run this probe." => "请先选择一个在线 MySQL 连接。",
+        "Connect to MySQL before running a read-only probe." => "请先连接 MySQL 再执行只读探测。",
+        "AI filter" => "AI 筛选",
+        "Describe a filter in natural language to generate a SQL WHERE condition" => {
+            "用自然语言描述筛选需求，由 AI 自动生成 MySQL WHERE 条件"
+        }
+        "e.g. orders from last 7 days with status paid and amount > 100" => {
+            "例如：最近 7 天已支付且金额大于 100 的订单"
+        }
+        "Generate WHERE" => "生成 WHERE",
+        "AI filter request stopped." => "AI 筛选生成意外中断。",
+        "Connect to MySQL before running EXPLAIN." => "请先连接 MySQL 再分析执行计划。",
+        "AI proposed a read-only database probe. Review and click Approve in the AI panel." => {
+            "AI 提出了一条只读探测查询，请在右侧 AI 面板审核并点击批准执行。"
+        }
         _ => text,
     }
 }
