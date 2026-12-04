@@ -177,6 +177,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Filter loaded objects" => "筛选已加载的对象",
         "Filter query history…" => "筛选查询历史…",
         "Filter rows…" => "筛选结果行…",
+        "Find" => "查找",
         "Find & replace (Ctrl+F / Ctrl+H)" => "查找与替换 (Ctrl+F / Ctrl+H)",
         "Find / Replace" => "查找 / 替换",
         "Find…" => "查找…",
@@ -663,6 +664,10 @@ pub(super) fn tr(text: &str) -> &str {
         "Highlight matching parentheses" => "高亮匹配括号",
         "Outline matching () pairs next to the cursor" => {
             "光标位于括号旁时自动框选成对匹配的圆括号"
+        }
+        "Highlight matching identifiers" => "同步高亮相同标识符与变量",
+        "Highlight other occurrences of the selected parameter, variable, or identifier" => {
+            "选中或定位到参数、变量或标识符时，同步高亮例程或 SQL 中的其他相同项"
         }
         "Trim trailing whitespace on save" => "保存 SQL 时清理行尾空格",
         "Strip trailing spaces and tabs from each line when saving SQL files" => {

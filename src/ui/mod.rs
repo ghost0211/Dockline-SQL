@@ -225,6 +225,8 @@ struct Inspector {
     nl_filter_prompt: String,
     nl_filter_rx: Option<mpsc::Receiver<ai::AiEvent>>,
     nl_filter_error: Option<String>,
+    definition_find: editor::FindBar,
+    definition_scroll_to_caret: bool,
 }
 
 enum Content {
@@ -1605,6 +1607,19 @@ impl App {
             })
     }
 
+    fn active_object(&mut self) -> Option<&mut Inspector> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.id == self.active)
+            .and_then(|tab| {
+                if let Content::Object(inspector) = &mut tab.content {
+                    Some(inspector)
+                } else {
+                    None
+                }
+            })
+    }
+
     fn notice(&mut self, message: impl Into<String>, error: bool) {
         self.notice = Some((message.into(), error));
     }
@@ -2225,6 +2240,8 @@ impl App {
                 nl_filter_prompt: String::new(),
                 nl_filter_rx: None,
                 nl_filter_error: None,
+                definition_find: editor::FindBar::default(),
+                definition_scroll_to_caret: false,
             }),
         });
         self.active = id;
@@ -3133,6 +3150,19 @@ impl App {
                     editor::with_active_pane(tab, query, |ed_tab, q| {
                         editor::open_find(ctx, ed_tab, q, false);
                     });
+                } else if let Some(inspector) = self.active_object()
+                    && inspector.kind == db::Inspection::Definition
+                {
+                    let sql = inspector
+                        .results
+                        .get(&db::Inspection::Definition)
+                        .and_then(|load| match load {
+                            Load::Ready(grid) => inspector.object.kind.definition(grid),
+                            _ => None,
+                        })
+                        .map(|cell| cell.text().to_owned())
+                        .unwrap_or_default();
+                    editor::open_definition_find(ctx, tab, &sql, &mut inspector.definition_find);
                 }
             }
             Action::Replace => {

@@ -221,6 +221,7 @@ pub struct Editor {
     pub format: SqlFormat,
     pub highlight_active_line: bool,
     pub highlight_matching_brackets: bool,
+    pub highlight_occurrences: bool,
     pub auto_close_pairs: bool,
     pub trim_trailing_whitespace_on_save: bool,
 }
@@ -243,6 +244,7 @@ impl Default for Editor {
             format: SqlFormat::default(),
             highlight_active_line: true,
             highlight_matching_brackets: true,
+            highlight_occurrences: true,
             auto_close_pairs: true,
             trim_trailing_whitespace_on_save: false,
         }

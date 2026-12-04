@@ -3021,15 +3021,28 @@ fn inspector_view(
                 if inspector.kind == db::Inspection::Definition
                     && let Some(Load::Ready(grid)) = inspector.results.get(&inspector.kind)
                     && let Some(definition) = object.kind.definition(grid)
-                    && button(
+                {
+                    if button(
                         ui,
                         Some(Icon::Copy),
                         tr("Copy definition"),
                         ButtonKind::Outline,
                     )
                     .clicked()
-                {
-                    ui.ctx().copy_text(definition.text().to_owned());
+                    {
+                        ui.ctx().copy_text(definition.text().to_owned());
+                    }
+                    if button(ui, Some(Icon::Search), tr("Find"), ButtonKind::Ghost)
+                        .on_hover_text("Ctrl+F")
+                        .clicked()
+                    {
+                        editor::open_definition_find(
+                            ui.ctx(),
+                            tab,
+                            definition.text(),
+                            &mut inspector.definition_find,
+                        );
+                    }
                 }
                 let has_staged_edits = !inspector.edits.is_empty();
                 let refresh_enabled =
@@ -3347,6 +3360,8 @@ fn inspector_view(
                     tab,
                     definition.text(),
                     Some(object.schema.as_str()),
+                    &mut inspector.definition_find,
+                    &mut inspector.definition_scroll_to_caret,
                     actions,
                     &settings.editor,
                 );

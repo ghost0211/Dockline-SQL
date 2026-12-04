@@ -39,7 +39,6 @@ fn syntax_worker() -> &'static mpsc::Sender<CheckJob> {
 }
 
 const TOP: f32 = 14.0;
-const ROUTINE_KEYWORDS: &str = "DEFINER COMMENT DETERMINISTIC NO SQL READS MODIFIES CONTAINS SECURITY INVOKER WHILE DO LOOP REPEAT UNTIL LEAVE ITERATE HANDLER CONDITION CONTINUE EXIT CURSOR OPEN FETCH CLOSE SIGNAL RESIGNAL SQLSTATE DELIMITER SCHEDULE ENABLE DISABLE COMPLETION";
 
 struct Menu {
     choices: Vec<Choice>,
@@ -1516,6 +1515,8 @@ pub fn show(
     let secondary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
     let preserved_selection = if !focused && query.assist.context_menu_open {
         query.assist.context_selection
+    } else if !focused && query.assist.find.open {
+        TextEdit::load_state(&ctx, id(tab)).and_then(|s| s.cursor.char_range())
     } else {
         None
     };
@@ -1954,25 +1955,231 @@ pub fn show(
     }
 }
 
+fn definition_editor_id(tab: u64) -> Id {
+    Id::new(("definition", tab))
+}
+
+pub(super) fn open_definition_find(ctx: &Context, tab: u64, sql: &str, find: &mut FindBar) {
+    let editor_id = definition_editor_id(tab);
+    let chars = TextEdit::load_state(ctx, editor_id)
+        .and_then(|s| s.cursor.char_range())
+        .unwrap_or_default()
+        .as_sorted_char_range();
+    if !chars.is_empty() && chars.end - chars.start <= 120 {
+        let selected = &sql[sql::byte_at_char(sql, chars.start)..sql::byte_at_char(sql, chars.end)];
+        if !selected.contains('\n') {
+            find.term = selected.to_owned();
+        }
+    }
+    find.open = true;
+    find.show_replace = false;
+    find.focus_find = true;
+}
+
+fn find_step_readonly(
+    ctx: &Context,
+    editor_id: Id,
+    sql: &str,
+    find: &mut FindBar,
+    scroll_to_caret: &mut bool,
+    forward: bool,
+) -> bool {
+    let matches = find.matches(0, sql);
+    if matches.is_empty() {
+        return false;
+    }
+    let chars = TextEdit::load_state(ctx, editor_id)
+        .and_then(|s| s.cursor.char_range())
+        .unwrap_or_default()
+        .as_sorted_char_range();
+    let start_b = sql::byte_at_char(sql, chars.start);
+    let end_b = sql::byte_at_char(sql, chars.end);
+    let target = if forward {
+        matches
+            .iter()
+            .find(|r| r.start >= end_b)
+            .or_else(|| matches.first())
+    } else {
+        matches
+            .iter()
+            .rfind(|r| r.end <= start_b)
+            .or_else(|| matches.last())
+    };
+    let Some(range) = target.cloned() else {
+        return false;
+    };
+    let c_start = sql[..range.start].chars().count();
+    let c_end = sql[..range.end].chars().count();
+    let mut state = TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(c_start),
+        CCursor::new(c_end),
+    )));
+    state.store(ctx, editor_id);
+    *scroll_to_caret = true;
+    ctx.request_repaint();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_definition(
     ui: &mut Ui,
     tab: u64,
     mut sql: &str,
     default_schema: Option<&str>,
+    find: &mut FindBar,
+    scroll_to_caret: &mut bool,
     actions: &mut Vec<Action>,
     settings: &EditorSettings,
 ) {
     let ctx = ui.ctx().clone();
+    let editor_id = definition_editor_id(tab);
+    if find.open {
+        let mut find_action = None;
+        let bar = frame(palette().canvas, 10, 4).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let find_id = editor_id.with("inline-find");
+                let input = ui.add(
+                    TextEdit::singleline(&mut find.term)
+                        .id(find_id)
+                        .hint_text(tr("Find…"))
+                        .desired_width(190.0),
+                );
+                if std::mem::take(&mut find.focus_find) {
+                    input.request_focus();
+                }
+                let term_empty = find.term.is_empty();
+                let chars = TextEdit::load_state(&ctx, editor_id)
+                    .and_then(|s| s.cursor.char_range())
+                    .unwrap_or_default()
+                    .as_sorted_char_range();
+                let cur_start = sql::byte_at_char(sql, chars.start);
+                let cur_end = sql::byte_at_char(sql, chars.end);
+                let (match_count, current_idx) = {
+                    let matches = find.matches(0, sql);
+                    let idx = matches
+                        .iter()
+                        .position(|r| r.start == cur_start && r.end == cur_end)
+                        .map(|i| i + 1);
+                    (matches.len(), idx)
+                };
+                let count_text = if term_empty {
+                    String::new()
+                } else if match_count == 0 {
+                    tr("No matches").to_owned()
+                } else if let Some(idx) = current_idx {
+                    format!("{idx} / {match_count}")
+                } else {
+                    format!("{match_count}")
+                };
+                if !count_text.is_empty() {
+                    ui.label(text(
+                        count_text,
+                        11.5,
+                        if match_count == 0 {
+                            palette().error
+                        } else {
+                            palette().muted
+                        },
+                    ));
+                }
+                let case_btn = pill(
+                    ui,
+                    "Aa",
+                    if find.match_case {
+                        palette().selection
+                    } else {
+                        palette().surface
+                    },
+                    if find.match_case {
+                        palette().accent
+                    } else {
+                        palette().muted
+                    },
+                )
+                .on_hover_text(tr("Match case"));
+                if case_btn.clicked() {
+                    find.match_case = !find.match_case;
+                }
+                if button(ui, None, tr("Prev"), ButtonKind::Ghost)
+                    .on_hover_text("Shift+Enter")
+                    .clicked()
+                {
+                    find_action = Some(1);
+                }
+                if button(ui, None, tr("Next"), ButtonKind::Ghost)
+                    .on_hover_text("Enter")
+                    .clicked()
+                {
+                    find_action = Some(2);
+                }
+                if input.has_focus() || input.lost_focus() {
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        find_action = Some(5);
+                    } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        find_action = Some(if shift { 1 } else { 2 });
+                        input.request_focus();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("Close"))
+                        .clicked()
+                    {
+                        find_action = Some(5);
+                    }
+                });
+            });
+        });
+        ui.painter().hline(
+            bar.response.rect.x_range(),
+            bar.response.rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, palette().border),
+        );
+        match find_action {
+            Some(1) => {
+                find_step_readonly(&ctx, editor_id, sql, find, scroll_to_caret, false);
+            }
+            Some(2) => {
+                find_step_readonly(&ctx, editor_id, sql, find, scroll_to_caret, true);
+            }
+            Some(5) => {
+                find.open = false;
+                ctx.memory_mut(|m| m.request_focus(editor_id));
+            }
+            _ => {}
+        }
+    }
+    if find.open
+        && ctx.memory(|m| m.focused() == Some(editor_id))
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        find.open = false;
+    }
+    let find_highlights: Vec<Range<usize>> = if find.open && !find.term.is_empty() {
+        find.matches(0, sql).to_vec()
+    } else {
+        Vec::new()
+    };
+    let find_query =
+        (find.open && !find.term.is_empty()).then_some((find.term.as_str(), find.match_case));
+    let preserved_selection = if find.open && ctx.memory(|m| m.focused() != Some(editor_id)) {
+        TextEdit::load_state(&ctx, editor_id).and_then(|s| s.cursor.char_range())
+    } else {
+        None
+    };
+    let scroll = std::mem::take(scroll_to_caret);
     let out = code_view(
         ui,
-        Id::new(("definition", tab)),
+        editor_id,
         &mut sql,
         None,
-        &[],
-        None,
-        None,
+        &find_highlights,
+        find_query,
+        preserved_selection,
         false,
-        false,
+        scroll,
         settings,
     );
     handle_ctrl_click(ui, &ctx, tab, &out, sql, default_schema, actions);
@@ -2086,7 +2293,7 @@ fn code_view(
         .iter()
         .flat_map(|c| c.issues.iter().map(|issue| issue.byte))
         .collect();
-    ScrollArea::both()
+    let (out, overview_ticks, content_height) = ScrollArea::both()
         .id_salt(editor_id.with("scroll"))
         .auto_shrink([false, false])
         .animated(false)
@@ -2130,7 +2337,8 @@ fn code_view(
                     .layouter(&mut layouter)
                     .show(ui);
 
-                // Subtle active-line indicator, matching parentheses, preserved context-menu selection, and find match highlights
+                // Subtle active-line indicator, matching parentheses, matching symbol occurrences,
+                // preserved selection, and find match highlights.
                 let text_painter = ui.painter_at(out.text_clip_rect);
                 if !out.response.has_focus()
                     && let Some(sel) = preserved_selection.filter(|r| !r.is_empty())
@@ -2161,6 +2369,19 @@ fn code_view(
                         text_painter.rect_filled(r, 2.0, sel_color);
                     }
                 }
+                let recomputed_matches;
+                let active_matches: &[Range<usize>] = if out.response.changed() {
+                    if let Some((term, match_case)) = find_query {
+                        recomputed_matches = find_all_matches(buffer.as_str(), term, match_case);
+                        &recomputed_matches
+                    } else {
+                        &[]
+                    }
+                } else {
+                    find_matches
+                };
+                let mut overview_ticks: Vec<(f32, Color32)> = Vec::new();
+                let sql_str = buffer.as_str();
                 if let Some(cursor_r) = out.cursor_range {
                     if settings.highlight_active_line
                         && cursor_r.is_empty()
@@ -2181,7 +2402,6 @@ fn code_view(
                         };
                         text_painter.rect_filled(line_band, 0, tint);
                     }
-                    let sql_str = buffer.as_str();
                     if settings.highlight_matching_brackets
                         && sql_str.len() <= sql::INTERACTIVE_LIMIT
                     {
@@ -2211,67 +2431,97 @@ fn code_view(
                         }
                     }
                 }
-                let recomputed_matches;
-                let active_matches: &[Range<usize>] = if out.response.changed() {
-                    if let Some((term, match_case)) = find_query {
-                        recomputed_matches = find_all_matches(buffer.as_str(), term, match_case);
-                        &recomputed_matches
-                    } else {
-                        &[]
-                    }
+                let occ_cursor = if out.response.has_focus() {
+                    out.cursor_range
+                } else if active_matches.is_empty() {
+                    preserved_selection
                 } else {
-                    find_matches
+                    None
                 };
+                if settings.highlight_occurrences
+                    && sql_str.len() <= sql::INTERACTIVE_LIMIT
+                    && let Some(cursor_r) = occ_cursor
+                {
+                    let sorted = cursor_r.as_sorted_char_range();
+                    let sel_start = sql::byte_at_char(sql_str, sorted.start);
+                    let sel_end = sql::byte_at_char(sql_str, sorted.end);
+                    let occurrences = ui.ctx().memory_mut(|m| {
+                        m.caches
+                            .cache::<egui::cache::FrameCache<Vec<Range<usize>>, OccurrenceMatcher>>(
+                            )
+                            .get((sql_str, sel_start, sel_end))
+                    });
+                    if !occurrences.is_empty() {
+                        let accent = palette().accent;
+                        let fill = Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            if palette().dark { 46 } else { 34 },
+                        );
+                        let stroke = Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                if palette().dark { 145 } else { 115 },
+                            ),
+                        );
+                        let skip_sel = (sel_start < sel_end).then_some(sel_start..sel_end);
+                        paint_byte_ranges(
+                            &text_painter,
+                            &out,
+                            sql_str,
+                            &occurrences,
+                            skip_sel,
+                            active_matches,
+                            fill,
+                            Some(stroke),
+                        );
+                        let tick_color = Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            if palette().dark { 200 } else { 180 },
+                        );
+                        collect_overview_ticks(
+                            sql_str,
+                            &occurrences,
+                            tick_color,
+                            &mut overview_ticks,
+                        );
+                    }
+                }
                 if !active_matches.is_empty() {
-                    let sql_str = buffer.as_str();
                     let hl_color = Color32::from_rgba_unmultiplied(
                         palette().warn.r(),
                         palette().warn.g(),
                         palette().warn.b(),
                         55,
                     );
-                    // Convert byte ranges to char indices in a single linear pass and skip invalid/off-screen ranges.
-                    let mut byte_cursor = 0usize;
-                    let mut char_cursor = 0usize;
-                    for m in active_matches.iter().take(200) {
-                        if m.start > m.end
-                            || m.end > sql_str.len()
-                            || !sql_str.is_char_boundary(m.start)
-                            || !sql_str.is_char_boundary(m.end)
-                        {
-                            continue;
-                        }
-                        if m.start < byte_cursor {
-                            byte_cursor = 0;
-                            char_cursor = 0;
-                        }
-                        char_cursor += sql_str[byte_cursor..m.start].chars().count();
-                        let start_c = char_cursor;
-                        char_cursor += sql_str[m.start..m.end].chars().count();
-                        let end_c = char_cursor;
-                        byte_cursor = m.end;
-                        let a = out
-                            .galley
-                            .pos_from_cursor(CCursor::new(start_c))
-                            .translate(out.galley_pos.to_vec2());
-                        if a.bottom() < out.text_clip_rect.top() {
-                            continue;
-                        }
-                        if a.top() > out.text_clip_rect.bottom() {
-                            break;
-                        }
-                        let b = out
-                            .galley
-                            .pos_from_cursor(CCursor::new(end_c))
-                            .translate(out.galley_pos.to_vec2());
-                        if (a.top() - b.top()).abs() < 1.0 {
-                            let r = Rect::from_min_max(
-                                pos2(a.left(), a.top()),
-                                pos2(b.left(), b.bottom()),
-                            );
-                            text_painter.rect_filled(r, 2, hl_color);
-                        }
-                    }
+                    paint_byte_ranges(
+                        &text_painter,
+                        &out,
+                        sql_str,
+                        active_matches,
+                        None,
+                        &[],
+                        hl_color,
+                        None,
+                    );
+                    let tick_color = Color32::from_rgba_unmultiplied(
+                        palette().warn.r(),
+                        palette().warn.g(),
+                        palette().warn.b(),
+                        205,
+                    );
+                    collect_overview_ticks(
+                        sql_str,
+                        active_matches,
+                        tick_color,
+                        &mut overview_ticks,
+                    );
                 }
 
                 if settings.line_numbers {
@@ -2334,7 +2584,9 @@ fn code_view(
                 if focus {
                     out.response.request_focus();
                 }
-                if scroll_to_caret && let Some(cursor) = out.cursor_range {
+                if scroll_to_caret
+                    && let Some(cursor) = out.cursor_range.or_else(|| out.state.cursor.char_range())
+                {
                     ui.scroll_to_rect(
                         out.galley
                             .pos_from_cursor(cursor.primary)
@@ -2400,11 +2652,140 @@ fn code_view(
                 }
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(select_key, (selecting, wheel_scrolled)));
-                out
+                let content_height = out.galley.size().y + TOP * 2.0;
+                (out, overview_ticks, content_height)
             })
             .inner
         })
-        .inner
+        .inner;
+    if !overview_ticks.is_empty()
+        && content_height > scroll_rect.height() + 4.0
+        && scroll_rect.height() > 24.0
+    {
+        let ruler = ui.painter_at(scroll_rect);
+        let track_top = scroll_rect.top() + 4.0;
+        let track_h = (scroll_rect.height() - 8.0).max(1.0);
+        let mut last_y: Option<(f32, Color32)> = None;
+        for (ratio, color) in overview_ticks {
+            let y = track_top + ratio.clamp(0.0, 1.0) * track_h;
+            if last_y.is_some_and(|(py, pc)| pc == color && (y - py).abs() < 2.5) {
+                continue;
+            }
+            last_y = Some((y, color));
+            let tick = Rect::from_min_max(
+                pos2(scroll_rect.right() - 6.0, y - 1.25),
+                pos2(scroll_rect.right() - 1.0, y + 1.25),
+            );
+            ruler.rect_filled(tick, 1.0, color);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_byte_ranges(
+    text_painter: &Painter,
+    out: &egui::text_edit::TextEditOutput,
+    sql_str: &str,
+    ranges: &[Range<usize>],
+    skip_range: Option<Range<usize>>,
+    skip_overlaps: &[Range<usize>],
+    fill: Color32,
+    stroke: Option<Stroke>,
+) {
+    let mut byte_cursor = 0usize;
+    let mut char_cursor = 0usize;
+    let mut painted = 0usize;
+    for m in ranges {
+        if m.start > m.end
+            || m.end > sql_str.len()
+            || !sql_str.is_char_boundary(m.start)
+            || !sql_str.is_char_boundary(m.end)
+        {
+            continue;
+        }
+        if m.start < byte_cursor {
+            byte_cursor = 0;
+            char_cursor = 0;
+        }
+        char_cursor += sql_str[byte_cursor..m.start].chars().count();
+        let start_c = char_cursor;
+        char_cursor += sql_str[m.start..m.end].chars().count();
+        let end_c = char_cursor;
+        byte_cursor = m.end;
+        if let Some(skip) = &skip_range
+            && m.start < skip.end
+            && skip.start < m.end
+        {
+            continue;
+        }
+        if !skip_overlaps.is_empty()
+            && skip_overlaps
+                .iter()
+                .any(|o| m.start < o.end && o.start < m.end)
+        {
+            continue;
+        }
+        let a = out
+            .galley
+            .pos_from_cursor(CCursor::new(start_c))
+            .translate(out.galley_pos.to_vec2());
+        if a.bottom() < out.text_clip_rect.top() {
+            continue;
+        }
+        if a.top() > out.text_clip_rect.bottom() {
+            break;
+        }
+        let b = out
+            .galley
+            .pos_from_cursor(CCursor::new(end_c))
+            .translate(out.galley_pos.to_vec2());
+        if (a.top() - b.top()).abs() < 1.0 {
+            let r = Rect::from_min_max(pos2(a.left(), a.top()), pos2(b.left(), b.bottom()));
+            text_painter.rect_filled(r, 2, fill);
+            if let Some(st) = stroke {
+                text_painter.rect_stroke(r, 2, st, StrokeKind::Inside);
+            }
+            painted += 1;
+            if painted >= 256 {
+                break;
+            }
+        }
+    }
+}
+
+fn collect_overview_ticks(
+    sql: &str,
+    ranges: &[Range<usize>],
+    color: Color32,
+    out_ticks: &mut Vec<(f32, Color32)>,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let total_lines = (sql.bytes().filter(|&b| b == b'\n').count() + 1) as f32;
+    let mut scan_byte = 0usize;
+    let mut cur_line = 0usize;
+    let mut last_line: Option<usize> = None;
+    for m in ranges {
+        if m.start > sql.len() || !sql.is_char_boundary(m.start) {
+            continue;
+        }
+        if m.start < scan_byte {
+            scan_byte = 0;
+            cur_line = 0;
+        }
+        cur_line += sql.as_bytes()[scan_byte..m.start]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        scan_byte = m.start;
+        if last_line == Some(cur_line) {
+            continue;
+        }
+        last_line = Some(cur_line);
+        out_ticks.push(((cur_line as f32 + 0.5) / total_lines, color));
+    }
 }
 
 pub fn cursor(ctx: &Context, tab: u64, sql: &str) -> (usize, usize) {
@@ -2417,6 +2798,15 @@ pub fn cursor(ctx: &Context, tab: u64, sql: &str) -> (usize, usize) {
                 (line, column + 1)
             }
         })
+}
+
+#[derive(Default)]
+struct OccurrenceMatcher;
+
+impl egui::cache::ComputerMut<(&str, usize, usize), Vec<Range<usize>>> for OccurrenceMatcher {
+    fn compute(&mut self, (sql, start, end): (&str, usize, usize)) -> Vec<Range<usize>> {
+        sql::symbol_occurrences(sql, start..end)
+    }
 }
 
 #[derive(Default)]
@@ -2482,8 +2872,7 @@ fn highlight(
                 syntax_color(dark, 0x904518, 0xF4C887)
             }
             (true, Kind::Word)
-                if sql::in_words(t.text, sql::KEYWORDS)
-                    || sql::in_words(t.text, ROUTINE_KEYWORDS) =>
+                if sql::in_words(t.text, sql::KEYWORDS) || sql::is_routine_keyword(t.text) =>
             {
                 syntax_color(dark, 0x603A9A, 0xCFB1FA)
             }
@@ -2943,6 +3332,8 @@ mod tests {
             (fn_pos, "fn_helper", crate::db::ObjectKind::Function),
         ] {
             let mut actions = Vec::new();
+            let mut find = FindBar::default();
+            let mut scroll = false;
             for pressed in [true, false] {
                 let _ = ctx.run(
                     RawInput {
@@ -2961,7 +3352,16 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
-                            show_definition(ui, 7, ddl, Some("erow_biz"), &mut actions, &settings);
+                            show_definition(
+                                ui,
+                                7,
+                                ddl,
+                                Some("erow_biz"),
+                                &mut find,
+                                &mut scroll,
+                                &mut actions,
+                                &settings,
+                            );
                         });
                     },
                 );
@@ -3115,5 +3515,91 @@ mod tests {
         let target_sel = CCursorRange::two(CCursor::new(0), CCursor::new(6));
         restore_cursor_range(&ctx, 15, target_sel);
         assert_eq!(cursor_range(&ctx, 15), target_sel);
+    }
+
+    #[test]
+    fn definition_viewer_highlights_selected_variable_and_supports_find() {
+        let ctx = Context::default();
+        let ddl = "\
+CREATE PROCEDURE `BatchSetGeographyEnable`(IN v_enable_flag TINYINT)
+BEGIN
+    DECLARE v_sync_cnt INT DEFAULT 0;
+    SELECT COUNT(1) INTO v_sync_cnt FROM dual;
+    IF v_sync_cnt > 0 THEN
+        SET v_sync_cnt = v_enable_flag;
+    END IF;
+END";
+        let editor_id = definition_editor_id(42);
+        let sel_byte = ddl.find("IF v_sync_cnt").unwrap() + 3;
+        let sel_start_c = ddl[..sel_byte].chars().count();
+        let sel_end_c = sel_start_c + "v_sync_cnt".chars().count();
+        let mut st = TextEdit::load_state(&ctx, editor_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(sel_start_c),
+            CCursor::new(sel_end_c),
+        )));
+        st.store(&ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0)));
+        let settings = EditorSettings::default();
+        let mut find = FindBar::default();
+        let mut scroll = false;
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    show_definition(
+                        ui,
+                        42,
+                        ddl,
+                        Some("dbo"),
+                        &mut find,
+                        &mut scroll,
+                        &mut actions,
+                        &settings,
+                    );
+                });
+            },
+        );
+        // Occurrence highlighter paints translucent accent boxes for the other 3 occurrences of `v_sync_cnt`.
+        let occ_fill = Color32::from_rgba_unmultiplied(
+            palette().accent.r(),
+            palette().accent.g(),
+            palette().accent.b(),
+            34,
+        );
+        let painted_occ_rects = out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(&cs.shape, epaint::Shape::Rect(r) if r.fill == occ_fill))
+            .count();
+        assert_eq!(painted_occ_rects, 3);
+
+        // Opening Find pre-populates `v_sync_cnt` from the active selection and steps cleanly.
+        open_definition_find(&ctx, 42, ddl, &mut find);
+        assert!(find.open);
+        assert_eq!(find.term, "v_sync_cnt");
+        assert!(find_step_readonly(
+            &ctx,
+            editor_id,
+            ddl,
+            &mut find,
+            &mut scroll,
+            true
+        ));
+        assert!(scroll);
+        let stepped = TextEdit::load_state(&ctx, editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .unwrap()
+            .as_sorted_char_range();
+        let stepped_text =
+            &ddl[sql::byte_at_char(ddl, stepped.start)..sql::byte_at_char(ddl, stepped.end)];
+        assert_eq!(stepped_text, "v_sync_cnt");
+        assert_ne!(stepped.start, sel_start_c);
     }
 }

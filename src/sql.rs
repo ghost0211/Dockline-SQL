@@ -15,6 +15,7 @@ pub const INTERACTIVE_LIMIT: usize = 256 * 1024;
 pub const KEYWORDS: &str = "SELECT FROM WHERE AS DISTINCT ALL JOIN INNER LEFT RIGHT OUTER CROSS NATURAL ON USING AND OR NOT IN IS NULL TRUE FALSE LIKE REGEXP BETWEEN EXISTS CASE WHEN THEN ELSE END GROUP BY HAVING ORDER ASC DESC LIMIT OFFSET UNION INTERSECT EXCEPT WITH RECURSIVE OVER PARTITION ROWS RANGE WINDOW INSERT INTO VALUES VALUE UPDATE SET DELETE REPLACE IGNORE DUPLICATE KEY CREATE ALTER DROP TRUNCATE RENAME ADD MODIFY CHANGE TABLE VIEW DATABASE SCHEMA INDEX UNIQUE PRIMARY FOREIGN REFERENCES CONSTRAINT DEFAULT AUTO_INCREMENT IF CHECK GENERATED ALWAYS VIRTUAL STORED UNSIGNED COLLATE CHARACTER CHARSET ENGINE PROCEDURE FUNCTION RETURNS TRIGGER EVENT BEFORE AFTER FOR EACH ROW BEGIN DECLARE RETURN CALL SHOW DESCRIBE EXPLAIN ANALYZE USE START TRANSACTION COMMIT ROLLBACK SAVEPOINT LOCK UNLOCK GRANT REVOKE CASCADE RESTRICT TEMPORARY PREPARE EXECUTE DEALLOCATE INTERVAL DIV MOD XOR ASCENDING SEPARATOR STRAIGHT_JOIN FORCE OUTFILE INFILE LOCAL LOAD DATA";
 pub const TYPES: &str = "INT INTEGER BIGINT SMALLINT TINYINT MEDIUMINT DECIMAL NUMERIC FLOAT DOUBLE REAL BIT BOOLEAN BOOL CHAR VARCHAR TEXT TINYTEXT MEDIUMTEXT LONGTEXT BINARY VARBINARY BLOB TINYBLOB MEDIUMBLOB LONGBLOB DATE DATETIME TIMESTAMP TIME YEAR JSON ENUM SET GEOMETRY";
 pub const FUNCTIONS: &str = "ABS AVG CAST CEIL COALESCE CONCAT CONCAT_WS CONVERT COUNT CURDATE CURRENT_DATE CURRENT_TIMESTAMP CURRENT_USER DATABASE DATE_ADD DATE_FORMAT DATE_SUB DATEDIFF DAY DENSE_RANK FLOOR FORMAT GROUP_CONCAT IF IFNULL JSON_ARRAY JSON_ARRAYAGG JSON_CONTAINS JSON_EXTRACT JSON_OBJECT JSON_OBJECTAGG JSON_UNQUOTE LAG LAST_INSERT_ID LEAD LEFT LENGTH LOWER LPAD LTRIM MAX MIN MOD MONTH NOW NULLIF RANK REPLACE RIGHT ROUND ROW_NUMBER RPAD RTRIM STR_TO_DATE SUBSTR SUBSTRING SUM TIMESTAMPDIFF TRIM UPPER UUID VERSION YEAR";
+pub const ROUTINE_KEYWORDS: &str = "DEFINER COMMENT DETERMINISTIC NO SQL READS MODIFIES CONTAINS SECURITY INVOKER WHILE DO LOOP REPEAT UNTIL LEAVE ITERATE HANDLER CONDITION CONTINUE EXIT UNDO CURSOR OPEN FETCH CLOSE SIGNAL RESIGNAL SQLSTATE DELIMITER SCHEDULE ENABLE DISABLE COMPLETION ELSEIF OUT INOUT SQLEXCEPTION SQLWARNING FOUND";
 
 #[derive(Clone, Copy, Debug)]
 struct AsciiWord<'a>(&'a str);
@@ -57,6 +58,12 @@ pub fn is_function(word: &str) -> bool {
         .contains(&AsciiWord(word))
 }
 
+pub fn is_routine_keyword(word: &str) -> bool {
+    static SET: OnceLock<HashSet<AsciiWord<'static>>> = OnceLock::new();
+    SET.get_or_init(|| word_set(ROUTINE_KEYWORDS))
+        .contains(&AsciiWord(word))
+}
+
 pub fn in_words(word: &str, list: &str) -> bool {
     if std::ptr::eq(list, KEYWORDS) {
         return is_keyword(word);
@@ -66,6 +73,9 @@ pub fn in_words(word: &str, list: &str) -> bool {
     }
     if std::ptr::eq(list, FUNCTIONS) {
         return is_function(word);
+    }
+    if std::ptr::eq(list, ROUTINE_KEYWORDS) {
+        return is_routine_keyword(word);
     }
     list.split_ascii_whitespace()
         .any(|entry| word.eq_ignore_ascii_case(entry))
@@ -432,6 +442,497 @@ pub fn matching_paren(sql: &str, byte: usize) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy)]
+struct CodeToken<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+    kind: Kind,
+    closed: bool,
+}
+
+impl CodeToken<'_> {
+    fn is(self, word: &str) -> bool {
+        self.text.eq_ignore_ascii_case(word)
+    }
+}
+
+struct RoutineScope {
+    token_range: Range<usize>,
+    symbols: HashSet<String>,
+}
+
+fn code_tokens(sql: &str) -> Vec<CodeToken<'_>> {
+    let raw = lex(sql);
+    let mut out: Vec<CodeToken<'_>> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let t = raw[i];
+        if t.kind == Kind::Comment {
+            i += 1;
+            continue;
+        }
+        // Merge `@` + adjacent backtick/quoted variable name (e.g. @`my_var`) when not part of user@host.
+        if t.kind == Kind::Variable
+            && t.text == "@"
+            && let Some(next) = raw.get(i + 1)
+            && next.start == t.end()
+            && matches!(next.kind, Kind::Identifier | Kind::String)
+        {
+            let preceded_by_user = out.last().is_some_and(|p| {
+                p.end == t.start && matches!(p.kind, Kind::Identifier | Kind::String | Kind::Word)
+            });
+            if !preceded_by_user {
+                out.push(CodeToken {
+                    text: &sql[t.start..next.end()],
+                    start: t.start,
+                    end: next.end(),
+                    kind: Kind::Variable,
+                    closed: next.closed,
+                });
+                i += 2;
+                continue;
+            }
+        }
+        out.push(CodeToken {
+            text: t.text,
+            start: t.start,
+            end: t.end(),
+            kind: t.kind,
+            closed: t.closed,
+        });
+        i += 1;
+    }
+    out
+}
+
+fn ident_display_span(tok: &CodeToken<'_>) -> Range<usize> {
+    if tok.kind == Kind::Identifier && tok.closed && tok.text.len() >= 2 {
+        (tok.start + 1)..(tok.end - 1)
+    } else {
+        tok.start..tok.end
+    }
+}
+
+fn unquote_ident_text(text: &str, closed: bool) -> String {
+    let inner = text.strip_prefix('`').unwrap_or(text);
+    let inner = if closed {
+        inner.strip_suffix('`').unwrap_or(inner)
+    } else {
+        inner
+    };
+    inner.replace("``", "`")
+}
+
+fn normalized_symbol_name(tok: &CodeToken<'_>) -> Option<String> {
+    match tok.kind {
+        Kind::Word => Some(tok.text.to_lowercase()),
+        Kind::Identifier => {
+            let name = unquote_ident_text(tok.text, tok.closed);
+            (!name.is_empty()).then(|| name.to_lowercase())
+        }
+        Kind::Variable => {
+            let (prefix, rest) = if let Some(r) = tok.text.strip_prefix("@@") {
+                ("@@", r)
+            } else {
+                ("@", tok.text.strip_prefix('@')?)
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            let unquoted = if rest.starts_with('`') {
+                unquote_ident_text(rest, tok.closed)
+            } else if (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+                || (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+            {
+                rest[1..rest.len() - 1].to_owned()
+            } else {
+                rest.to_owned()
+            };
+            (!unquoted.is_empty()).then(|| format!("{prefix}{}", unquoted.to_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+fn selection_matches_token(tok: &CodeToken<'_>, start: usize, end: usize) -> bool {
+    match tok.kind {
+        Kind::Word => tok.start == start && tok.end == end,
+        Kind::Identifier => {
+            (tok.start == start && tok.end == end)
+                || (tok.closed
+                    && tok.text.len() >= 2
+                    && start == tok.start + 1
+                    && end == tok.end - 1)
+        }
+        Kind::Variable => {
+            if tok.start == start && tok.end == end {
+                return true;
+            }
+            let prefix_len = if tok.text.starts_with("@@") { 2 } else { 1 };
+            let inner_start = tok.start + prefix_len;
+            if start == inner_start && end == tok.end {
+                return true;
+            }
+            let rest = &tok.text[prefix_len..];
+            if tok.closed
+                && rest.len() >= 2
+                && ((rest.starts_with('`') && rest.ends_with('`'))
+                    || (rest.starts_with('\'') && rest.ends_with('\''))
+                    || (rest.starts_with('"') && rest.ends_with('"')))
+            {
+                return start == inner_start + 1 && end == tok.end - 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn analyze_routine_scopes(code: &[CodeToken<'_>]) -> Vec<RoutineScope> {
+    let mut scopes = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        if !(code[i].kind == Kind::Word && code[i].is("CREATE")) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut routine_kind: Option<&str> = None;
+        while j < code.len() && j <= i + 16 {
+            if code[j].text == ";" {
+                break;
+            }
+            if code[j].kind == Kind::Word {
+                if code[j].is("PROCEDURE")
+                    || code[j].is("FUNCTION")
+                    || code[j].is("TRIGGER")
+                    || code[j].is("EVENT")
+                {
+                    routine_kind = Some(code[j].text);
+                    break;
+                }
+                if code[j].is("TABLE")
+                    || code[j].is("TEMPORARY")
+                    || code[j].is("VIEW")
+                    || code[j].is("INDEX")
+                    || code[j].is("UNIQUE")
+                    || code[j].is("FULLTEXT")
+                    || code[j].is("SPATIAL")
+                    || code[j].is("DATABASE")
+                    || code[j].is("SCHEMA")
+                    || code[j].is("USER")
+                    || code[j].is("ROLE")
+                {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let Some(kind_kw) = routine_kind else {
+            i += 1;
+            continue;
+        };
+        let is_proc = kind_kw.eq_ignore_ascii_case("PROCEDURE");
+        let is_func = kind_kw.eq_ignore_ascii_case("FUNCTION");
+        let mut k = j + 1;
+        if code.get(k).is_some_and(|t| t.is("IF"))
+            && code.get(k + 1).is_some_and(|t| t.is("NOT"))
+            && code.get(k + 2).is_some_and(|t| t.is("EXISTS"))
+        {
+            k += 3;
+        }
+        // Skip routine name: [schema .] name
+        if k < code.len() && matches!(code[k].kind, Kind::Word | Kind::Identifier) {
+            k += 1;
+            if code.get(k).is_some_and(|t| t.text == ".")
+                && code
+                    .get(k + 1)
+                    .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
+            {
+                k += 2;
+            }
+        }
+        let mut symbols = HashSet::new();
+        if (is_proc || is_func) && code.get(k).is_some_and(|t| t.text == "(") {
+            let mut depth = 1usize;
+            k += 1;
+            let mut expect_param = true;
+            while k < code.len() && depth > 0 {
+                if code[k].text == "(" {
+                    depth += 1;
+                    expect_param = false;
+                } else if code[k].text == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        k += 1;
+                        break;
+                    }
+                } else if depth == 1 && code[k].text == "," {
+                    expect_param = true;
+                } else if depth == 1 && expect_param {
+                    if is_proc
+                        && code[k].kind == Kind::Word
+                        && (code[k].is("IN") || code[k].is("OUT") || code[k].is("INOUT"))
+                    {
+                        // Parameter mode precedes parameter name.
+                    } else if matches!(code[k].kind, Kind::Word | Kind::Identifier) {
+                        if let Some(name) = normalized_symbol_name(&code[k]) {
+                            symbols.insert(name);
+                        }
+                        expect_param = false;
+                    } else {
+                        expect_param = false;
+                    }
+                }
+                k += 1;
+            }
+        }
+        let body_start = k;
+        let mut stack: Vec<bool> = Vec::new(); // true = BEGIN, false = CASE
+        let mut saw_begin = false;
+        let mut end_idx = code.len();
+        let mut m = body_start;
+        while m < code.len() {
+            if m > body_start
+                && stack.is_empty()
+                && code[m].kind == Kind::Word
+                && code[m].is("DELIMITER")
+            {
+                end_idx = m;
+                break;
+            }
+            if code[m].kind == Kind::Word
+                && code[m].is("DECLARE")
+                && (m == 0 || code[m - 1].text != ".")
+            {
+                let mut d = m + 1;
+                let is_handler = code.get(d).is_some_and(|t| {
+                    t.kind == Kind::Word
+                        && (t.is("CONTINUE") || t.is("EXIT") || t.is("UNDO"))
+                        && code.get(d + 1).is_some_and(|n| n.is("HANDLER"))
+                });
+                if !is_handler {
+                    while let Some(tok) = code.get(d) {
+                        if !matches!(tok.kind, Kind::Word | Kind::Identifier) {
+                            break;
+                        }
+                        if let Some(name) = normalized_symbol_name(tok) {
+                            symbols.insert(name);
+                        }
+                        d += 1;
+                        if code.get(d).is_some_and(|t| t.text == ",") {
+                            d += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if code[m].kind == Kind::Word {
+                if code[m].is("BEGIN") {
+                    let is_xa = m > 0 && code[m - 1].is("XA");
+                    let is_tx = code
+                        .get(m + 1)
+                        .is_some_and(|n| n.is("WORK") || n.text == ";");
+                    if !is_xa && !is_tx {
+                        stack.push(true);
+                        saw_begin = true;
+                    }
+                } else if code[m].is("CASE") {
+                    if m == 0 || !code[m - 1].is("END") {
+                        stack.push(false);
+                    }
+                } else if code[m].is("END") {
+                    let next = code.get(m + 1);
+                    if next.is_some_and(|n| {
+                        n.kind == Kind::Word
+                            && (n.is("IF") || n.is("LOOP") || n.is("WHILE") || n.is("REPEAT"))
+                    }) {
+                        // Control-flow END, not closing BEGIN/CASE.
+                    } else if next.is_some_and(|n| n.kind == Kind::Word && n.is("CASE")) {
+                        if stack.last() == Some(&false) {
+                            stack.pop();
+                        }
+                    } else if stack.pop() == Some(true) && !stack.contains(&true) {
+                        let mut after = m + 1;
+                        if code.get(after).is_some_and(|n| {
+                            matches!(n.kind, Kind::Word | Kind::Identifier)
+                                && !n.is("DELIMITER")
+                                && !n.is("CREATE")
+                                && !n.is("DROP")
+                                && !n.is("SELECT")
+                                && !n.is("CALL")
+                                && !n.is("USE")
+                        }) {
+                            after += 1;
+                        }
+                        end_idx = after;
+                        break;
+                    }
+                }
+            } else if code[m].text == ";" && !saw_begin && stack.is_empty() {
+                end_idx = m + 1;
+                break;
+            }
+            m += 1;
+        }
+        scopes.push(RoutineScope {
+            token_range: i..end_idx,
+            symbols,
+        });
+        i = end_idx.max(i + 1);
+    }
+    scopes
+}
+
+/// Finds all matching byte ranges of the SQL parameter, variable, or identifier at `selection`.
+///
+/// Works for both explicit selections (`selection.start < selection.end`) and caret positions
+/// (`selection.start == selection.end`). Within stored routines (`PROCEDURE`, `FUNCTION`, `TRIGGER`,
+/// `EVENT`), declared parameters and `DECLARE` local variables/cursors/conditions are scoped to
+/// their enclosing routine and disambiguated from qualified table columns (e.g. `g.col`).
+pub fn symbol_occurrences(sql: &str, selection: Range<usize>) -> Vec<Range<usize>> {
+    if sql.is_empty()
+        || sql.len() > INTERACTIVE_LIMIT
+        || selection.start > selection.end
+        || selection.end > sql.len()
+        || !sql.is_char_boundary(selection.start)
+        || !sql.is_char_boundary(selection.end)
+    {
+        return Vec::new();
+    }
+    let explicit_selection = selection.start < selection.end;
+    let trimmed = if explicit_selection {
+        let selected = &sql[selection.clone()];
+        if selected.contains(['\n', '\r']) {
+            return Vec::new();
+        }
+        let lead = selected.len() - selected.trim_start_matches([' ', '\t']).len();
+        let trail = selected.len() - selected.trim_end_matches([' ', '\t']).len();
+        let s = selection.start + lead;
+        let e = selection.end.saturating_sub(trail);
+        if s >= e {
+            return Vec::new();
+        }
+        s..e
+    } else {
+        selection.clone()
+    };
+
+    let code = code_tokens(sql);
+    let target_idx = if explicit_selection {
+        code.iter()
+            .position(|t| selection_matches_token(t, trimmed.start, trimmed.end))
+    } else {
+        let pos = trimmed.start;
+        code.iter()
+            .position(|t| {
+                matches!(t.kind, Kind::Word | Kind::Identifier | Kind::Variable)
+                    && t.start <= pos
+                    && pos < t.end
+            })
+            .or_else(|| {
+                code.iter().position(|t| {
+                    matches!(t.kind, Kind::Word | Kind::Identifier | Kind::Variable) && t.end == pos
+                })
+            })
+    };
+    let Some(target_idx) = target_idx else {
+        return Vec::new();
+    };
+    let target = &code[target_idx];
+    let Some(target_name) = normalized_symbol_name(target) else {
+        return Vec::new();
+    };
+
+    let scopes = analyze_routine_scopes(&code);
+    let scope = scopes.iter().find(|s| s.token_range.contains(&target_idx));
+    let prev_is_dot = target_idx > 0 && code[target_idx - 1].text == ".";
+    let next_is_dot = code.get(target_idx + 1).is_some_and(|n| n.text == ".");
+    let next_is_paren = code.get(target_idx + 1).is_some_and(|n| n.text == "(");
+    let is_routine_symbol = target.kind != Kind::Variable
+        && !prev_is_dot
+        && !next_is_dot
+        && !next_is_paren
+        && scope.is_some_and(|s| s.symbols.contains(&target_name));
+    let is_shadowed_column = target.kind != Kind::Variable
+        && prev_is_dot
+        && scope.is_some_and(|s| s.symbols.contains(&target_name));
+
+    if !explicit_selection
+        && target.kind == Kind::Word
+        && !is_routine_symbol
+        && !prev_is_dot
+        && (is_keyword(target.text)
+            || is_type(target.text)
+            || is_routine_keyword(target.text)
+            || (next_is_paren && is_function(target.text)))
+    {
+        return Vec::new();
+    }
+
+    let search_range = if target.kind == Kind::Variable {
+        0..code.len()
+    } else if let Some(s) = scope {
+        s.token_range.clone()
+    } else {
+        0..code.len()
+    };
+
+    let mut matches = Vec::new();
+    for j in search_range {
+        let tok = &code[j];
+        if target.kind == Kind::Variable {
+            if tok.kind != Kind::Variable {
+                continue;
+            }
+            if normalized_symbol_name(tok).as_deref() == Some(target_name.as_str()) {
+                matches.push(ident_display_span(tok));
+            }
+            continue;
+        }
+        if !matches!(tok.kind, Kind::Word | Kind::Identifier) {
+            continue;
+        }
+        if normalized_symbol_name(tok).as_deref() != Some(target_name.as_str()) {
+            continue;
+        }
+        let tok_prev_dot = j > 0 && code[j - 1].text == ".";
+        let tok_next_dot = code.get(j + 1).is_some_and(|n| n.text == ".");
+        let tok_next_paren = code.get(j + 1).is_some_and(|n| n.text == "(");
+        if is_routine_symbol {
+            if tok_prev_dot || tok_next_dot || tok_next_paren {
+                continue;
+            }
+            if j > 0
+                && code[j - 1].kind == Kind::Word
+                && (code[j - 1].is("TABLE")
+                    || code[j - 1].is("DATABASE")
+                    || code[j - 1].is("SCHEMA")
+                    || code[j - 1].is("PROCEDURE")
+                    || code[j - 1].is("FUNCTION")
+                    || code[j - 1].is("TRIGGER")
+                    || code[j - 1].is("VIEW")
+                    || code[j - 1].is("INDEX"))
+            {
+                continue;
+            }
+        } else if is_shadowed_column {
+            if !tok_prev_dot {
+                continue;
+            }
+        } else if next_is_paren && is_function(target.text) && !tok_next_paren {
+            continue;
+        }
+        matches.push(ident_display_span(tok));
+    }
+    if matches.len() < 2 {
+        return Vec::new();
+    }
+    matches
 }
 
 /// Detects whether an executed SQL script explicitly opens (`Some(true)`) or closes (`Some(false)`) a transaction.
@@ -1911,5 +2412,106 @@ mod tests {
             transform_case_range(quoted, 0..quoted.len(), true),
             "SELECT `KeepCase` FROM USERS -- 备注"
         );
+    }
+
+    #[test]
+    fn symbol_occurrences_highlights_routine_params_vars_and_disambiguates_columns() {
+        let proc_sql = "\
+CREATE DEFINER=`root`@`%` PROCEDURE `BatchSetGeographyEnable`(
+    IN p_geo_ids TEXT,
+    IN enable_flag TINYINT,
+    OUT p_affected INT
+)
+BEGIN
+    DECLARE v_sync_cnt, v_user_id INT DEFAULT 0;
+    -- v_sync_cnt in comment should not match
+    SET @run_tag = 'v_sync_cnt';
+    UPDATE erow_biz.def_geography g
+    SET g.ENABLE_FLAG = enable_flag,
+        g.LAST_UPDATE_BY = IF(v_user_id IS NOT NULL, v_user_id, g.LAST_UPDATE_BY)
+    WHERE g.DELETE_FLAG = 0;
+    SELECT COUNT(1) INTO v_sync_cnt
+    FROM erow_biz.bsjx_sendto_dddobject
+    WHERE fn_code = 'def_geography';
+    IF v_sync_cnt > 0 THEN
+        INSERT INTO erow_biz.bsjx_data_generate (`fn_code`)
+        SELECT `V_SYNC_CNT`;
+        SET p_affected = v_sync_cnt + @RUN_TAG;
+    END IF;
+END";
+        // Selecting v_sync_cnt on `IF v_sync_cnt > 0 THEN` matches DECLARE, INTO, IF, backticked uppercase, and SET,
+        // while ignoring comment and string literal occurrences.
+        let if_pos = proc_sql.find("IF v_sync_cnt").unwrap() + 3;
+        let v_matches = symbol_occurrences(proc_sql, if_pos..if_pos + "v_sync_cnt".len());
+        assert_eq!(v_matches.len(), 5);
+        assert!(
+            v_matches
+                .iter()
+                .all(|r| proc_sql[r.clone()].eq_ignore_ascii_case("v_sync_cnt"))
+        );
+
+        // Caret (empty selection) on routine parameter `enable_flag` highlights parameter + unqualified usage,
+        // and does NOT falsely highlight qualified column `g.ENABLE_FLAG`.
+        let param_pos = proc_sql.find("IN enable_flag").unwrap() + 5;
+        let param_matches = symbol_occurrences(proc_sql, param_pos..param_pos);
+        assert_eq!(param_matches.len(), 2);
+        for r in &param_matches {
+            assert_ne!(&proc_sql[r.start.saturating_sub(1)..r.start], ".");
+        }
+
+        // Selecting `ENABLE_FLAG` inside `g.ENABLE_FLAG` only highlights qualified column usage, not parameter.
+        let col_pos = proc_sql.find("g.ENABLE_FLAG").unwrap() + 2;
+        let col_matches = symbol_occurrences(proc_sql, col_pos..col_pos + "ENABLE_FLAG".len());
+        assert!(
+            col_matches.is_empty(),
+            "single qualified column occurrence should not highlight local param"
+        );
+
+        // Double-clicking inner identifier inside backticked `` `fn_code` `` matches unquoted `fn_code` too.
+        let bt_pos = proc_sql.find("`fn_code`").unwrap() + 1;
+        let fn_code_matches = symbol_occurrences(proc_sql, bt_pos..bt_pos + "fn_code".len());
+        assert_eq!(fn_code_matches.len(), 2);
+
+        // Selecting inner name `run_tag` inside `@run_tag` matches `@RUN_TAG` case-insensitively.
+        let var_inner = proc_sql.find("@run_tag").unwrap() + 1;
+        let var_matches = symbol_occurrences(proc_sql, var_inner..var_inner + "run_tag".len());
+        assert_eq!(var_matches.len(), 2);
+        assert_eq!(&proc_sql[var_matches[0].clone()], "@run_tag");
+        assert_eq!(&proc_sql[var_matches[1].clone()], "@RUN_TAG");
+
+        // Caret on SQL keyword (`SELECT`) produces no noise highlights.
+        let sel_pos = proc_sql.find("SELECT COUNT").unwrap() + 2;
+        assert!(symbol_occurrences(proc_sql, sel_pos..sel_pos).is_empty());
+
+        // Multi-line selection produces no occurrence highlights.
+        assert!(symbol_occurrences(proc_sql, 0..proc_sql.len()).is_empty());
+    }
+
+    #[test]
+    fn symbol_occurrences_scopes_local_variables_per_routine_in_multi_routine_script() {
+        let script = "\
+DELIMITER ;;
+CREATE PROCEDURE p1(IN p_id INT)
+BEGIN
+    DECLARE v_cnt INT DEFAULT 0;
+    SET v_cnt = p_id + 1;
+    SELECT v_cnt;
+END;;
+CREATE PROCEDURE p2(IN p_id INT)
+BEGIN
+    DECLARE v_cnt INT DEFAULT 10;
+    SELECT v_cnt + p_id;
+END;;
+DELIMITER ;";
+        let p1_vcnt = script.find("SET v_cnt").unwrap() + 4;
+        let p1_matches = symbol_occurrences(script, p1_vcnt..p1_vcnt + 5);
+        assert_eq!(p1_matches.len(), 3);
+        let p2_start = script.find("CREATE PROCEDURE p2").unwrap();
+        assert!(p1_matches.iter().all(|r| r.end <= p2_start));
+
+        let p2_vcnt = script[p2_start..].find("DECLARE v_cnt").unwrap() + p2_start + 8;
+        let p2_matches = symbol_occurrences(script, p2_vcnt..p2_vcnt + 5);
+        assert_eq!(p2_matches.len(), 2);
+        assert!(p2_matches.iter().all(|r| r.start >= p2_start));
     }
 }

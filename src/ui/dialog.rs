@@ -1617,6 +1617,12 @@ fn settings(
                                     );
                                     setting_toggle(
                                         ui,
+                                        tr("Highlight matching identifiers"),
+                                        tr("Highlight other occurrences of the selected parameter, variable, or identifier"),
+                                        &mut draft.editor.highlight_occurrences,
+                                    );
+                                    setting_toggle(
+                                        ui,
                                         tr("Trim trailing whitespace on save"),
                                         tr("Strip trailing spaces and tabs from each line when saving SQL files"),
                                         &mut draft.editor.trim_trailing_whitespace_on_save,
