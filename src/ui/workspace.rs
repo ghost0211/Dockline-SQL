@@ -270,6 +270,15 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                             Content::DataCompare(_) => {
                                 ui.label(text(tr("Data compare"), 11.5, palette().muted));
                             }
+                            Content::DataDictionary(_) => {
+                                ui.label(text(tr("Data dictionary"), 11.5, palette().muted));
+                            }
+                            Content::Codegen(_) => {
+                                ui.label(text(tr("Code generator"), 11.5, palette().muted));
+                            }
+                            Content::MockData(_) => {
+                                ui.label(text(tr("Mock data"), 11.5, palette().muted));
+                            }
                         }
                     }
                 });
@@ -412,6 +421,35 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         actions,
                     );
                 }
+                Content::DataDictionary(view) => {
+                    super::dev_tools_ui::show_data_dictionary(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                    );
+                }
+                Content::Codegen(view) => {
+                    super::dev_tools_ui::show_codegen(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                        actions,
+                    );
+                }
+                Content::MockData(view) => {
+                    super::dev_tools_ui::show_mock_data(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                        actions,
+                    );
+                }
             }
         });
 }
@@ -475,6 +513,9 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 Content::GlobalSearch(_) => Icon::Search,
                                 Content::DataTransfer(_) => Icon::Export,
                                 Content::DataCompare(_) => Icon::Table,
+                                Content::DataDictionary(_) => Icon::Export,
+                                Content::Codegen(_) => Icon::Query,
+                                Content::MockData(_) => Icon::Sparkles,
                             };
                             let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
                             let online = tab

@@ -915,7 +915,10 @@ impl App {
                 | Content::ErDiagram(_)
                 | Content::GlobalSearch(_)
                 | Content::DataTransfer(_)
-                | Content::DataCompare(_) => {}
+                | Content::DataCompare(_)
+                | Content::DataDictionary(_)
+                | Content::Codegen(_)
+                | Content::MockData(_) => {}
             }
         }
     }

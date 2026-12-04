@@ -158,6 +158,27 @@ fn collect_entries(app: &App, mode: PaletteMode, query: &str) -> Vec<PaletteEntr
     );
     push(
         "Command",
+        tr("Export data dictionary…").into(),
+        "Markdown / HTML / Word (.docx)".into(),
+        cmd_bonus + 2,
+        Action::OpenDataDictionary(None),
+    );
+    push(
+        "Command",
+        tr("Code generator…").into(),
+        "Java / MyBatis / Rust / TypeScript / Go / SQL".into(),
+        cmd_bonus + 2,
+        Action::OpenCodegen(None),
+    );
+    push(
+        "Command",
+        tr("Mock data generator…").into(),
+        tr("Generate realistic test rows respecting foreign keys").into(),
+        cmd_bonus + 2,
+        Action::OpenMockData(None),
+    );
+    push(
+        "Command",
         tr("SQL backup & large script restore…").into(),
         tr("Dump schema/tables or stream big .sql files").into(),
         cmd_bonus + 2,

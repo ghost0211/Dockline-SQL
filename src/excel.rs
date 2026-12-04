@@ -99,20 +99,20 @@ struct ZipEntry {
     local_header_offset: u32,
 }
 
-struct ZipWriter<W: Write + Seek> {
+pub(crate) struct ZipWriter<W: Write + Seek> {
     inner: W,
     entries: Vec<ZipEntry>,
 }
 
 impl<W: Write + Seek> ZipWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             entries: Vec::new(),
         }
     }
 
-    fn write_entry(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write_entry(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         let mut crc = Crc32::new();
         crc.update(data);
         let crc32 = crc.finalize();
@@ -181,7 +181,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> std::io::Result<()> {
+    pub(crate) fn finish(mut self) -> std::io::Result<()> {
         let cd_offset = u32::try_from(self.inner.stream_position()?)
             .map_err(|_| std::io::Error::other("ZIP archive exceeds 4 GiB"))?;
         for entry in &self.entries {

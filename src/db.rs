@@ -1220,6 +1220,12 @@ fn is_timeout_error(failure: &Failure) -> bool {
     lower.contains("timed out") || lower.contains("timeout")
 }
 
+pub type TableStructureWithFkSamples = (
+    TableStructure,
+    Vec<TableForeignKeyDef>,
+    std::collections::HashMap<String, Vec<String>>,
+);
+
 pub struct Workers {
     pub query: Sender<QueryJob>,
     pub browse: Sender<Browse>,
@@ -2351,6 +2357,95 @@ impl Workers {
             })();
             let _ = tx.send(res);
             wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn load_table_structure_with_fk_samples_async(
+        &self,
+        schema: String,
+        table: String,
+    ) -> Result<Receiver<Result<TableStructureWithFkSamples, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| {
+                let mut conn = Conn::new(ep.browse_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                let structure = load_table_structure(&mut conn, &schema, &table)?;
+                let fks =
+                    load_table_foreign_keys(&mut conn, &schema, Some(&table)).unwrap_or_default();
+                let mut fk_samples = std::collections::HashMap::new();
+                for fk in &fks {
+                    if fk.columns.len() == 1 && fk.referenced_columns.len() == 1 {
+                        let ref_sc = if fk.referenced_schema.is_empty() {
+                            schema.as_str()
+                        } else {
+                            fk.referenced_schema.as_str()
+                        };
+                        let sql = format!(
+                            "SELECT DISTINCT CAST({} AS CHAR) FROM {}.{} WHERE {} IS NOT NULL LIMIT 500",
+                            identifier(&fk.referenced_columns[0]),
+                            identifier(ref_sc),
+                            identifier(&fk.referenced_table),
+                            identifier(&fk.referenced_columns[0]),
+                        );
+                        if let Ok(vals) = conn.query::<String, _>(sql)
+                            && !vals.is_empty()
+                        {
+                            fk_samples.insert(fk.columns[0].to_ascii_lowercase(), vals);
+                        }
+                    }
+                }
+                Ok((structure, fks, fk_samples))
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn start_mock_insert(
+        &self,
+        plan: crate::dev_tools::MockPlan,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Receiver<crate::dev_tools::MockProgress>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        if ep.read_only {
+            return Err(
+                "Mock data insert is blocked because this connection is in read-only mode.".into(),
+            );
+        }
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            match Conn::new(ep.bulk_opts) {
+                Ok(mut conn) => {
+                    crate::dev_tools::run_mock_insert(&mut conn, &plan, &cancel, |p| {
+                        let _ = tx.send(p);
+                        wake.request_repaint();
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(crate::dev_tools::MockProgress::Error(err.to_string()));
+                    wake.request_repaint();
+                }
+            }
         });
         Ok(rx)
     }

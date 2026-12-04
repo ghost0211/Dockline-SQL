@@ -4,6 +4,7 @@ mod ai;
 mod backup;
 mod data_tools;
 mod db;
+mod dev_tools;
 mod excel;
 mod explain;
 mod import;

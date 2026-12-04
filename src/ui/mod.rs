@@ -9,6 +9,7 @@ mod chart;
 mod chrome;
 mod console;
 mod data_tools_ui;
+mod dev_tools_ui;
 mod dialog;
 mod editor;
 mod edits;
@@ -235,6 +236,9 @@ enum Content {
     GlobalSearch(Box<data_tools_ui::GlobalSearchView>),
     DataTransfer(Box<data_tools_ui::DataTransferView>),
     DataCompare(Box<data_tools_ui::DataCompareView>),
+    DataDictionary(Box<dev_tools_ui::DataDictionaryView>),
+    Codegen(Box<dev_tools_ui::CodegenView>),
+    MockData(Box<dev_tools_ui::MockDataView>),
 }
 
 struct Tab {
@@ -589,6 +593,9 @@ enum Action {
         table: String,
         where_clause: String,
     },
+    OpenDataDictionary(Option<(String, String)>),
+    OpenCodegen(Option<(String, String, String)>),
+    OpenMockData(Option<(String, String, String)>),
 }
 
 pub struct App {
@@ -2459,7 +2466,10 @@ impl App {
             | Content::ErDiagram(_)
             | Content::GlobalSearch(_)
             | Content::DataTransfer(_)
-            | Content::DataCompare(_) => false,
+            | Content::DataCompare(_)
+            | Content::DataDictionary(_)
+            | Content::Codegen(_)
+            | Content::MockData(_) => false,
         }
     }
 
@@ -4002,6 +4012,123 @@ impl App {
                     insp.data_page = 0;
                 }
                 self.inspect(db::Inspection::Data, true);
+            }
+            Action::OpenDataDictionary(target) => {
+                let (pid, sc) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s)
+                });
+                let mut view = dev_tools_ui::DataDictionaryView::new(pid.clone(), sc.clone());
+                if !sc.is_empty()
+                    && let Some(sess) = self.sessions.get(&pid).filter(|s| s.info.is_some())
+                    && let Ok(rx) = sess.workers.load_schema_snapshot_async(sc.clone())
+                {
+                    view.loading = true;
+                    view.rx = Some(rx);
+                }
+                let id = self.next;
+                self.next += 1;
+                let title = if sc.is_empty() {
+                    tr("Data dictionary").into()
+                } else {
+                    msg!("Dictionary · {sc}", "数据字典 · {sc}")
+                };
+                self.tabs.push(Tab {
+                    id,
+                    name: title,
+                    profile: (!pid.is_empty()).then_some(pid),
+                    content: Content::DataDictionary(Box::new(view)),
+                });
+                self.active = id;
+            }
+            Action::OpenCodegen(target) => {
+                let (pid, sc, tb) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s, String::new())
+                });
+                let mut view = dev_tools_ui::CodegenView::new(pid.clone(), sc.clone(), tb.clone());
+                if !sc.is_empty()
+                    && !tb.is_empty()
+                    && let Some(sess) = self.sessions.get(&pid).filter(|s| s.info.is_some())
+                    && let Ok(rx) = sess
+                        .workers
+                        .load_table_structure_with_fk_samples_async(sc.clone(), tb.clone())
+                {
+                    view.loading = true;
+                    view.rx = Some(rx);
+                }
+                let id = self.next;
+                self.next += 1;
+                let title = if tb.is_empty() {
+                    tr("Code generator").into()
+                } else {
+                    msg!("Codegen · {tb}", "代码生成 · {tb}")
+                };
+                self.tabs.push(Tab {
+                    id,
+                    name: title,
+                    profile: (!pid.is_empty()).then_some(pid),
+                    content: Content::Codegen(Box::new(view)),
+                });
+                self.active = id;
+            }
+            Action::OpenMockData(target) => {
+                let (pid, sc, tb) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s, String::new())
+                });
+                let mut view = dev_tools_ui::MockDataView::new(pid.clone(), sc.clone(), tb.clone());
+                if !sc.is_empty()
+                    && !tb.is_empty()
+                    && let Some(sess) = self.sessions.get(&pid).filter(|s| s.info.is_some())
+                    && let Ok(rx) = sess
+                        .workers
+                        .load_table_structure_with_fk_samples_async(sc.clone(), tb.clone())
+                {
+                    view.loading = true;
+                    view.load_rx = Some(rx);
+                }
+                let id = self.next;
+                self.next += 1;
+                let title = if tb.is_empty() {
+                    tr("Mock data").into()
+                } else {
+                    msg!("Mock · {tb}", "测试数据 · {tb}")
+                };
+                self.tabs.push(Tab {
+                    id,
+                    name: title,
+                    profile: (!pid.is_empty()).then_some(pid),
+                    content: Content::MockData(Box::new(view)),
+                });
+                self.active = id;
             }
         }
     }

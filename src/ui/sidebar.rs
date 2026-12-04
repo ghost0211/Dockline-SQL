@@ -708,6 +708,13 @@ fn schema_tree(
                     actions.push(Action::OpenDataTransfer(Some((id.into(), schema.clone()))));
                     ui.close();
                 }
+                if ui.button(tr("Export data dictionary…")).clicked() {
+                    actions.push(Action::OpenDataDictionary(Some((
+                        id.into(),
+                        schema.clone(),
+                    ))));
+                    ui.close();
+                }
                 if ui.button(tr("Backup schema (.sql)…")).clicked() {
                     actions.push(Action::OpenBackupForSchema(id.into(), schema.clone()));
                     ui.close();
@@ -996,6 +1003,23 @@ fn object_row(
         if object.kind == db::ObjectKind::Table && ui.button(tr("Compare table data…")).clicked()
         {
             actions.push(Action::OpenDataCompare(Some((
+                id.into(),
+                object.schema.clone(),
+                object.name.clone(),
+            ))));
+            ui.close();
+        }
+        if object.kind == db::ObjectKind::Table && ui.button(tr("Generate code…")).clicked() {
+            actions.push(Action::OpenCodegen(Some((
+                id.into(),
+                object.schema.clone(),
+                object.name.clone(),
+            ))));
+            ui.close();
+        }
+        if object.kind == db::ObjectKind::Table && ui.button(tr("Generate mock data…")).clicked()
+        {
+            actions.push(Action::OpenMockData(Some((
                 id.into(),
                 object.schema.clone(),
                 object.name.clone(),

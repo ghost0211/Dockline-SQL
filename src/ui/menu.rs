@@ -71,7 +71,10 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         | Content::ErDiagram(_)
         | Content::GlobalSearch(_)
         | Content::DataTransfer(_)
-        | Content::DataCompare(_) => false,
+        | Content::DataCompare(_)
+        | Content::DataDictionary(_)
+        | Content::Codegen(_)
+        | Content::MockData(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -650,6 +653,30 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 "",
                                 connected,
                                 Action::OpenDataCompare(None),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Export data dictionary…"),
+                                "",
+                                connected,
+                                Action::OpenDataDictionary(None),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Code generator…"),
+                                "",
+                                connected,
+                                Action::OpenCodegen(None),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Mock data generator…"),
+                                "",
+                                connected,
+                                Action::OpenMockData(None),
                             );
                             item(
                                 ui,
