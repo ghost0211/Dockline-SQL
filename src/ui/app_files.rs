@@ -335,13 +335,21 @@ impl App {
             .and_then(|id| self.sessions.get(id))
             .is_some_and(|s| s.info.is_some());
         let (has_grid, can_stream) = match &tab.content {
-            Content::Query(q) => (
-                q.report
-                    .as_ref()
-                    .and_then(|r| r.outputs.get(q.selected_output))
-                    .is_some_and(|o| matches!(o, db::Output::Grid(_))),
-                online && q.last_executed_sql.is_some(),
-            ),
+            Content::Query(q) => {
+                if let Some(pin_id) = q.active_pinned
+                    && q.pinned_results.iter().any(|p| p.id == pin_id)
+                {
+                    (true, false)
+                } else {
+                    (
+                        q.report
+                            .as_ref()
+                            .and_then(|r| r.outputs.get(q.selected_output))
+                            .is_some_and(|o| matches!(o, db::Output::Grid(_))),
+                        online && q.last_executed_sql.is_some(),
+                    )
+                }
+            }
             Content::Object(i) => (
                 i.kind != db::Inspection::Definition
                     && matches!(i.results.get(&i.kind), Some(Load::Ready(_))),
@@ -457,27 +465,42 @@ impl App {
             }
         }
         let grid_owned = match &tab.content {
-            Content::Query(query) => match query
-                .report
-                .as_ref()
-                .and_then(|report| report.outputs.get(query.selected_output))
-            {
-                Some(db::Output::Grid(grid)) => {
-                    let order = query
-                        .selections
-                        .get(&query.selected_output)
-                        .map(grid::Selection::column_order)
-                        .unwrap_or(&[]);
-                    if order.len() == grid.columns.len()
+            Content::Query(query) => {
+                if let Some(pin_id) = query.active_pinned
+                    && let Some(pinned) = query.pinned_results.iter().find(|p| p.id == pin_id)
+                {
+                    let order = pinned.selection.column_order();
+                    if order.len() == pinned.grid.columns.len()
                         && order.iter().enumerate().any(|(i, &src)| i != src)
                     {
-                        grid.reordered(order)
+                        pinned.grid.reordered(order)
                     } else {
-                        grid.clone()
+                        pinned.grid.clone()
+                    }
+                } else {
+                    match query
+                        .report
+                        .as_ref()
+                        .and_then(|report| report.outputs.get(query.selected_output))
+                    {
+                        Some(db::Output::Grid(grid)) => {
+                            let order = query
+                                .selections
+                                .get(&query.selected_output)
+                                .map(grid::Selection::column_order)
+                                .unwrap_or(&[]);
+                            if order.len() == grid.columns.len()
+                                && order.iter().enumerate().any(|(i, &src)| i != src)
+                            {
+                                grid.reordered(order)
+                            } else {
+                                grid.clone()
+                            }
+                        }
+                        _ => return,
                     }
                 }
-                _ => return,
-            },
+            }
             Content::Object(inspector) => match inspector.results.get(&inspector.kind) {
                 Some(Load::Ready(grid)) => {
                     let order = inspector

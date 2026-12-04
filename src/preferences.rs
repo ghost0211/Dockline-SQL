@@ -644,6 +644,8 @@ pub struct Preferences {
     pub history_limit: usize,
     pub default_tls: TlsMode,
     pub query_timeout_secs: u16,
+    pub keepalive_secs: u16,
+    pub auto_reconnect: bool,
     pub confirm_dangerous_sql: bool,
     pub confirm_production_writes: bool,
     pub check_updates_on_startup: bool,
@@ -671,6 +673,8 @@ impl Default for Preferences {
             history_limit: 60,
             default_tls: TlsMode::VerifyIdentity,
             query_timeout_secs: 300,
+            keepalive_secs: 30,
+            auto_reconnect: true,
             confirm_dangerous_sql: true,
             confirm_production_writes: true,
             check_updates_on_startup: true,
@@ -698,6 +702,7 @@ impl Preferences {
         self.history_limit = self.history_limit.min(500);
         self.zoom = self.zoom.clamp(75, 175);
         self.query_timeout_secs = self.query_timeout_secs.clamp(5, 3600);
+        self.keepalive_secs = self.keepalive_secs.min(600);
         self.ai.temperature = self.ai.temperature.clamp(0.0, 2.0);
         self.ai.max_schema_tables = self.ai.max_schema_tables.clamp(1, 50);
     }

@@ -197,6 +197,54 @@ impl Assist {
     }
 }
 
+pub(super) const SECONDARY_TAB_MASK: u64 = 1u64 << 63;
+
+pub(super) fn pane_editor_id(tab: u64, pane: super::EditorPane) -> u64 {
+    match pane {
+        super::EditorPane::Primary => tab & !SECONDARY_TAB_MASK,
+        super::EditorPane::Secondary => tab | SECONDARY_TAB_MASK,
+    }
+}
+
+fn real_tab(editor_tab: u64) -> u64 {
+    editor_tab & !SECONDARY_TAB_MASK
+}
+
+pub(super) fn has_focus(ctx: &Context, editor_tab: u64) -> bool {
+    ctx.memory(|m| m.has_focus(id(editor_tab)))
+}
+
+pub(super) fn with_secondary_pane<R>(query: &mut Query, f: impl FnOnce(&mut Query) -> R) -> R {
+    let mut secondary_assist = query
+        .secondary_assist
+        .take()
+        .unwrap_or_else(|| Box::new(Assist::default()));
+    std::mem::swap(&mut query.sql, &mut query.secondary_sql);
+    std::mem::swap(&mut query.assist, &mut secondary_assist);
+    let was_dirty = query.dirty;
+    let out = f(query);
+    query.dirty = was_dirty;
+    std::mem::swap(&mut query.sql, &mut query.secondary_sql);
+    std::mem::swap(&mut query.assist, &mut secondary_assist);
+    query.secondary_assist = Some(secondary_assist);
+    out
+}
+
+pub(super) fn with_active_pane<R>(
+    tab: u64,
+    query: &mut Query,
+    f: impl FnOnce(u64, &mut Query) -> R,
+) -> R {
+    if query.split_mode != super::EditorSplit::None
+        && query.active_pane == super::EditorPane::Secondary
+    {
+        let sec_tab = pane_editor_id(tab, super::EditorPane::Secondary);
+        with_secondary_pane(query, |q| f(sec_tab, q))
+    } else {
+        f(tab, query)
+    }
+}
+
 fn id(tab: u64) -> Id {
     Id::new(("sql-editor", tab))
 }
@@ -1319,7 +1367,7 @@ pub fn show(
                                     .clicked()
                                 {
                                     actions.push(Action::AiApplySql {
-                                        tab,
+                                        tab: real_tab(tab),
                                         sql: sql.clone(),
                                         mode: AiApplyMode::InsertAtCursor,
                                         close_inline: true,
@@ -1335,7 +1383,7 @@ pub fn show(
                                     .clicked()
                                 {
                                     actions.push(Action::AiApplySql {
-                                        tab,
+                                        tab: real_tab(tab),
                                         sql: sql.clone(),
                                         mode: AiApplyMode::ReplaceSelection,
                                         close_inline: true,
@@ -1345,7 +1393,7 @@ pub fn show(
                                     .clicked()
                                 {
                                     actions.push(Action::AiApplySql {
-                                        tab,
+                                        tab: real_tab(tab),
                                         sql: sql.clone(),
                                         mode: AiApplyMode::ReplaceAll,
                                         close_inline: true,
@@ -1367,7 +1415,10 @@ pub fn show(
             Stroke::new(1.0_f32, palette().border),
         );
         if let Some(prompt) = submit_prompt {
-            actions.push(Action::AiInlineGenerate { tab, prompt });
+            actions.push(Action::AiInlineGenerate {
+                tab: real_tab(tab),
+                prompt,
+            });
         }
         if close_ai {
             if query.assist.ai.running {
@@ -1589,7 +1640,7 @@ pub fn show(
             ui.close();
             restore_cursor_range(&ctx, tab, menu_range);
             actions.push(Action::VisualExplain {
-                tab,
+                tab: real_tab(tab),
                 analyze: false,
             });
         }
@@ -1978,7 +2029,7 @@ fn handle_ctrl_click(
     }
     ctx.set_cursor_icon(CursorIcon::PointingHand);
     if out.response.clicked_by(PointerButton::Primary) {
-        actions.push(Action::LookupDefinition(tab, object));
+        actions.push(Action::LookupDefinition(real_tab(tab), object));
         return true;
     }
     false
@@ -2486,6 +2537,16 @@ mod tests {
             explain: Default::default(),
             result_view_mode: Default::default(),
             chart: Default::default(),
+            form_filter: String::new(),
+            split_mode: Default::default(),
+            split_ratio: 0.5,
+            active_pane: Default::default(),
+            secondary_sql: String::new(),
+            secondary_assist: None,
+            pinned_results: Vec::new(),
+            active_pinned: None,
+            next_pin_id: 1,
+            timeout_override_secs: None,
         }
     }
 

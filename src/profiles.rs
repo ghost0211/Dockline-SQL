@@ -95,6 +95,14 @@ impl Default for SshConfig {
     }
 }
 
+fn default_keepalive_secs() -> u16 {
+    30
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Profile {
     pub id: String,
@@ -121,6 +129,15 @@ pub struct Profile {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshConfig>,
+    /// Per-connection query timeout override in seconds (None = inherit global preference, Some(0) = no limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_timeout_secs: Option<u16>,
+    /// Background idle keepalive ping interval in seconds (0 disables keepalive ping).
+    #[serde(default = "default_keepalive_secs")]
+    pub keepalive_secs: u16,
+    /// Automatically reconnect when an idle connection drops.
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
 }
 
 impl Default for Profile {
@@ -142,6 +159,9 @@ impl Default for Profile {
             note: String::new(),
             pinned: false,
             ssh: None,
+            query_timeout_secs: None,
+            keepalive_secs: default_keepalive_secs(),
+            auto_reconnect: true,
         }
     }
 }

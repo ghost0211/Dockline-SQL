@@ -1,6 +1,6 @@
 use super::locale::{msg, tr};
 use super::{
-    App, Content, Dialog, History, Load, Tab, request_objects, suggestions, table_editor, workspace,
+    App, Content, Dialog, Load, Tab, request_objects, suggestions, table_editor, workspace,
 };
 use crate::{db, updater};
 use std::sync::mpsc;
@@ -447,30 +447,19 @@ impl App {
                                 session.in_transaction = tx;
                             }
                         }
-                        let sensitive = crate::sql::contains_sensitive_secret(&sql);
-                        let reopen = !sensitive && sql.len() <= 128 * 1024;
-                        let sql = if sensitive {
-                            "/* [redacted sensitive statement] */".to_owned()
-                        } else if reopen {
-                            sql
-                        } else {
-                            format!("{}…", sql.chars().take(400).collect::<String>())
-                        };
-                        let timestamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        self.history.push_front(History {
-                            profile_id: id.clone(),
-                            connection: name.clone(),
-                            sql,
-                            elapsed: report.elapsed,
-                            error,
-                            reopen,
-                            timestamp,
-                        });
-                        self.history.truncate(self.settings.history_limit);
-                        self.save_workspace_async();
+                        let schema = self
+                            .tabs
+                            .iter()
+                            .find_map(|entry| match &entry.content {
+                                Content::Query(q) if entry.id == tab => q.schema.clone(),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                self.sessions
+                                    .get(&id)
+                                    .and_then(|s| s.default_schema.clone())
+                            });
+                        self.record_history(id.clone(), name.clone(), schema, sql, &report);
                     }
                     self.notice = Some((
                         if disconnect {
@@ -618,6 +607,25 @@ impl App {
                         true,
                     );
                 }
+                db::Event::Reconnected(info) => {
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                        && let Some(ded) = &mut q.dedicated
+                    {
+                        ded.info = Some(info.clone());
+                        ded.in_transaction = false;
+                    }
+                    self.notice(
+                        msg!(
+                            "Dedicated session reconnected · #{} · {conn_name}",
+                            "独立会话已自动重连 · #{} · {conn_name}",
+                            info.id
+                        ),
+                        false,
+                    );
+                }
                 db::Event::Executed { mut report, .. } => {
                     let error = report.failure.is_some();
                     let disconnected = report.failure.as_ref().is_some_and(|e| e.disconnected);
@@ -625,6 +633,24 @@ impl App {
                         if let db::Output::Grid(grid) = output {
                             self.enrich_grid_and_fetch_missing(&profile_id, grid);
                         }
+                    }
+                    let mut history_payload: Option<(Option<String>, String)> = None;
+                    if let Some(Tab {
+                        content: Content::Query(q),
+                        ..
+                    }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                        && let Some(sql) = q.last_executed_sql.clone()
+                    {
+                        history_payload = Some((q.schema.clone(), sql));
+                    }
+                    if let Some((schema, sql)) = history_payload {
+                        self.record_history(
+                            profile_id.clone(),
+                            conn_name.clone(),
+                            schema,
+                            sql,
+                            &report,
+                        );
                     }
                     if let Some(Tab {
                         content: Content::Query(q),

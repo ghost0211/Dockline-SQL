@@ -21,6 +21,9 @@ pub struct SavedTab {
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub result_fraction: Option<f32>,
+    pub split_mode: Option<String>,
+    pub secondary_sql: String,
+    pub timeout_override_secs: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -28,8 +31,11 @@ pub struct SavedTab {
 pub struct SavedHistory {
     pub profile_id: String,
     pub connection: String,
+    pub schema: Option<String>,
     pub sql: String,
     pub elapsed_ms: u64,
+    pub returned_rows: Option<u64>,
+    pub affected_rows: Option<u64>,
     pub error: bool,
     pub reopen: bool,
     pub timestamp: u64,
@@ -107,6 +113,14 @@ fn normalize_state(mut state: WorkspaceState) -> (WorkspaceState, Option<String>
             tab.sql.truncate(end);
             truncated_tabs += 1;
         }
+        if tab.secondary_sql.len() > MAX_SAVED_SQL {
+            let mut end = MAX_SAVED_SQL;
+            while end > 0 && !tab.secondary_sql.is_char_boundary(end) {
+                end -= 1;
+            }
+            tab.secondary_sql.truncate(end);
+            truncated_tabs += 1;
+        }
     }
     if truncated_tabs > 0 {
         warnings.push(format!(
@@ -167,13 +181,19 @@ mod tests {
                 path: None,
                 dirty: true,
                 result_fraction: Some(0.42),
+                split_mode: Some("vertical".into()),
+                secondary_sql: "SELECT 2;".into(),
+                timeout_override_secs: Some(30),
             }],
             active_index: 0,
             history: vec![SavedHistory {
                 profile_id: "p1".into(),
                 connection: "Local".into(),
+                schema: Some("erow_biz".into()),
                 sql: "SELECT 1;".into(),
                 elapsed_ms: 14,
+                returned_rows: Some(1),
+                affected_rows: None,
                 error: false,
                 reopen: true,
                 timestamp: 1_700_000_000,

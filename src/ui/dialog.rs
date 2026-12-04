@@ -197,6 +197,7 @@ pub struct Connection {
     ssh_password_edited: bool,
     port: String,
     ssh_port: String,
+    query_timeout: String,
     connect_only: bool,
     remember: bool,
     password_edited: bool,
@@ -222,9 +223,14 @@ impl Connection {
             .and_then(|id| profiles::password(id).ok())
             .unwrap_or_default();
         let ssh_port = profile.ssh.as_ref().map_or(22, |s| s.port).to_string();
+        let query_timeout = profile
+            .query_timeout_secs
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         Self {
             port: profile.port.to_string(),
             ssh_port,
+            query_timeout,
             profile,
             password,
             ssh_password,
@@ -275,6 +281,20 @@ impl Connection {
         } else {
             profile.ssh = None;
         }
+        let timeout_trimmed = self.query_timeout.trim();
+        if timeout_trimmed.is_empty() {
+            profile.query_timeout_secs = None;
+        } else {
+            let secs = timeout_trimmed
+                .parse::<u16>()
+                .ok()
+                .filter(|v| *v <= 3600)
+                .ok_or_else(|| {
+                    tr("Enter a query timeout between 0 (no limit) and 3600 seconds.").to_owned()
+                })?;
+            profile.query_timeout_secs = Some(secs);
+        }
+        profile.keepalive_secs = profile.keepalive_secs.min(600);
         if profile.name.is_empty() {
             profile.name = format!("{} @ {}", profile.user, profile.host);
         }
@@ -1898,6 +1918,24 @@ fn settings(
                                                     .suffix(" s"),
                                             );
                                         },
+                                    );
+                                    setting_row(
+                                        ui,
+                                        tr("Keepalive ping interval"),
+                                        tr("Send periodic ping on idle connections (0 disables)"),
+                                        |ui| {
+                                            ui.add(
+                                                DragValue::new(&mut draft.keepalive_secs)
+                                                    .range(0..=600)
+                                                    .suffix(" s"),
+                                            );
+                                        },
+                                    );
+                                    setting_toggle(
+                                        ui,
+                                        tr("Auto-reconnect idle connections"),
+                                        tr("Automatically reconnect and notify if the server drops an idle session"),
+                                        &mut draft.auto_reconnect,
                                     );
                                     setting_toggle(
                                         ui,
@@ -3877,6 +3915,32 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
                                 });
                                 ui.end_row();
                             }
+                            ui.label(text(tr("Timeout & keepalive"), 13.0, palette().ink));
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add_sized(
+                                        [88.0, 26.0],
+                                        TextEdit::singleline(&mut form.query_timeout)
+                                            .hint_text(tr("Default (s)")),
+                                    )
+                                    .on_hover_text(tr(
+                                        "Per-connection max_execution_time in seconds. Leave blank for global default, 0 for no limit.",
+                                    ))
+                                    .changed();
+                                ui.label(text(tr("Ping"), 12.0, palette().muted));
+                                changed |= ui
+                                    .add(
+                                        DragValue::new(&mut form.profile.keepalive_secs)
+                                            .range(0..=600)
+                                            .suffix("s"),
+                                    )
+                                    .on_hover_text(tr("Keepalive ping interval in seconds (0 disables)"))
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut form.profile.auto_reconnect, tr("Auto-reconnect"))
+                                    .changed();
+                            });
+                            ui.end_row();
                             ui.label(text(tr("SSH tunnel"), 13.0, palette().ink));
                             let mut ssh_enabled = form.profile.ssh.as_ref().is_some_and(|s| s.enabled);
                             if ui

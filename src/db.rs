@@ -177,6 +177,10 @@ impl Failure {
                 "Connection to MySQL server lost",
                 "The server closed the connection or query exceeded wait_timeout / max_allowed_packet. Reconnect and retry.",
             ),
+            3024 => (
+                "Query execution timeout (max_execution_time)",
+                "The statement exceeded the session max_execution_time limit. Increase the query timeout in the toolbar or optimize the query.",
+            ),
             3140 | 3141 => (
                 "Invalid JSON document",
                 "Validate that the JSON string uses double-quoted keys and valid JSON syntax.",
@@ -812,6 +816,9 @@ pub struct Run {
     pub row_limit: usize,
     pub auto_limit: bool,
     pub server_page: Option<(usize, usize)>,
+    /// Optional per-run server-side `SET SESSION max_execution_time` in milliseconds.
+    /// `None` uses the connection default; `Some(0)` disables the server timeout.
+    pub max_execution_time_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1050,9 +1057,33 @@ struct EndpointInfo {
     read_only: bool,
     tls_tunnel_downgraded: bool,
     tunnel: Option<Arc<ssh::Tunnel>>,
+    keepalive_secs: u16,
+    auto_reconnect: bool,
+    default_timeout_ms: Option<u64>,
 }
 
 type SharedEndpoint = Arc<Mutex<Option<EndpointInfo>>>;
+
+fn apply_max_execution_time(
+    conn: &mut Conn,
+    desired_ms: Option<u64>,
+    applied_ms: &mut Option<u64>,
+    supported: &mut bool,
+) {
+    if !*supported {
+        return;
+    }
+    let Some(ms) = desired_ms else {
+        return;
+    };
+    if *applied_ms == Some(ms) {
+        return;
+    }
+    match conn.query_drop(format!("SET SESSION max_execution_time = {ms}")) {
+        Ok(()) => *applied_ms = Some(ms),
+        Err(_) => *supported = false,
+    }
+}
 
 fn enforce_read_only(conn: &mut Conn) -> Result<(), Failure> {
     if conn
@@ -1137,13 +1168,25 @@ impl Workers {
             };
             let local_port = tunnel.as_ref().map(|t| t.local_port);
             let read_only = profile_clone.read_only;
+            let keepalive_secs = profile_clone.keepalive_secs.min(600);
+            let auto_reconnect = profile_clone.auto_reconnect;
+            let effective_timeout_secs: Option<u64> = match profile_clone.query_timeout_secs {
+                Some(0) => None,
+                Some(secs) => Some(u64::from(secs.max(5))),
+                None => Some(query_timeout.as_secs().max(5)),
+            };
+            let default_timeout_ms = Some(effective_timeout_secs.map_or(0, |s| s * 1000));
+            // Give the TCP socket read_timeout a 5s buffer above server-side max_execution_time
+            // so MySQL can cleanly return ERROR 3024 without tearing down the connection.
+            let socket_read_timeout =
+                effective_timeout_secs.map(|s| Duration::from_secs(s.saturating_add(5)));
             let tls_tunnel_downgraded =
                 local_port.is_some() && profile_clone.tls_mode() == TlsMode::VerifyIdentity;
             let query_opts = options(
                 &profile_clone,
                 password.clone(),
                 true,
-                Some(query_timeout.max(Duration::from_secs(5))),
+                socket_read_timeout,
                 local_port,
             );
             let browse_opts = options(
@@ -1163,6 +1206,9 @@ impl Workers {
                         read_only,
                         tls_tunnel_downgraded,
                         tunnel: tunnel.clone(),
+                        keepalive_secs,
+                        auto_reconnect,
+                        default_timeout_ms,
                     };
                     if let Ok(mut guard) = ep_query.lock() {
                         *guard = Some(ep_info.clone());
@@ -1175,8 +1221,55 @@ impl Workers {
                     let mut in_tx = false;
                     let mut autocommit = true;
                     let mut last_used = Instant::now();
+                    let mut applied_max_exec: Option<u64> = None;
+                    let mut max_exec_supported = true;
+                    let keepalive_interval = (keepalive_secs > 0)
+                        .then(|| Duration::from_secs(u64::from(keepalive_secs.max(5))));
 
-                    for job in jobs {
+                    loop {
+                        let job = match keepalive_interval {
+                            Some(interval) => match jobs.recv_timeout(interval) {
+                                Ok(job) => job,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if !in_tx && last_used.elapsed() >= interval {
+                                        if conn.ping().is_ok() {
+                                            last_used = Instant::now();
+                                        } else if auto_reconnect
+                                            && tunnel.as_ref().is_none_or(|t| t.is_alive())
+                                        {
+                                            if let Ok((mut new_conn, new_info)) = connect(
+                                                query_opts.clone(),
+                                                read_only,
+                                                tls_tunnel_downgraded,
+                                            ) {
+                                                if let Some(schema) = &active_schema {
+                                                    let _ = new_conn.query_drop(format!(
+                                                        "USE {}",
+                                                        identifier(schema)
+                                                    ));
+                                                }
+                                                conn = new_conn;
+                                                session_info = new_info.clone();
+                                                in_tx = false;
+                                                autocommit = true;
+                                                applied_max_exec = None;
+                                                max_exec_supported = true;
+                                                last_used = Instant::now();
+                                                sink.send(Event::Reconnected(new_info));
+                                            } else {
+                                                last_used = Instant::now();
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            },
+                            None => match jobs.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            },
+                        };
                         if !in_tx
                             && last_used.elapsed() > Duration::from_secs(25)
                             && conn.ping().is_err()
@@ -1232,8 +1325,9 @@ impl Workers {
                                 }
                                 break;
                             }
-                            if let Ok((mut new_conn, new_info)) =
-                                connect(query_opts.clone(), read_only, tls_tunnel_downgraded)
+                            if auto_reconnect
+                                && let Ok((mut new_conn, new_info)) =
+                                    connect(query_opts.clone(), read_only, tls_tunnel_downgraded)
                             {
                                 if let Some(schema) = &active_schema {
                                     let _ =
@@ -1243,6 +1337,8 @@ impl Workers {
                                 session_info = new_info.clone();
                                 in_tx = false;
                                 autocommit = true;
+                                applied_max_exec = None;
+                                max_exec_supported = true;
                                 sink.send(Event::Reconnected(new_info));
                             }
                         }
@@ -1283,6 +1379,14 @@ impl Workers {
                                         }
                                     }
                                 }
+                                let desired_timeout_ms =
+                                    run.max_execution_time_ms.or(default_timeout_ms);
+                                apply_max_execution_time(
+                                    &mut conn,
+                                    desired_timeout_ms,
+                                    &mut applied_max_exec,
+                                    &mut max_exec_supported,
+                                );
                                 let mut report = execute(
                                     &mut conn,
                                     &run.sql,
@@ -2091,8 +2195,8 @@ impl Workers {
             wake: self.cancel_events.wake.clone(),
         };
         thread::spawn(move || {
-            let _keep_tunnel = ep.tunnel;
-            let (mut conn, session_info) = match connect(
+            let tunnel = ep.tunnel.clone();
+            let (mut conn, mut _session_info) = match connect(
                 ep.query_opts.clone(),
                 ep.read_only,
                 ep.tls_tunnel_downgraded,
@@ -2103,11 +2207,80 @@ impl Workers {
                     return;
                 }
             };
-            sink.send(Event::Connected(Ok(session_info)));
+            sink.send(Event::Connected(Ok(_session_info.clone())));
             let mut active_schema: Option<String> = None;
             let mut in_tx = false;
             let mut autocommit = true;
-            for job in jobs {
+            let mut last_used = Instant::now();
+            let mut applied_max_exec: Option<u64> = None;
+            let mut max_exec_supported = true;
+            let keepalive_interval = (ep.keepalive_secs > 0)
+                .then(|| Duration::from_secs(u64::from(ep.keepalive_secs.max(5))));
+
+            loop {
+                let job = match keepalive_interval {
+                    Some(interval) => match jobs.recv_timeout(interval) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !in_tx && last_used.elapsed() >= interval {
+                                if conn.ping().is_ok() {
+                                    last_used = Instant::now();
+                                } else if ep.auto_reconnect
+                                    && tunnel.as_ref().is_none_or(|t| t.is_alive())
+                                {
+                                    if let Ok((mut new_conn, new_info)) = connect(
+                                        ep.query_opts.clone(),
+                                        ep.read_only,
+                                        ep.tls_tunnel_downgraded,
+                                    ) {
+                                        if let Some(schema) = &active_schema {
+                                            let _ = new_conn
+                                                .query_drop(format!("USE {}", identifier(schema)));
+                                        }
+                                        conn = new_conn;
+                                        _session_info = new_info.clone();
+                                        in_tx = false;
+                                        autocommit = true;
+                                        applied_max_exec = None;
+                                        max_exec_supported = true;
+                                        last_used = Instant::now();
+                                        sink.send(Event::Reconnected(new_info));
+                                    } else {
+                                        last_used = Instant::now();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
+                if !in_tx
+                    && last_used.elapsed() > Duration::from_secs(25)
+                    && conn.ping().is_err()
+                    && ep.auto_reconnect
+                    && tunnel.as_ref().is_none_or(|t| t.is_alive())
+                    && let Ok((mut new_conn, new_info)) = connect(
+                        ep.query_opts.clone(),
+                        ep.read_only,
+                        ep.tls_tunnel_downgraded,
+                    )
+                {
+                    if let Some(schema) = &active_schema {
+                        let _ = new_conn.query_drop(format!("USE {}", identifier(schema)));
+                    }
+                    conn = new_conn;
+                    _session_info = new_info.clone();
+                    in_tx = false;
+                    autocommit = true;
+                    applied_max_exec = None;
+                    max_exec_supported = true;
+                    sink.send(Event::Reconnected(new_info));
+                }
                 match job {
                     QueryJob::UseSchema { schema, notify } => {
                         let res = conn
@@ -2116,6 +2289,7 @@ impl Workers {
                         if res.is_ok() {
                             active_schema = Some(schema.clone());
                         }
+                        last_used = Instant::now();
                         sink.send(Event::SchemaChanged {
                             schema,
                             notify,
@@ -2141,6 +2315,7 @@ impl Workers {
                                 false,
                             )),
                         };
+                        last_used = Instant::now();
                         sink.send(Event::RowCounted { tab, result });
                     }
                     QueryJob::Execute(run) => {
@@ -2152,6 +2327,14 @@ impl Workers {
                         {
                             active_schema = Some(target.clone());
                         }
+                        let desired_timeout_ms =
+                            run.max_execution_time_ms.or(ep.default_timeout_ms);
+                        apply_max_execution_time(
+                            &mut conn,
+                            desired_timeout_ms,
+                            &mut applied_max_exec,
+                            &mut max_exec_supported,
+                        );
                         let mut report = execute(
                             &mut conn,
                             &run.sql,
@@ -2159,6 +2342,7 @@ impl Workers {
                             run.auto_limit,
                             run.server_page,
                         );
+                        last_used = Instant::now();
                         report.no_backslash_escapes = conn.no_backslash_escape();
                         let tx_hint = crate::sql::transaction_change(&run.sql);
                         if in_tx
@@ -3965,6 +4149,7 @@ mod tests {
                     row_limit: ROW_LIMIT,
                     auto_limit: true,
                     server_page: None,
+                    max_execution_time_ms: None,
                     sql:
                         "SHOW SESSION STATUS LIKE 'Ssl_version'; SELECT @@character_set_connection"
                             .into(),
@@ -4151,6 +4336,7 @@ mod tests {
                     row_limit,
                     auto_limit: true,
                     server_page: None,
+                    max_execution_time_ms: None,
                     sql: sql.to_owned(),
                 }))
                 .unwrap()

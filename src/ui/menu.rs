@@ -50,11 +50,16 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
     let busy = session.is_some_and(|s| s.running.is_some() || s.cancelling);
     let can_run = connected && !busy && query.is_some_and(|q| !q.sql.trim().is_empty());
     let can_export = tab.is_some_and(|tab| match &tab.content {
-        Content::Query(q) => q
-            .report
-            .as_ref()
-            .and_then(|r| r.outputs.get(q.selected_output))
-            .is_some_and(|o| matches!(o, db::Output::Grid(_))),
+        Content::Query(q) => {
+            if let Some(pin_id) = q.active_pinned {
+                q.pinned_results.iter().any(|p| p.id == pin_id)
+            } else {
+                q.report
+                    .as_ref()
+                    .and_then(|r| r.outputs.get(q.selected_output))
+                    .is_some_and(|o| matches!(o, db::Output::Grid(_)))
+            }
+        }
         Content::Object(i) => {
             i.kind != db::Inspection::Definition
                 && matches!(i.results.get(&i.kind), Some(Load::Ready(_)))

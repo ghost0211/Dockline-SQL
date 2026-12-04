@@ -102,6 +102,7 @@ impl Span {
     }
 }
 
+#[derive(Clone)]
 struct Columns {
     selected: BTreeSet<usize>,
     rows: usize,
@@ -116,7 +117,7 @@ pub(super) struct NumericStats {
     pub max: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Selection {
     range: Option<Span>,
     columns: Option<Columns>,
@@ -136,6 +137,7 @@ pub(super) struct Selection {
     row_order: Vec<usize>,
     cache_key: (usize, usize, Option<(usize, bool)>, String),
     scroll_to_cursor: bool,
+    pub form_row: usize,
 }
 
 impl Selection {
@@ -355,6 +357,17 @@ impl Selection {
     pub(super) fn active_source_cell(&self) -> Option<(usize, usize)> {
         let cell = self.cursor?;
         Some((self.source_row(cell.row)?, self.source_col(cell.col)))
+    }
+
+    pub(super) fn ordered_rows(&mut self, grid: &db::Grid) -> &[usize] {
+        self.ensure_view(grid);
+        &self.row_order
+    }
+
+    pub(super) fn sync_form_row_from_cursor(&mut self) {
+        if let Some(cell) = self.cursor {
+            self.form_row = self.page_start.saturating_add(cell.row);
+        }
     }
 
     fn selected_bounds(&self) -> Option<(Span, Vec<usize>)> {

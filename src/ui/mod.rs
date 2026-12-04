@@ -19,6 +19,7 @@ mod locale;
 mod menu;
 mod monitor;
 mod palette;
+mod record_view;
 mod result_diff;
 mod schema_diff_dialog;
 mod sidebar;
@@ -107,8 +108,63 @@ struct ObjectGroup {
 enum ResultViewMode {
     #[default]
     Grid,
+    Form,
     Chart,
     Explain,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EditorSplit {
+    #[default]
+    None,
+    Vertical,
+    Horizontal,
+}
+
+impl EditorSplit {
+    fn from_saved(s: Option<&str>) -> Self {
+        match s {
+            Some("vertical") => Self::Vertical,
+            Some("horizontal") => Self::Horizontal,
+            _ => Self::None,
+        }
+    }
+
+    fn as_saved(self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Vertical => Some("vertical".into()),
+            Self::Horizontal => Some("horizontal".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum EditorPane {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HistoryStatusFilter {
+    #[default]
+    All,
+    Success,
+    Error,
+}
+
+#[derive(Clone)]
+struct PinnedResult {
+    id: u64,
+    title: String,
+    sql_preview: String,
+    elapsed: Duration,
+    grid: db::Grid,
+    selection: grid::Selection,
+    view_mode: ResultViewMode,
+    chart: chart::ChartState,
+    form_filter: String,
 }
 
 struct Query {
@@ -134,6 +190,16 @@ struct Query {
     explain: Box<explain_view::ExplainTabState>,
     result_view_mode: ResultViewMode,
     chart: chart::ChartState,
+    form_filter: String,
+    split_mode: EditorSplit,
+    split_ratio: f32,
+    active_pane: EditorPane,
+    secondary_sql: String,
+    secondary_assist: Option<Box<editor::Assist>>,
+    pinned_results: Vec<PinnedResult>,
+    active_pinned: Option<u64>,
+    next_pin_id: u64,
+    timeout_override_secs: Option<u16>,
 }
 
 struct Inspector {
@@ -145,6 +211,8 @@ struct Inspector {
     data_order: String,
     data_page: usize,
     data_page_size: Option<usize>,
+    data_form_view: bool,
+    form_filter: String,
     edits: edits::TableEdits,
     foreign_keys: Vec<db::TableForeignKeyDef>,
     fk_rx: Option<mpsc::Receiver<Result<Vec<db::TableForeignKeyDef>, db::Failure>>>,
@@ -175,8 +243,11 @@ struct Tab {
 struct History {
     profile_id: String,
     connection: String,
+    schema: Option<String>,
     sql: String,
     elapsed: std::time::Duration,
+    returned_rows: Option<u64>,
+    affected_rows: Option<u64>,
     error: bool,
     reopen: bool,
     timestamp: u64,
@@ -476,6 +547,10 @@ enum Action {
         tab: u64,
         prompt: String,
     },
+    PinResultTab(u64),
+    ClosePinnedResult(u64, u64),
+    SetEditorSplit(u64, EditorSplit),
+    SetTabTimeout(u64, Option<u16>),
 }
 
 pub struct App {
@@ -494,6 +569,8 @@ pub struct App {
     preferred: Option<String>,
     filter: String,
     history_filter: String,
+    history_conn_filter: String,
+    history_status_filter: HistoryStatusFilter,
     notice: Option<(String, bool)>,
     history: VecDeque<History>,
     last_sql: HashMap<String, String>,
@@ -579,6 +656,8 @@ impl App {
             next: 1,
             filter: String::new(),
             history_filter: String::new(),
+            history_conn_filter: String::new(),
+            history_status_filter: HistoryStatusFilter::All,
             history: VecDeque::new(),
             last_sql: HashMap::new(),
             last_window_size: None,
@@ -610,8 +689,11 @@ impl App {
             app.history.push_back(History {
                 profile_id: item.profile_id,
                 connection: item.connection,
+                schema: item.schema,
                 sql: item.sql,
                 elapsed: std::time::Duration::from_millis(item.elapsed_ms),
+                returned_rows: item.returned_rows,
+                affected_rows: item.affected_rows,
                 error: item.error,
                 reopen: item.reopen,
                 timestamp: item.timestamp,
@@ -632,6 +714,7 @@ impl App {
                 } else {
                     tab.name
                 };
+                let split_mode = EditorSplit::from_saved(tab.split_mode.as_deref());
                 app.tabs.push(Tab {
                     id,
                     name,
@@ -659,6 +742,16 @@ impl App {
                         explain: Box::default(),
                         result_view_mode: ResultViewMode::Grid,
                         chart: chart::ChartState::default(),
+                        form_filter: String::new(),
+                        split_mode,
+                        split_ratio: 0.5,
+                        active_pane: EditorPane::Primary,
+                        secondary_sql: tab.secondary_sql,
+                        secondary_assist: None,
+                        pinned_results: Vec::new(),
+                        active_pinned: None,
+                        next_pin_id: 1,
+                        timeout_override_secs: tab.timeout_override_secs,
                     }),
                 });
             }
@@ -718,6 +811,9 @@ impl App {
                     path: q.path.clone(),
                     dirty: q.dirty,
                     result_fraction: q.result_fraction,
+                    split_mode: q.split_mode.as_saved(),
+                    secondary_sql: q.secondary_sql.clone(),
+                    timeout_override_secs: q.timeout_override_secs,
                 });
             }
         }
@@ -727,8 +823,11 @@ impl App {
             .map(|h| session_store::SavedHistory {
                 profile_id: h.profile_id.clone(),
                 connection: h.connection.clone(),
+                schema: h.schema.clone(),
                 sql: h.sql.clone(),
                 elapsed_ms: h.elapsed.as_millis() as u64,
+                returned_rows: h.returned_rows,
+                affected_rows: h.affected_rows,
                 error: h.error,
                 reopen: h.reopen,
                 timestamp: h.timestamp,
@@ -849,6 +948,16 @@ impl App {
                 explain: Box::default(),
                 result_view_mode: ResultViewMode::Grid,
                 chart: chart::ChartState::default(),
+                form_filter: String::new(),
+                split_mode: EditorSplit::None,
+                split_ratio: 0.5,
+                active_pane: EditorPane::Primary,
+                secondary_sql: String::new(),
+                secondary_assist: None,
+                pinned_results: Vec::new(),
+                active_pinned: None,
+                next_pin_id: 1,
+                timeout_override_secs: None,
             }),
         });
         self.active = id;
@@ -1751,6 +1860,12 @@ impl App {
             .sessions
             .get(&profile_id)
             .and_then(|s| s.default_schema.clone());
+        let tab_timeout_ms = self.tabs.iter().find_map(|t| match &t.content {
+            Content::Query(q) if t.id == tab_id => {
+                q.timeout_override_secs.map(|secs| u64::from(secs) * 1000)
+            }
+            _ => None,
+        });
         let has_dedicated = self.tabs.iter().any(|t| {
             t.id == tab_id && matches!(&t.content, Content::Query(q) if q.dedicated.is_some())
         });
@@ -1777,12 +1892,14 @@ impl App {
                         row_limit,
                         auto_limit,
                         server_page,
+                        max_execution_time_ms: tab_timeout_ms,
                     }))
                     .is_ok()
                 {
                     ded.running = true;
                     q.last_executed_sql = Some(sql.clone());
                     q.history = false;
+                    q.active_pinned = None;
                     if reset_count {
                         q.total_row_count = None;
                         q.counting_rows = false;
@@ -1828,6 +1945,7 @@ impl App {
                 row_limit: self.settings.results.query_rows,
                 auto_limit: self.settings.results.auto_limit,
                 server_page,
+                max_execution_time_ms: tab_timeout_ms,
             }))
             .is_err()
         {
@@ -1845,6 +1963,7 @@ impl App {
         {
             q.last_executed_sql = Some(sql.clone());
             q.history = false;
+            q.active_pinned = None;
             if reset_count {
                 q.total_row_count = None;
                 q.counting_rows = false;
@@ -1853,6 +1972,60 @@ impl App {
         }
         self.last_sql.insert(profile_id, sql);
         self.notice(tr("Running query…"), false);
+    }
+
+    fn record_history(
+        &mut self,
+        profile_id: String,
+        connection: String,
+        schema: Option<String>,
+        sql: String,
+        report: &db::RunReport,
+    ) {
+        let error = report.failure.is_some();
+        let mut grid_rows = 0u64;
+        let mut has_grid = false;
+        let mut affected_sum = 0u64;
+        let mut has_status = false;
+        for out in &report.outputs {
+            match out {
+                db::Output::Grid(g) => {
+                    has_grid = true;
+                    grid_rows = grid_rows.saturating_add(g.total_rows as u64);
+                }
+                db::Output::Status { affected, .. } => {
+                    has_status = true;
+                    affected_sum = affected_sum.saturating_add(*affected);
+                }
+            }
+        }
+        let sensitive = crate::sql::contains_sensitive_secret(&sql);
+        let reopen = !sensitive && sql.len() <= 128 * 1024;
+        let sql = if sensitive {
+            "/* [redacted sensitive statement] */".to_owned()
+        } else if reopen {
+            sql
+        } else {
+            format!("{}…", sql.chars().take(400).collect::<String>())
+        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.history.push_front(History {
+            profile_id,
+            connection,
+            schema,
+            sql,
+            elapsed: report.elapsed,
+            returned_rows: has_grid.then_some(grid_rows),
+            affected_rows: has_status.then_some(affected_sum),
+            error,
+            reopen,
+            timestamp,
+        });
+        self.history.truncate(self.settings.history_limit);
+        self.save_workspace_async();
     }
 
     fn run(&mut self, ctx: &Context, run_all: bool, explain: bool) {
@@ -1870,7 +2043,17 @@ impl App {
         let page_size = query
             .server_page_size
             .unwrap_or(self.settings.results.page_size);
-        let mut sql = editor::active_sql(ctx, tab_id, &query.sql, run_all);
+        let (editor_tab, sql_src) = if query.split_mode != EditorSplit::None
+            && query.active_pane == EditorPane::Secondary
+        {
+            (
+                editor::pane_editor_id(tab_id, EditorPane::Secondary),
+                query.secondary_sql.as_str(),
+            )
+        } else {
+            (tab_id, query.sql.as_str())
+        };
+        let mut sql = editor::active_sql(ctx, editor_tab, sql_src, run_all);
         if sql.trim().is_empty() {
             return;
         }
@@ -1937,6 +2120,8 @@ impl App {
                 data_order: String::new(),
                 data_page: 0,
                 data_page_size: None,
+                data_form_view: false,
+                form_filter: String::new(),
                 edits: edits::TableEdits::default(),
                 foreign_keys: Vec::new(),
                 fk_rx: None,
@@ -2748,7 +2933,9 @@ impl App {
                 let tab = self.active;
                 let editor_settings = self.settings.editor.clone();
                 if let Some(query) = self.active_query() {
-                    editor::command(ctx, tab, query, command, &editor_settings);
+                    editor::with_active_pane(tab, query, |ed_tab, q| {
+                        editor::command(ctx, ed_tab, q, command, &editor_settings);
+                    });
                 }
             }
             Action::View(change) => self.change_view(ctx, change),
@@ -2840,13 +3027,17 @@ impl App {
             Action::Find => {
                 let tab = self.active;
                 if let Some(query) = self.active_query() {
-                    editor::open_find(ctx, tab, query, false);
+                    editor::with_active_pane(tab, query, |ed_tab, q| {
+                        editor::open_find(ctx, ed_tab, q, false);
+                    });
                 }
             }
             Action::Replace => {
                 let tab = self.active;
                 if let Some(query) = self.active_query() {
-                    editor::open_find(ctx, tab, query, true);
+                    editor::with_active_pane(tab, query, |ed_tab, q| {
+                        editor::open_find(ctx, ed_tab, q, true);
+                    });
                 }
             }
             Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
@@ -3266,11 +3457,23 @@ impl App {
             }
             Action::VisualExplain { tab, analyze } => {
                 let target = self.tabs.iter().find_map(|t| match &t.content {
-                    Content::Query(q) if t.id == tab => Some((
-                        t.profile.clone()?,
-                        q.schema.clone(),
-                        editor::active_sql(ctx, tab, &q.sql, false),
-                    )),
+                    Content::Query(q) if t.id == tab => {
+                        let (ed_tab, src) = if q.split_mode != EditorSplit::None
+                            && q.active_pane == EditorPane::Secondary
+                        {
+                            (
+                                editor::pane_editor_id(tab, EditorPane::Secondary),
+                                q.secondary_sql.as_str(),
+                            )
+                        } else {
+                            (tab, q.sql.as_str())
+                        };
+                        Some((
+                            t.profile.clone()?,
+                            q.schema.clone(),
+                            editor::active_sql(ctx, ed_tab, src, false),
+                        ))
+                    }
                     _ => None,
                 });
                 let Some((pid, tab_schema, sql)) = target else {
@@ -3450,6 +3653,97 @@ impl App {
             Action::AiApproveProbe { sql } => self.approve_ai_probe(sql),
             Action::NlFilterSubmit { tab, prompt } => {
                 self.start_nl_where_filter(ctx, tab, prompt);
+            }
+            Action::PinResultTab(tab_id) => {
+                if let Some(Tab {
+                    content: Content::Query(q),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && let Some(report) = &q.report
+                    && let Some(db::Output::Grid(grid)) = report.outputs.get(q.selected_output)
+                {
+                    let pin_id = q.next_pin_id;
+                    q.next_pin_id += 1;
+                    let sql_src = q
+                        .last_executed_sql
+                        .as_deref()
+                        .unwrap_or(&q.sql)
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let short_sql: String = sql_src.chars().take(24).collect();
+                    let title = if short_sql.is_empty() {
+                        msg!("Pinned #{pin_id}", "固定 #{pin_id}")
+                    } else {
+                        msg!("#{pin_id} · {short_sql}", "#{pin_id} · {short_sql}")
+                    };
+                    let sel = q
+                        .selections
+                        .get(&q.selected_output)
+                        .cloned()
+                        .unwrap_or_default();
+                    let view_mode = match q.result_view_mode {
+                        ResultViewMode::Form => ResultViewMode::Form,
+                        ResultViewMode::Chart => ResultViewMode::Chart,
+                        _ => ResultViewMode::Grid,
+                    };
+                    q.pinned_results.push(PinnedResult {
+                        id: pin_id,
+                        title,
+                        sql_preview: sql_src,
+                        elapsed: report.elapsed,
+                        grid: grid.clone(),
+                        selection: sel,
+                        view_mode,
+                        chart: q.chart.clone(),
+                        form_filter: String::new(),
+                    });
+                    q.active_pinned = Some(pin_id);
+                    q.history = false;
+                    self.notice(
+                        tr("Pinned result tab — subsequent queries will not overwrite it."),
+                        false,
+                    );
+                }
+            }
+            Action::ClosePinnedResult(tab_id, pin_id) => {
+                if let Some(Tab {
+                    content: Content::Query(q),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    q.pinned_results.retain(|p| p.id != pin_id);
+                    if q.active_pinned == Some(pin_id) {
+                        q.active_pinned = None;
+                    }
+                }
+            }
+            Action::SetEditorSplit(tab_id, mode) => {
+                if let Some(Tab {
+                    content: Content::Query(q),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    q.split_mode = mode;
+                    if mode == EditorSplit::None {
+                        q.active_pane = EditorPane::Primary;
+                    } else if q.secondary_assist.is_none() {
+                        q.secondary_assist = Some(Box::default());
+                    }
+                    self.workspace_dirty = true;
+                }
+            }
+            Action::SetTabTimeout(tab_id, secs) => {
+                if let Some(Tab {
+                    content: Content::Query(q),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    q.timeout_override_secs = secs;
+                    self.workspace_dirty = true;
+                }
             }
         }
     }
