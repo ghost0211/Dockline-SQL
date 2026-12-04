@@ -2010,29 +2010,40 @@ fn query_view(
             query.active_pane = EditorPane::Primary;
         }
         let primary_active = query.active_pane == EditorPane::Primary;
+        let can_run_pane =
+            (info.is_some() || can_auto_connect) && running.is_none() && !cancelling && !connecting;
 
         let mut primary_ui = clipped_pane(&mut editor_pane, (tab, "editor-primary"), primary_rect);
         CentralPanel::default()
             .frame(frame(palette().surface, 0, 0))
             .show_inside(&mut primary_ui, |ui| {
-                let top_r = ui.max_rect();
-                if primary_active {
-                    ui.painter().hline(
-                        top_r.x_range(),
-                        top_r.top() + 1.0,
-                        Stroke::new(2.0_f32, palette().accent),
+                let prev_spacing_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                split_pane_header(ui, tr("Primary SQL"), primary_active, |ui| {
+                    if ui
+                        .add_enabled_ui(can_run_pane && !query.sql.trim().is_empty(), |ui| {
+                            button(ui, Some(Icon::Play), tr("Run"), ButtonKind::Ghost)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        query.active_pane = EditorPane::Primary;
+                        actions.push(Action::Run);
+                    }
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
+                    editor::show(
+                        ui,
+                        tab,
+                        query,
+                        focus && primary_active,
+                        connections.active.zip(session),
+                        connections.snippets,
+                        actions,
+                        &connections.settings.editor,
                     );
-                }
-                editor::show(
-                    ui,
-                    tab,
-                    query,
-                    focus && primary_active,
-                    connections.active.zip(session),
-                    connections.snippets,
-                    actions,
-                    &connections.settings.editor,
-                );
+                });
             });
 
         let mut secondary_ui =
@@ -2041,92 +2052,104 @@ fn query_view(
             .frame(frame(palette().surface, 0, 0))
             .show_inside(&mut secondary_ui, |ui| {
                 let sec_active = query.active_pane == EditorPane::Secondary;
-                let bar = frame(palette().canvas, 8, 2).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            text(
-                                tr("Split SQL"),
-                                11.5,
-                                if sec_active {
-                                    palette().accent
-                                } else {
-                                    palette().muted
-                                },
-                            )
-                            .strong(),
-                        );
-                        if sec_active {
-                            pill(ui, tr("Active"), palette().soft, palette().accent);
+                let prev_spacing_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                split_pane_header(ui, tr("Split SQL"), sec_active, |ui| {
+                    if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
+                        .on_hover_text(tr("Close split editor"))
+                        .clicked()
+                    {
+                        actions.push(Action::SetEditorSplit(tab, EditorSplit::None));
+                    }
+                    if button(ui, None, tr("Swap"), ButtonKind::Ghost)
+                        .on_hover_text(tr("Swap primary and split SQL"))
+                        .clicked()
+                    {
+                        std::mem::swap(&mut query.sql, &mut query.secondary_sql);
+                        query.dirty = true;
+                        query.assist.changed();
+                        if let Some(sa) = &mut query.secondary_assist {
+                            sa.changed();
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, Some(Icon::Close), "", ButtonKind::Ghost)
-                                .on_hover_text(tr("Close split editor"))
-                                .clicked()
-                            {
-                                actions.push(Action::SetEditorSplit(tab, EditorSplit::None));
-                            }
-                            if button(ui, None, tr("Swap"), ButtonKind::Ghost)
-                                .on_hover_text(tr("Swap primary and split SQL"))
-                                .clicked()
-                            {
-                                std::mem::swap(&mut query.sql, &mut query.secondary_sql);
-                                query.dirty = true;
-                                query.assist.changed();
-                                if let Some(sa) = &mut query.secondary_assist {
-                                    sa.changed();
-                                }
-                            }
-                            if button(ui, None, tr("Copy main"), ButtonKind::Ghost)
-                                .on_hover_text(tr("Copy SQL from primary editor into split pane"))
-                                .clicked()
-                            {
-                                query.secondary_sql = query.sql.clone();
-                                if let Some(sa) = &mut query.secondary_assist {
-                                    sa.changed();
-                                }
-                            }
-                            if ui
-                                .add_enabled_ui(
-                                    info.is_some()
-                                        && running.is_none()
-                                        && !cancelling
-                                        && !query.secondary_sql.trim().is_empty(),
-                                    |ui| button(ui, Some(Icon::Play), tr("Run"), ButtonKind::Ghost),
-                                )
-                                .inner
-                                .clicked()
-                            {
-                                query.active_pane = EditorPane::Secondary;
-                                actions.push(Action::Run);
-                            }
-                        });
+                    }
+                    if button(ui, None, tr("Copy main"), ButtonKind::Ghost)
+                        .on_hover_text(tr("Copy SQL from primary editor into split pane"))
+                        .clicked()
+                    {
+                        query.secondary_sql = query.sql.clone();
+                        if let Some(sa) = &mut query.secondary_assist {
+                            sa.changed();
+                        }
+                    }
+                    if ui
+                        .add_enabled_ui(
+                            can_run_pane && !query.secondary_sql.trim().is_empty(),
+                            |ui| button(ui, Some(Icon::Play), tr("Run"), ButtonKind::Ghost),
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        query.active_pane = EditorPane::Secondary;
+                        actions.push(Action::Run);
+                    }
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
+                    editor::with_secondary_pane(query, |q| {
+                        editor::show(
+                            ui,
+                            sec_tab,
+                            q,
+                            focus && sec_active,
+                            connections.active.zip(session),
+                            connections.snippets,
+                            actions,
+                            &connections.settings.editor,
+                        );
                     });
                 });
-                ui.painter().hline(
-                    bar.response.rect.x_range(),
-                    bar.response.rect.bottom() - 0.5,
-                    Stroke::new(1.0_f32, palette().border),
-                );
-                if sec_active {
-                    ui.painter().hline(
-                        bar.response.rect.x_range(),
-                        bar.response.rect.top() + 1.0,
-                        Stroke::new(2.0_f32, palette().accent),
-                    );
-                }
-                editor::with_secondary_pane(query, |q| {
-                    editor::show(
-                        ui,
-                        sec_tab,
-                        q,
-                        focus && sec_active,
-                        connections.active.zip(session),
-                        connections.snippets,
-                        actions,
-                        &connections.settings.editor,
-                    );
-                });
             });
+    }
+}
+
+const SPLIT_HEADER_HEIGHT: f32 = 26.0;
+
+fn split_pane_header(ui: &mut Ui, title: &str, active: bool, right_controls: impl FnOnce(&mut Ui)) {
+    let bar = frame(palette().canvas, 8, 0).show(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), SPLIT_HEADER_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    text(
+                        title,
+                        11.5,
+                        if active {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        },
+                    )
+                    .strong(),
+                );
+                if active {
+                    pill(ui, tr("Active pane"), palette().soft, palette().accent);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), right_controls);
+            },
+        );
+    });
+    ui.painter().hline(
+        bar.response.rect.x_range(),
+        bar.response.rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+    if active {
+        ui.painter().hline(
+            bar.response.rect.x_range(),
+            bar.response.rect.top() + 1.0,
+            Stroke::new(2.0_f32, palette().accent),
+        );
     }
 }
 
@@ -3730,5 +3753,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn vertical_split_editor_aligns_line_numbers_across_both_panes() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.tabs.clear();
+        app.new_query("SELECT 1;\nSELECT 2;\n".into(), None, None);
+        if let Some(q) = app.active_query() {
+            q.split_mode = EditorSplit::Vertical;
+            q.secondary_sql = "SELECT 1;\nSELECT 2;\n".into();
+        }
+        let mut run_once = || {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut actions = Vec::new();
+                    show(ctx, &mut app, &mut actions);
+                },
+            )
+        };
+        let _ = run_once();
+        let out = run_once();
+
+        fn collect_text_positions(shape: &Shape, needle: &str, out: &mut Vec<Pos2>) {
+            match shape {
+                Shape::Text(t) if t.galley.text() == needle => out.push(t.pos),
+                Shape::Vec(list) => {
+                    for s in list {
+                        collect_text_positions(s, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut line1_positions = Vec::new();
+        for cs in &out.shapes {
+            collect_text_positions(&cs.shape, "1", &mut line1_positions);
+        }
+        line1_positions.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(
+            line1_positions.len() >= 2,
+            "expected line number '1' in both split panes, found {line1_positions:?}"
+        );
+        let left_y = line1_positions[0].y;
+        let right_y = line1_positions[line1_positions.len() - 1].y;
+        assert!(
+            (left_y - right_y).abs() < 0.5,
+            "vertical split line 1 must align vertically: left_y={left_y}, right_y={right_y}"
+        );
     }
 }

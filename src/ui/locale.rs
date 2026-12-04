@@ -1732,6 +1732,8 @@ pub(super) fn tr(text: &str) -> &str {
         "Single editor" => "单编辑器",
         "Split side by side" => "左右分屏",
         "Split top and bottom" => "上下分屏",
+        "Primary SQL" => "主区 SQL",
+        "Active pane" => "当前",
         "Split SQL" => "分屏 SQL",
         "Close split editor" => "关闭分屏编辑器",
         "Swap" => "互换",
