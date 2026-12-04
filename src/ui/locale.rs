@@ -1673,6 +1673,420 @@ pub(super) fn tr(text: &str) -> &str {
         "AI proposed a read-only database probe. Review and click Approve in the AI panel." => {
             "AI 提出了一条只读探测查询，请在右侧 AI 面板审核并点击批准执行。"
         }
+        // Phase 1: Timeout, keepalive, history metadata, split editor, pinned results, record form
+        "Timeout & keepalive" => "超时与保活",
+        "Default (s)" => "默认(秒)",
+        "Per-connection max_execution_time in seconds. Leave blank for global default, 0 for no limit." => {
+            "按连接设置服务端 max_execution_time（秒）。留空继承全局默认，0 表示不限。"
+        }
+        "Ping" => "心跳",
+        "Keepalive ping interval" => "保活心跳间隔",
+        "Keepalive ping interval in seconds (0 disables)" => "空闲保活心跳间隔秒数（0 表示禁用）",
+        "Send periodic ping on idle connections (0 disables)" => {
+            "对空闲连接定期发送 ping 保活（0 表示禁用）"
+        }
+        "Auto-reconnect" => "自动重连",
+        "Auto-reconnect idle connections" => "空闲断线自动重连",
+        "Automatically reconnect and notify if the server drops an idle session" => {
+            "空闲会话被服务端断开时自动重连并通知"
+        }
+        "Enter a query timeout between 0 (no limit) and 3600 seconds." => {
+            "请输入 0（不限）到 3600 之间的查询超时秒数。"
+        }
+        "Query timeout (max_execution_time)" => "查询超时（max_execution_time）",
+        "Query execution timeout (max_execution_time)" => "查询执行超时（max_execution_time）",
+        "The statement exceeded the session max_execution_time limit. Increase the query timeout in the toolbar or optimize the query." => {
+            "语句超过了会话的 max_execution_time 限制。请在工具栏调大超时时间或优化 SQL。"
+        }
+        "Per-tab server query timeout (SET SESSION max_execution_time)" => {
+            "当前标签页服务端查询超时（SET SESSION max_execution_time）"
+        }
+        "Default (No limit)" => "默认（不限）",
+        "No limit (0)" => "不限（0）",
+        "No timeout" => "无超时",
+        "No timeout*" => "无超时*",
+        "Split" => "分屏",
+        "Split ◫" => "左右分屏",
+        "Split ⬓" => "上下分屏",
+        "Single editor" => "单编辑器",
+        "Split side by side" => "左右分屏",
+        "Split top and bottom" => "上下分屏",
+        "Split SQL" => "分屏 SQL",
+        "Close split editor" => "关闭分屏编辑器",
+        "Swap" => "互换",
+        "Swap primary and split SQL" => "互换主编辑器与分屏 SQL",
+        "Copy main" => "复制主区",
+        "Copy SQL from primary editor into split pane" => "将主编辑器 SQL 复制到分屏面板",
+        "Drag to resize split editors" => "拖动调整分屏编辑器比例",
+        "Form" => "表单",
+        "Grid" => "网格",
+        "Single-record vertical form view" => "单行纵向表单视图",
+        "First record" => "第一条记录",
+        "Last record" => "最后一条记录",
+        "Marked for DELETE" => "已标记删除",
+        "Filter fields…" => "筛选字段…",
+        "Copy record" => "复制整行",
+        "Copy as JSON" => "复制为 JSON",
+        "Copy as \\G vertical text" => "复制为 \\G 纵向文本",
+        "Copy as SQL INSERT" => "复制为 SQL INSERT",
+        "Undo delete" => "撤销删除",
+        "Delete row" => "删除行",
+        "Edited" => "已编辑",
+        "Truncated (>64 KiB)" => "已截断（>64 KiB）",
+        "Compact JSON" => "压缩 JSON",
+        "Format JSON" => "格式化 JSON",
+        "Revert" => "撤销",
+        "No rows to display" => "暂无可显示的行",
+        "Execute a query or adjust filters to inspect records in form view." => {
+            "执行查询或调整筛选条件后，可在此以单行表单查看记录。"
+        }
+        "No matching fields" => "无匹配字段",
+        "Try clearing the field filter." => "请尝试清空字段筛选条件。",
+        "No tabular result for form view" => "当前没有可表单展示的结果集",
+        "Run a SELECT query to inspect rows one record at a time." => {
+            "运行 SELECT 查询即可按单行表单逐条查看字段。"
+        }
+        "Pin tab" => "固定标签",
+        "Baseline" => "设为基准",
+        "Keep this result in an independent tab so future queries will not overwrite it" => {
+            "将当前结果集固定为独立结果标签，后续执行新查询不会被覆盖"
+        }
+        "Close pinned result tab" => "关闭固定结果标签",
+        "Pinned result tab — subsequent queries will not overwrite it." => {
+            "已固定为独立结果标签，后续执行查询不会覆盖该结果。"
+        }
+        "Filter SQL, connection, or schema…" => "按 SQL、连接或库名筛选…",
+        "All connections" => "全部连接",
+        "Succeeded" => "成功",
+        "Errors" => "失败",
+        "Error" => "错误",
+        "EXPLAIN" => "执行计划",
+        // Phase 2: Table maintenance & Monitor diagnostics
+        "Locks & deadlocks" => "锁与死锁",
+        "Slow / Top SQL" => "慢 SQL / Top SQL",
+        "Tables & indexes" => "表空间与索引",
+        "Replication & binlog" => "复制与 Binlog",
+        "Maintenance" => "表维护",
+        "Analyze table" => "分析表 (ANALYZE)",
+        "Check table" => "检查表 (CHECK)",
+        "Optimize table" => "优化表 (OPTIMIZE)",
+        "Repair table" => "修复表 (REPAIR)",
+        "Loading lock waits & InnoDB status…" => "正在加载锁等待与 InnoDB 状态…",
+        "Could not load lock diagnostics" => "无法加载锁诊断信息",
+        "Lock waits" => "锁等待",
+        "Active blocked requests" => "当前被阻塞请求数",
+        "Root blockers" => "根阻塞会话",
+        "Sessions holding blocking locks" => "持有阻塞锁的源头会话",
+        "Max wait time" => "最大等待时长",
+        "Longest blocked wait" => "当前最长锁等待时间",
+        "Latest deadlock" => "最近死锁",
+        "Recorded" => "存在记录",
+        "None" => "无",
+        "From SHOW ENGINE INNODB STATUS" => "来自 SHOW ENGINE INNODB STATUS",
+        "CONFIRM" => "确认",
+        "Blocking chains" => "阻塞链视图",
+        "KILL QUERY" => "中断语句",
+        "KILL blocker" => "断开阻塞会话",
+        "KILL blocking query" => "中断阻塞语句 (KILL QUERY)",
+        "KILL blocking session" => "断开阻塞会话 (KILL)",
+        "Active data locks" => "当前活跃锁",
+        "Filter locks…" => "筛选锁信息…",
+        "Copy deadlock log" => "复制死锁日志",
+        "Analyze deadlock with AI" => "交由 AI 分析死锁",
+        "No deadlock detected" => "未检测到死锁记录",
+        "SHOW ENGINE INNODB STATUS does not currently contain a LATEST DETECTED DEADLOCK section." => {
+            "当前 SHOW ENGINE INNODB STATUS 输出中未包含最近死锁记录。"
+        }
+        "Waiting PID" => "等待 PID",
+        "Blocker PID" => "阻塞 PID",
+        "Wait (s)" => "等待(秒)",
+        "Table / Index" => "表 / 索引",
+        "Lock mode" => "锁模式",
+        "Waiting SQL" => "等待语句",
+        "Blocking SQL" => "阻塞语句",
+        "Loading Top / Slow SQL digests…" => "正在加载慢 SQL / Top SQL 统计…",
+        "Could not load Slow / Top SQL" => "无法加载慢 SQL 统计",
+        "Filter SQL digest or schema…" => "按 SQL 摘要或库名筛选…",
+        "Sort by:" => "排序：",
+        "Total time" => "总耗时",
+        "Avg time" => "平均耗时",
+        "Exec count" => "执行次数",
+        "Rows examined" => "扫描行数",
+        "Full scans" => "全表扫描",
+        "Visual EXPLAIN" => "可视化执行计划",
+        "Open in Query" => "在查询页打开",
+        "EXPLAIN query" => "执行计划分析",
+        "Execs" => "次数",
+        "Total ms" => "总耗时 ms",
+        "Avg ms" => "均耗时 ms",
+        "Max ms" => "最大 ms",
+        "Digest SQL" => "SQL 摘要",
+        "Analyzing table storage & index health…" => "正在分析表空间与索引健康度…",
+        "Could not load table & index health" => "无法加载表空间与索引健康信息",
+        "Total storage" => "总占用空间",
+        "Reclaimable space" => "可回收碎片空间",
+        "Index findings" => "索引诊断项",
+        "Unused & redundant indexes" => "未使用与冗余索引",
+        "Unused indexes" => "未使用索引",
+        "Redundant indexes" => "冗余索引",
+        "Filter table or index…" => "筛选表名或索引…",
+        "Open SQL in Query" => "在查询页打开 SQL",
+        "Inspect" => "查看表",
+        "Est. rows" => "估算行数",
+        "Data MB" => "数据 MB",
+        "Index MB" => "索引 MB",
+        "Total MB" => "总大小 MB",
+        "Free MB" => "碎片 MB",
+        "Frag %" => "碎片率",
+        "Loading replication & binary log status…" => "正在加载主从复制与 Binlog 状态…",
+        "Could not load replication status" => "无法加载复制状态",
+        "Replication role" => "复制角色",
+        "Standalone / Primary" => "单机 / 主库",
+        "Replica" => "从库",
+        "No upstream source" => "无上游主库",
+        "IO / SQL threads" => "IO / SQL 线程",
+        "Replication worker state" => "复制线程运行状态",
+        "Replication lag" => "复制延迟",
+        "Seconds behind source" => "落后主库秒数",
+        "Binary logs" => "Binlog 文件",
+        "Primary binlog status" => "主库 Binlog 位点",
+        "Filter fields or log files…" => "筛选字段或日志文件…",
+        "No replica channels configured" => "未配置从库复制通道",
+        "Switch to Binary logs or Primary binlog status tabs above to inspect binary logging on this server." => {
+            "可切换上方“Binlog 文件”或“主库 Binlog 位点”查看当前实例的二进制日志状态。"
+        }
+        "No data" => "暂无数据",
+        "Server monitor diagnostics" => "服务器监控与诊断",
+        // Phase 3: Global search, data transfer, data compare
+        "Global search" => "全库搜索",
+        "Global object & data search…" => "全库对象与数据搜索…",
+        "Global search in schema…" => "在当前库中全库搜索…",
+        "Search schemas, definitions, and table text values" => "搜索对象定义与文本列数据值",
+        "Objects & data" => "对象定义与数据",
+        "Objects & definitions" => "仅对象与定义",
+        "Table data values" => "仅表数据值",
+        "All user schemas" => "全部用户库",
+        "Case sensitive" => "区分大小写",
+        "Search table/view/routine definitions or data values…" => {
+            "输入关键字搜索表、列、视图、过程定义或数据值…"
+        }
+        "Search" => "搜索",
+        "Searching…" => "搜索中…",
+        "Searching database…" => "正在扫描数据库…",
+        "Search across schemas, definitions, and table data" => "跨库搜索对象定义与表数据",
+        "Enter a keyword above to locate matching tables, columns, views, routines, triggers, events, or text column values." => {
+            "在上方输入关键字，快速定位匹配的表、列、视图、存储过程、触发器、事件或文本字段值。"
+        }
+        "Data" => "数据",
+        "Data transfer" => "数据传输",
+        "Cross-connection data transfer…" => "跨连接数据传输…",
+        "Data transfer from schema…" => "从当前库传输数据…",
+        "Copy table structure and rows between connections" => "跨连接复制表结构与行数据",
+        "Structure & data" => "结构与数据",
+        "Structure only" => "仅结构",
+        "Data only" => "仅数据",
+        "Append rows (INSERT)" => "追加写入 (INSERT)",
+        "Overwrite (TRUNCATE then INSERT)" => "清空覆盖 (TRUNCATE + INSERT)",
+        "Drop & recreate table" => "删表重建 (DROP + CREATE)",
+        "Upsert (ON DUPLICATE KEY UPDATE)" => "主键合并 (ON DUPLICATE KEY UPDATE)",
+        "TARGET IS PRODUCTION" => "目标为生产环境",
+        "Target is read-only" => "目标连接为只读",
+        "Schema…" => "选择库…",
+        "Load tables" => "加载表清单",
+        "Target schema" => "目标库名",
+        "Batch" => "批大小",
+        "FOREIGN_KEY_CHECKS=0" => "禁用外键检查",
+        "Continue on error" => "遇错继续",
+        "Start transfer" => "开始传输",
+        "Starting transfer…" => "正在启动传输…",
+        "Transfer failed" => "传输失败",
+        "Load tables to start transfer" => "加载源库表后开始传输",
+        "Pick source connection and schema, click Load tables, then select tables to copy into target." => {
+            "选择源连接与源库并点击加载表清单，勾选需要传输的表并配置目标库。"
+        }
+        "Filter tables…" => "筛选表名…",
+        "Data compare" => "数据对比",
+        "Table data compare" => "表数据对比",
+        "Table data compare…" => "表数据对比…",
+        "Compare table data…" => "对比表数据…",
+        "Row-by-row diff and sync SQL generation" => "按主键逐行比对并生成同步 SQL",
+        "Only in source (INSERT)" => "仅源表存在 (INSERT)",
+        "Modified (UPDATE)" => "有修改 (UPDATE)",
+        "Only in target (DELETE)" => "仅目标表存在 (DELETE)",
+        "Key columns" => "对比键列",
+        "Auto (PRIMARY KEY) or col1, col2" => "自动使用主键，或填 col1, col2",
+        "Max rows" => "最大行数",
+        "Compare data" => "开始对比",
+        "Loading rows from both tables…" => "正在并行加载两张表的数据…",
+        "Compare row-level data across two tables" => "跨表行级数据对比",
+        "Select source and target tables above and click Compare data to inspect inserts, updates, deletes, and generate sync SQL." => {
+            "在上方选择源表与目标表并点击开始对比，查看新增、修改、删除差异并生成同步 SQL。"
+        }
+        "Row limit reached (partial comparison)" => "已达行数上限（仅对比部分数据）",
+        "Transaction" => "事务包裹",
+        "Open sync SQL" => "打开同步 SQL",
+        "Hide SQL" => "隐藏 SQL",
+        "Preview SQL" => "预览 SQL",
+        "All diffs" => "全部差异",
+        "Filter by key or value…" => "按主键或字段值筛选…",
+        "Tables are identical" => "两表数据完全一致",
+        "No row differences found within the loaded row limit." => {
+            "在当前加载行数范围内未发现差异行。"
+        }
+        "Source value" => "源表值",
+        "Target value" => "目标表值",
+        "Missing in target" => "目标表缺失",
+        "Extra row in target" => "目标表多余行",
+        // Phase 4: Data dictionary, codegen, mock data
+        "Data dictionary" => "数据字典",
+        "Data dictionary export" => "数据字典导出",
+        "Export data dictionary…" => "导出数据字典…",
+        "Markdown (.md)" => "Markdown (.md)",
+        "HTML (.html)" => "HTML (.html)",
+        "Word (.docx)" => "Word (.docx)",
+        "Select schema" => "选择数据库",
+        "Load schema" => "加载库结构",
+        "DDL" => "建表 DDL",
+        "Views & routines" => "视图与例程",
+        "Export file…" => "导出文件…",
+        "Copy Markdown" => "复制 Markdown",
+        "Copied Markdown to clipboard" => "已复制 Markdown 到剪贴板",
+        "Export schema data dictionary" => "导出数据库数据字典",
+        "Choose a connection and schema, click Load schema, then export to Markdown, HTML, or Word (.docx)." => {
+            "选择连接与数据库并加载结构，勾选表后即可导出为 Markdown、HTML 或 Word (.docx) 文档。"
+        }
+        "Code generator" => "代码生成",
+        "Code generator…" => "代码生成器…",
+        "Generate code…" => "生成代码…",
+        "Java Entity" => "Java 实体类",
+        "MyBatis Mapper XML" => "MyBatis Mapper XML",
+        "Rust Struct (serde)" => "Rust 结构体 (serde)",
+        "TypeScript Interface" => "TypeScript 接口",
+        "Go Struct" => "Go 结构体",
+        "SQL CRUD Templates" => "SQL 增删改查模板",
+        "Load table" => "加载表结构",
+        "Package" => "包名",
+        "Strip prefix" => "去表前缀",
+        "Save file…" => "保存文件…",
+        "Copied generated code" => "已复制生成的代码",
+        "Generate entities, MyBatis mappers, and SQL templates" => {
+            "从表结构生成实体类、Mapper 与 SQL 模板"
+        }
+        "Pick a table and click Load table to generate Java, MyBatis XML, Rust, TypeScript, Go, or SQL CRUD templates." => {
+            "选择目标表并点击加载表结构，一键生成 Java、MyBatis XML、Rust、TypeScript、Go 或 SQL CRUD 模板。"
+        }
+        "Mock data" => "测试数据",
+        "Mock data generator" => "测试数据生成",
+        "Mock data generator…" => "测试数据生成器…",
+        "Generate mock data…" => "生成测试数据…",
+        "Generate realistic test rows respecting foreign keys" => {
+            "按列类型与外键关系批量生成模拟测试数据"
+        }
+        "Load table & FKs" => "加载表与外键",
+        "Rows" => "行数",
+        "Seed" => "随机种子",
+        "Insert into MySQL" => "直接写入 MySQL",
+        "Inserting mock data…" => "正在写入测试数据…",
+        "Export .sql…" => "导出 .sql…",
+        "Generate realistic mock test data" => "批量生成模拟测试数据",
+        "Pick a table and click Load table & FKs to auto-infer column generators (names, phones, dates, enums, and live foreign key values)." => {
+            "选择表并点击加载表与外键，自动推断姓名、手机号、日期、枚举及外键父表真实值规则。"
+        }
+        "Sample SQL preview (first 15 rows)" => "样本 SQL 预览（前 15 行）",
+        "Generator" => "生成规则",
+        "Parameters" => "参数配置",
+        "NULL %" => "空值比例",
+        "Auto-increment (skip)" => "自增列（跳过）",
+        "Sequence integer" => "顺序整数",
+        "Random integer range" => "随机整数区间",
+        "Random decimal range" => "随机小数区间",
+        "Chinese full name" => "中文姓名",
+        "English full name" => "英文姓名",
+        "Mobile phone (CN)" => "中国大陆手机号",
+        "Email address" => "电子邮箱",
+        "UUID v4" => "UUID v4",
+        "Date range" => "日期区间",
+        "DateTime range" => "日期时间区间",
+        "Boolean (0 / 1)" => "布尔值 (0 / 1)",
+        "Choice list (CSV)" => "枚举/候选列表",
+        "Random text" => "随机文本",
+        "JSON object" => "JSON 对象",
+        "Foreign key sample" => "外键父表抽样",
+        "Constant value" => "固定常量",
+        // Phase 5: Visual query builder & Scheduled tasks
+        "Visual query builder…" => "可视化查询构建器…",
+        "Drag tables, link JOINs, and build SQL visually" => {
+            "拖拽表、连线 JOIN、勾选字段可视化生成 SQL"
+        }
+        "Connect to MySQL first." => "请先连接 MySQL。",
+        "Loading schema tables & relations…" => "正在加载库表与外键关系…",
+        "Could not load schema" => "无法加载数据库结构",
+        "Schema metadata load stopped unexpectedly." => "数据库元数据加载意外中断。",
+        "Add table to canvas" => "添加到画布",
+        "Remove from canvas" => "从画布移除",
+        "Generated SQL" => "生成的 SQL",
+        "Columns & Aggregations" => "字段与聚合",
+        "JOINs" => "表连接 (JOIN)",
+        "WHERE & ORDER BY" => "筛选与排序",
+        "Check columns on table cards above (empty selects *)." => {
+            "在上方表卡片中勾选输出列（不勾选默认 SELECT *）。"
+        }
+        "Aggregate" => "聚合函数",
+        "Click the Link icon next to a column on one table, then click a column on another table to create a JOIN." => {
+            "点击某张表字段旁的连线图标，再点击另一张表的字段即可创建 JOIN 关联。"
+        }
+        "Click to join this column with another table" => "点击将此列与其他表字段建立 JOIN 连线",
+        "Click '+' on tables in the left panel to add them to the Query Builder canvas" => {
+            "点击左侧表旁的“+”将表加入查询构建器画布"
+        }
+        "Add condition" => "添加条件",
+        "Add sort" => "添加排序",
+        "Value or :param" => "值或 :param 参数",
+        "Scheduled tasks" => "定时任务",
+        "Scheduled tasks…" => "定时任务管理…",
+        "Automate recurring SQL, exports, and backups" => "定时自动执行 SQL、导出结果或备份数据库",
+        "Runs automatically while Dockline SQL is open and target connection is online" => {
+            "在应用运行且目标连接在线时按计划自动执行"
+        }
+        "New task" => "新建任务",
+        "No scheduled tasks yet" => "暂无定时任务",
+        "Click New task to schedule recurring SQL scripts, automated query exports, or schema backups." => {
+            "点击“新建任务”配置定时执行 SQL、自动结果导出或整库备份任务。"
+        }
+        "OK" => "成功",
+        "Fail" => "失败",
+        "Clear logs" => "清空记录",
+        "No executions recorded yet. Click Run now or enable the schedule." => {
+            "暂无执行记录，点击“立即运行”或启用定时调度即可开始。"
+        }
+        "Task configuration" => "任务配置",
+        "Run now" => "立即运行",
+        "Connect the target server in the sidebar to run this task" => {
+            "请先在左侧栏连接目标服务器再执行此任务"
+        }
+        "Task name" => "任务名称",
+        "Enabled" => "启用",
+        "Automatically execute on schedule" => "按调度计划自动执行",
+        "Action type" => "任务类型",
+        "Run SQL script" => "执行 SQL 脚本",
+        "Export query results" => "定时导出查询结果",
+        "Backup schema (.sql)" => "定时备份数据库 (.sql)",
+        "Schedule" => "调度周期",
+        "Every N minutes" => "每隔 N 分钟",
+        "Daily at HH:MM" => "每日定时 (HH:MM)",
+        "Output folder" => "输出目录",
+        "Browse…" => "浏览…",
+        "File prefix" => "文件名前缀",
+        "Structure" => "结构",
+        "SQL statement / script" => "SQL 语句 / 脚本",
+        "Open SQL file…" => "打开 SQL 文件…",
+        "Toggle connections sidebar" => "切换连接侧栏",
+        "Pie chart requires positive values." => "饼图需要正数值。",
+        "Selected Y column has no numeric values to plot." => "所选 Y 轴列没有可绘制的数值。",
+        "Apply or discard staged edits before filtering." => "筛选前请先应用或放弃暂存的表修改。",
+        "Apply or discard staged table edits before refreshing." => {
+            "刷新前请先应用或放弃暂存的表修改。"
+        }
         _ => text,
     }
 }
