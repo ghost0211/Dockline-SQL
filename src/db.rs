@@ -557,17 +557,118 @@ pub enum MonitorKind {
     Processes,
     Variables,
     Status,
+    Locks,
+    SlowSql,
+    TableHealth,
+    Replication,
 }
 
 impl MonitorKind {
-    pub const ALL: [Self; 3] = [Self::Processes, Self::Variables, Self::Status];
+    pub const ALL: [Self; 7] = [
+        Self::Processes,
+        Self::Variables,
+        Self::Status,
+        Self::Locks,
+        Self::SlowSql,
+        Self::TableHealth,
+        Self::Replication,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Processes => "Active sessions",
             Self::Variables => "Server variables",
             Self::Status => "Server status",
+            Self::Locks => "Locks & deadlocks",
+            Self::SlowSql => "Slow / Top SQL",
+            Self::TableHealth => "Tables & indexes",
+            Self::Replication => "Replication & binlog",
         }
+    }
+
+    pub fn supports_scope(self) -> bool {
+        matches!(self, Self::Variables | Self::Status)
+    }
+
+    pub fn supports_auto_refresh(self) -> bool {
+        matches!(
+            self,
+            Self::Processes | Self::Status | Self::Locks | Self::Replication
+        )
+    }
+
+    pub fn export_stem(self) -> &'static str {
+        match self {
+            Self::Processes => "processlist",
+            Self::Variables => "server_variables",
+            Self::Status => "server_status",
+            Self::Locks => "lock_waits",
+            Self::SlowSql => "slow_top_sql",
+            Self::TableHealth => "table_index_health",
+            Self::Replication => "replication_status",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorPayload {
+    pub grid: Grid,
+    pub secondary: Vec<(String, Grid)>,
+    pub detail_text: Option<String>,
+    pub notes: Vec<String>,
+}
+
+impl MonitorPayload {
+    pub fn simple(grid: Grid) -> Self {
+        Self {
+            grid,
+            secondary: Vec::new(),
+            detail_text: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableMaintenanceOp {
+    Analyze,
+    Check,
+    Optimize,
+    Repair,
+}
+
+impl TableMaintenanceOp {
+    pub const ALL: [Self; 4] = [Self::Analyze, Self::Check, Self::Optimize, Self::Repair];
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Analyze => "ANALYZE TABLE",
+            Self::Check => "CHECK TABLE",
+            Self::Optimize => "OPTIMIZE TABLE",
+            Self::Repair => "REPAIR TABLE",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Analyze => "Analyze table",
+            Self::Check => "Check table",
+            Self::Optimize => "Optimize table",
+            Self::Repair => "Repair table",
+        }
+    }
+
+    pub fn is_mutating(self) -> bool {
+        matches!(self, Self::Optimize | Self::Repair)
+    }
+
+    pub fn build_sql(self, schema: &str, table: &str) -> String {
+        format!(
+            "{} {}.{};",
+            self.keyword(),
+            identifier(schema),
+            identifier(table)
+        )
     }
 }
 
@@ -901,6 +1002,11 @@ pub enum Browse {
         reload_users: bool,
         reload_grants_for: Option<(String, String)>,
     },
+    TableMaintenance {
+        schema: String,
+        table: String,
+        op: TableMaintenanceOp,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -1009,11 +1115,17 @@ pub enum Event {
         tab: u64,
         kind: MonitorKind,
         global: bool,
-        result: Result<Grid, Failure>,
+        result: Result<MonitorPayload, Failure>,
     },
     MonitorAction {
         tab: u64,
         result: Result<String, Failure>,
+    },
+    TableMaintenance {
+        schema: String,
+        table: String,
+        op: TableMaintenanceOp,
+        result: Result<Grid, Failure>,
     },
     UsersLoaded {
         tab: u64,
@@ -1765,6 +1877,29 @@ impl Workers {
                             tab,
                             reload_users,
                             reload_grants_for,
+                            result,
+                        }
+                    }
+                    Browse::TableMaintenance { schema, table, op } => {
+                        let sql = op.build_sql(&schema, &table);
+                        let result =
+                            with_catalog_no_retry(&mut catalog, &opts, read_only, |conn| {
+                                let report = execute(conn, &sql, 500, false, None);
+                                if let Some(err) = report.failure {
+                                    return Err(err);
+                                }
+                                match report.outputs.into_iter().next() {
+                                    Some(Output::Grid(grid)) => Ok(grid),
+                                    _ => Err(Failure::local(
+                                        "MySQL returned no maintenance result rows.",
+                                        false,
+                                    )),
+                                }
+                            });
+                        Event::TableMaintenance {
+                            schema,
+                            table,
+                            op,
                             result,
                         }
                     }
@@ -3148,15 +3283,8 @@ fn inspect(
     }
 }
 
-fn load_monitor(conn: &mut Conn, kind: MonitorKind, global: bool) -> Result<Grid, Failure> {
-    let sql = match (kind, global) {
-        (MonitorKind::Processes, _) => "SHOW FULL PROCESSLIST",
-        (MonitorKind::Variables, true) => "SHOW GLOBAL VARIABLES",
-        (MonitorKind::Variables, false) => "SHOW SESSION VARIABLES",
-        (MonitorKind::Status, true) => "SHOW GLOBAL STATUS",
-        (MonitorKind::Status, false) => "SHOW SESSION STATUS",
-    };
-    let report = execute(conn, sql, 50_000, false, None);
+fn run_grid_query(conn: &mut Conn, sql: &str, limit: usize) -> Result<Grid, Failure> {
+    let report = execute(conn, sql, limit, false, None);
     if let Some(error) = report.failure {
         return Err(error);
     }
@@ -3167,6 +3295,481 @@ fn load_monitor(conn: &mut Conn, kind: MonitorKind, global: bool) -> Result<Grid
             false,
         )),
     }
+}
+
+pub fn extract_latest_deadlock(innodb_status: &str) -> Option<String> {
+    let marker = "LATEST DETECTED DEADLOCK";
+    let start = innodb_status.find(marker)?;
+    let tail = &innodb_status[start..];
+    let mut lines = tail.lines();
+    let mut out = Vec::new();
+    let mut dash_count = 0usize;
+    while let Some(line) = lines.next() {
+        let trimmed_line = line.trim();
+        let is_dash_rule = trimmed_line.len() >= 8 && trimmed_line.bytes().all(|b| b == b'-');
+        if is_dash_rule {
+            dash_count += 1;
+            if dash_count >= 2 {
+                if let Some(next_line) = lines.next() {
+                    let trimmed = next_line.trim();
+                    let is_section = !trimmed.is_empty()
+                        && trimmed.chars().all(|c| {
+                            c.is_ascii_uppercase() || c.is_ascii_whitespace() || "/-".contains(c)
+                        });
+                    if is_section {
+                        break;
+                    }
+                    out.push(line);
+                    out.push(next_line);
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        out.push(line);
+    }
+    let text = out.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+pub type StatIndexEntry = (String, String, String, bool, Vec<String>);
+
+/// Detects redundant left-prefix indexes from `(schema, table, index_name, non_unique, columns)` rows.
+pub fn detect_redundant_indexes_from_stats(indexes: &[StatIndexEntry]) -> Grid {
+    let mut by_table: std::collections::BTreeMap<(&str, &str), Vec<&StatIndexEntry>> =
+        std::collections::BTreeMap::new();
+    for item in indexes {
+        by_table
+            .entry((item.0.as_str(), item.1.as_str()))
+            .or_default()
+            .push(item);
+    }
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    for ((schema, table), list) in by_table {
+        for (i, a) in list.iter().enumerate() {
+            if a.2.eq_ignore_ascii_case("PRIMARY") || a.4.is_empty() {
+                continue;
+            }
+            for (j, b) in list.iter().enumerate() {
+                if i == j || b.4.len() < a.4.len() {
+                    continue;
+                }
+                if !a.3 && b.3 {
+                    continue;
+                }
+                if a.4.len() == b.4.len() && a.3 == b.3 && a.2 > b.2 {
+                    continue;
+                }
+                if b.4[..a.4.len()] == a.4[..] {
+                    let drop_sql = format!(
+                        "ALTER TABLE {}.{} DROP INDEX {};",
+                        identifier(schema),
+                        identifier(table),
+                        identifier(&a.2)
+                    );
+                    rows.push(vec![
+                        Cell::Text(schema.to_owned()),
+                        Cell::Text(table.to_owned()),
+                        Cell::Text(a.2.clone()),
+                        Cell::Text(a.4.join(", ")),
+                        Cell::Text(b.2.clone()),
+                        Cell::Text(b.4.join(", ")),
+                        Cell::Text(drop_sql),
+                    ]);
+                    break;
+                }
+            }
+        }
+    }
+    let total_rows = rows.len();
+    Grid {
+        columns: vec![
+            "table_schema".into(),
+            "table_name".into(),
+            "redundant_index_name".into(),
+            "redundant_index_columns".into(),
+            "dominant_index_name".into(),
+            "dominant_index_columns".into(),
+            "sql_drop_index".into(),
+        ],
+        column_meta: Vec::new(),
+        rows,
+        total_rows,
+        truncated_cells: false,
+        more_rows: false,
+    }
+}
+
+fn load_monitor(
+    conn: &mut Conn,
+    kind: MonitorKind,
+    global: bool,
+) -> Result<MonitorPayload, Failure> {
+    match kind {
+        MonitorKind::Processes => Ok(MonitorPayload::simple(run_grid_query(
+            conn,
+            "SHOW FULL PROCESSLIST",
+            50_000,
+        )?)),
+        MonitorKind::Variables => Ok(MonitorPayload::simple(run_grid_query(
+            conn,
+            if global {
+                "SHOW GLOBAL VARIABLES"
+            } else {
+                "SHOW SESSION VARIABLES"
+            },
+            50_000,
+        )?)),
+        MonitorKind::Status => Ok(MonitorPayload::simple(run_grid_query(
+            conn,
+            if global {
+                "SHOW GLOBAL STATUS"
+            } else {
+                "SHOW SESSION STATUS"
+            },
+            50_000,
+        )?)),
+        MonitorKind::Locks => load_monitor_locks(conn),
+        MonitorKind::SlowSql => load_monitor_slow_sql(conn),
+        MonitorKind::TableHealth => load_monitor_table_health(conn),
+        MonitorKind::Replication => load_monitor_replication(conn),
+    }
+}
+
+fn load_monitor_locks(conn: &mut Conn) -> Result<MonitorPayload, Failure> {
+    let mut notes = Vec::new();
+    let sql_v8 = "SELECT \
+            w.REQUESTING_ENGINE_TRANSACTION_ID AS waiting_trx_id, \
+            r.trx_mysql_thread_id AS waiting_pid, \
+            r.trx_state AS waiting_state, \
+            TIMESTAMPDIFF(SECOND, r.trx_wait_started, NOW()) AS wait_secs, \
+            LEFT(COALESCE(r.trx_query, ''), 400) AS waiting_query, \
+            w.BLOCKING_ENGINE_TRANSACTION_ID AS blocking_trx_id, \
+            b.trx_mysql_thread_id AS blocking_pid, \
+            b.trx_state AS blocking_state, \
+            LEFT(COALESCE(b.trx_query, ''), 400) AS blocking_query, \
+            CONCAT(COALESCE(dl.OBJECT_SCHEMA, ''), '.', COALESCE(dl.OBJECT_NAME, '')) AS lock_table, \
+            COALESCE(dl.INDEX_NAME, '') AS lock_index, \
+            COALESCE(dl.LOCK_TYPE, '') AS lock_type, \
+            COALESCE(dl.LOCK_MODE, '') AS lock_mode \
+        FROM performance_schema.data_lock_waits w \
+        LEFT JOIN information_schema.INNODB_TRX r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID \
+        LEFT JOIN information_schema.INNODB_TRX b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID \
+        LEFT JOIN performance_schema.data_locks dl ON dl.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID \
+        ORDER BY wait_secs DESC LIMIT 500";
+
+    let sql_v57 = "SELECT \
+            w.requesting_trx_id AS waiting_trx_id, \
+            r.trx_mysql_thread_id AS waiting_pid, \
+            r.trx_state AS waiting_state, \
+            TIMESTAMPDIFF(SECOND, r.trx_wait_started, NOW()) AS wait_secs, \
+            LEFT(COALESCE(r.trx_query, ''), 400) AS waiting_query, \
+            w.blocking_trx_id AS blocking_trx_id, \
+            b.trx_mysql_thread_id AS blocking_pid, \
+            b.trx_state AS blocking_state, \
+            LEFT(COALESCE(b.trx_query, ''), 400) AS blocking_query, \
+            COALESCE(l.lock_table, '') AS lock_table, \
+            COALESCE(l.lock_index, '') AS lock_index, \
+            COALESCE(l.lock_type, '') AS lock_type, \
+            COALESCE(l.lock_mode, '') AS lock_mode \
+        FROM information_schema.INNODB_LOCK_WAITS w \
+        LEFT JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id \
+        LEFT JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id \
+        LEFT JOIN information_schema.INNODB_LOCKS l ON l.lock_id = w.requested_lock_id \
+        ORDER BY wait_secs DESC LIMIT 500";
+
+    let grid = match run_grid_query(conn, sql_v8, 1_000) {
+        Ok(g) => g,
+        Err(err8) => match run_grid_query(conn, sql_v57, 1_000) {
+            Ok(g) => {
+                notes.push(
+                    "Using MySQL 5.7 information_schema.INNODB_LOCK_WAITS compatibility view."
+                        .into(),
+                );
+                g
+            }
+            Err(_) => {
+                notes.push(format!(
+                    "Lock wait table unavailable (requires performance_schema / PROCESS privilege): {}",
+                    err8.message
+                ));
+                Grid {
+                    columns: vec![
+                        "waiting_pid".into(),
+                        "blocking_pid".into(),
+                        "wait_secs".into(),
+                        "lock_table".into(),
+                        "lock_mode".into(),
+                        "waiting_query".into(),
+                        "blocking_query".into(),
+                    ],
+                    column_meta: Vec::new(),
+                    rows: Vec::new(),
+                    total_rows: 0,
+                    truncated_cells: false,
+                    more_rows: false,
+                }
+            }
+        },
+    };
+
+    let mut secondary = Vec::new();
+    let active_locks_sql = "SELECT \
+            dl.ENGINE_TRANSACTION_ID AS trx_id, \
+            t.trx_mysql_thread_id AS pid, \
+            dl.OBJECT_SCHEMA AS schema_name, \
+            dl.OBJECT_NAME AS table_name, \
+            COALESCE(dl.INDEX_NAME, '') AS index_name, \
+            dl.LOCK_TYPE AS lock_type, \
+            dl.LOCK_MODE AS lock_mode, \
+            dl.LOCK_STATUS AS lock_status, \
+            COALESCE(dl.LOCK_DATA, '') AS lock_data \
+        FROM performance_schema.data_locks dl \
+        LEFT JOIN information_schema.INNODB_TRX t ON t.trx_id = dl.ENGINE_TRANSACTION_ID \
+        LIMIT 500";
+    if let Ok(locks_grid) = run_grid_query(conn, active_locks_sql, 500) {
+        secondary.push(("Active data locks".into(), locks_grid));
+    }
+
+    let mut detail_text = None;
+    match conn.query_first::<(String, String, String), _>("SHOW ENGINE INNODB STATUS") {
+        Ok(Some((_, _, status))) => {
+            detail_text = extract_latest_deadlock(&status);
+            if detail_text.is_none() {
+                notes.push("No deadlock recorded in SHOW ENGINE INNODB STATUS.".into());
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            notes.push(format!("SHOW ENGINE INNODB STATUS unavailable: {err}"));
+        }
+    }
+
+    Ok(MonitorPayload {
+        grid,
+        secondary,
+        detail_text,
+        notes,
+    })
+}
+
+fn load_monitor_slow_sql(conn: &mut Conn) -> Result<MonitorPayload, Failure> {
+    let mut notes = Vec::new();
+    if let Ok(Some((slow_on, long_time, log_output))) = conn.query_first::<(String, String, String), _>(
+        "SELECT CAST(@@slow_query_log AS CHAR), CAST(@@long_query_time AS CHAR), CAST(@@log_output AS CHAR)",
+    ) {
+        notes.push(format!(
+            "slow_query_log={slow_on} · long_query_time={long_time}s · log_output={log_output}"
+        ));
+    }
+
+    let digest_sql = "SELECT \
+            COALESCE(SCHEMA_NAME, '') AS schema_name, \
+            COUNT_STAR AS exec_count, \
+            ROUND(SUM_TIMER_WAIT / 1000000000, 2) AS total_ms, \
+            ROUND(AVG_TIMER_WAIT / 1000000000, 2) AS avg_ms, \
+            ROUND(MAX_TIMER_WAIT / 1000000000, 2) AS max_ms, \
+            SUM_ROWS_EXAMINED AS rows_examined, \
+            SUM_ROWS_SENT AS rows_sent, \
+            SUM_CREATED_TMP_DISK_TABLES AS tmp_disk, \
+            (SUM_NO_INDEX_USED + SUM_NO_GOOD_INDEX_USED) AS full_scans, \
+            DIGEST_TEXT AS digest_sql, \
+            CAST(LAST_SEEN AS CHAR) AS last_seen \
+        FROM performance_schema.events_statements_summary_by_digest \
+        WHERE DIGEST_TEXT IS NOT NULL \
+        ORDER BY SUM_TIMER_WAIT DESC \
+        LIMIT 250";
+
+    let grid = match run_grid_query(conn, digest_sql, 500) {
+        Ok(g) => g,
+        Err(err) => {
+            let fallback_sql = "SELECT \
+                    COALESCE(db, '') AS schema_name, \
+                    1 AS exec_count, \
+                    ROUND(TIME_TO_SEC(query_time) * 1000, 2) AS total_ms, \
+                    ROUND(TIME_TO_SEC(query_time) * 1000, 2) AS avg_ms, \
+                    ROUND(TIME_TO_SEC(query_time) * 1000, 2) AS max_ms, \
+                    rows_examined, \
+                    rows_sent, \
+                    0 AS tmp_disk, \
+                    0 AS full_scans, \
+                    CONVERT(sql_text USING utf8mb4) AS digest_sql, \
+                    CAST(start_time AS CHAR) AS last_seen \
+                FROM mysql.slow_log \
+                ORDER BY start_time DESC LIMIT 200";
+            match run_grid_query(conn, fallback_sql, 500) {
+                Ok(g) => {
+                    notes.push("Loaded from mysql.slow_log (performance_schema digest summary unavailable).".into());
+                    g
+                }
+                Err(_) => return Err(err),
+            }
+        }
+    };
+
+    Ok(MonitorPayload {
+        grid,
+        secondary: Vec::new(),
+        detail_text: None,
+        notes,
+    })
+}
+
+fn load_monitor_table_health(conn: &mut Conn) -> Result<MonitorPayload, Failure> {
+    let mut notes = Vec::new();
+    let tables_sql = "SELECT \
+            TABLE_SCHEMA AS table_schema, \
+            TABLE_NAME AS table_name, \
+            COALESCE(ENGINE, '') AS engine, \
+            COALESCE(TABLE_ROWS, 0) AS est_rows, \
+            ROUND(COALESCE(DATA_LENGTH, 0) / 1048576, 2) AS data_mb, \
+            ROUND(COALESCE(INDEX_LENGTH, 0) / 1048576, 2) AS index_mb, \
+            ROUND((COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)) / 1048576, 2) AS total_mb, \
+            ROUND(COALESCE(DATA_FREE, 0) / 1048576, 2) AS free_mb, \
+            ROUND(CASE WHEN (COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) + COALESCE(DATA_FREE, 0)) > 0 \
+                THEN COALESCE(DATA_FREE, 0) * 100.0 / (COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) + COALESCE(DATA_FREE, 0)) \
+                ELSE 0 END, 1) AS frag_pct, \
+            COALESCE(AUTO_INCREMENT, 0) AS auto_inc, \
+            COALESCE(TABLE_COLLATION, '') AS collation \
+        FROM information_schema.TABLES \
+        WHERE TABLE_TYPE = 'BASE TABLE' \
+          AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+        ORDER BY (COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)) DESC \
+        LIMIT 2000";
+
+    let grid = run_grid_query(conn, tables_sql, 2_500)?;
+    let mut secondary = Vec::new();
+
+    let unused_sql = "SELECT \
+            object_schema AS table_schema, \
+            object_name AS table_name, \
+            index_name, \
+            CONCAT('ALTER TABLE `', object_schema, '`.`', object_name, '` DROP INDEX `', index_name, '`;') AS sql_drop_index \
+        FROM sys.schema_unused_indexes \
+        WHERE object_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+        ORDER BY object_schema, object_name, index_name LIMIT 500";
+    match run_grid_query(conn, unused_sql, 500) {
+        Ok(g) => secondary.push(("Unused indexes".into(), g)),
+        Err(_) => {
+            notes.push("sys.schema_unused_indexes unavailable (requires SELECT on sys schema & performance_schema).".into());
+        }
+    }
+
+    let redundant_sql = "SELECT \
+            table_schema, \
+            table_name, \
+            redundant_index_name, \
+            redundant_index_columns, \
+            dominant_index_name, \
+            dominant_index_columns, \
+            sql_drop_index \
+        FROM sys.schema_redundant_indexes \
+        WHERE table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+        ORDER BY table_schema, table_name LIMIT 500";
+    match run_grid_query(conn, redundant_sql, 500) {
+        Ok(g) => secondary.push(("Redundant indexes".into(), g)),
+        Err(_) => {
+            if let Ok(raw_stats) = conn.query::<(String, String, String, u8, String), _>(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                 FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+            ) {
+                let mut grouped: Vec<(String, String, String, bool, Vec<String>)> = Vec::new();
+                for (sc, tb, idx, non_uniq, col) in raw_stats {
+                    if let Some(last) = grouped.last_mut()
+                        && last.0 == sc
+                        && last.1 == tb
+                        && last.2 == idx
+                    {
+                        last.4.push(col);
+                    } else {
+                        grouped.push((sc, tb, idx, non_uniq != 0, vec![col]));
+                    }
+                }
+                let red_grid = detect_redundant_indexes_from_stats(&grouped);
+                secondary.push(("Redundant indexes".into(), red_grid));
+                notes.push("Redundant indexes detected statically from information_schema.STATISTICS (sys schema unavailable).".into());
+            }
+        }
+    }
+
+    Ok(MonitorPayload {
+        grid,
+        secondary,
+        detail_text: None,
+        notes,
+    })
+}
+
+fn load_monitor_replication(conn: &mut Conn) -> Result<MonitorPayload, Failure> {
+    let mut notes = Vec::new();
+    if let Ok(Some((srv_id, log_bin, fmt, gtid, ro))) = conn
+        .query_first::<(String, String, String, String, String), _>(
+            "SELECT CAST(@@server_id AS CHAR), CAST(@@log_bin AS CHAR), CAST(@@binlog_format AS CHAR), \
+             CAST(@@gtid_mode AS CHAR), CAST(@@read_only AS CHAR)",
+        )
+    {
+        notes.push(format!(
+            "server_id={srv_id} · log_bin={log_bin} · binlog_format={fmt} · gtid_mode={gtid} · read_only={ro}"
+        ));
+    } else if let Ok(Some((srv_id, log_bin, fmt, ro))) = conn
+        .query_first::<(String, String, String, String), _>(
+            "SELECT CAST(@@server_id AS CHAR), CAST(@@log_bin AS CHAR), CAST(@@binlog_format AS CHAR), CAST(@@read_only AS CHAR)",
+        )
+    {
+        notes.push(format!(
+            "server_id={srv_id} · log_bin={log_bin} · binlog_format={fmt} · read_only={ro}"
+        ));
+    }
+
+    let replica_grid = run_grid_query(conn, "SHOW REPLICA STATUS", 64)
+        .or_else(|_| run_grid_query(conn, "SHOW SLAVE STATUS", 64));
+
+    let grid = match replica_grid {
+        Ok(g) if !g.rows.is_empty() => g,
+        Ok(empty_g) => {
+            notes.push("This server is not currently configured as a replica (SHOW REPLICA/SLAVE STATUS returned 0 rows).".into());
+            empty_g
+        }
+        Err(err) => {
+            notes.push(format!(
+                "SHOW REPLICA/SLAVE STATUS unavailable (requires REPLICATION CLIENT / REPLICATION_SLAVE_ADMIN): {}",
+                err.message
+            ));
+            Grid {
+                columns: vec!["Property".into(), "Value".into()],
+                column_meta: Vec::new(),
+                rows: Vec::new(),
+                total_rows: 0,
+                truncated_cells: false,
+                more_rows: false,
+            }
+        }
+    };
+
+    let mut secondary = Vec::new();
+    if let Ok(master_g) = run_grid_query(conn, "SHOW BINARY LOG STATUS", 64)
+        .or_else(|_| run_grid_query(conn, "SHOW MASTER STATUS", 64))
+        && !master_g.rows.is_empty()
+    {
+        secondary.push(("Primary binlog status".into(), master_g));
+    }
+
+    match run_grid_query(conn, "SHOW BINARY LOGS", 2_000) {
+        Ok(logs_g) => secondary.push(("Binary logs".into(), logs_g)),
+        Err(err) => {
+            notes.push(format!("SHOW BINARY LOGS unavailable: {}", err.message));
+        }
+    }
+
+    Ok(MonitorPayload {
+        grid,
+        secondary,
+        detail_text: None,
+        notes,
+    })
 }
 
 fn load_users_snapshot(conn: &mut Conn) -> Result<UsersSnapshot, Failure> {
@@ -4606,5 +5209,67 @@ mod tests {
         let _ = fs::remove_file(&json_path);
         let _ = fs::remove_file(&sql_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn extracts_deadlock_detects_redundant_indexes_and_builds_maintenance_sql() {
+        let innodb = "\
+=====================================
+2026-12-04 10:00:00 INNODB MONITOR OUTPUT
+=====================================
+------------------------
+LATEST DETECTED DEADLOCK
+------------------------
+2026-12-04 09:58:12 0x7f1234
+*** (1) TRANSACTION:
+UPDATE orders SET status = 1 WHERE id = 10
+*** WE ROLL BACK TRANSACTION (1)
+------------
+TRANSACTIONS
+------------
+Trx id counter 12345
+";
+        let dl = extract_latest_deadlock(innodb).unwrap();
+        assert!(dl.contains("LATEST DETECTED DEADLOCK"));
+        assert!(dl.contains("WE ROLL BACK TRANSACTION (1)"));
+        assert!(!dl.contains("Trx id counter"));
+
+        let indexes = vec![
+            (
+                "app".into(),
+                "orders".into(),
+                "PRIMARY".into(),
+                false,
+                vec!["id".into()],
+            ),
+            (
+                "app".into(),
+                "orders".into(),
+                "idx_user".into(),
+                true,
+                vec!["user_id".into()],
+            ),
+            (
+                "app".into(),
+                "orders".into(),
+                "idx_user_created".into(),
+                true,
+                vec!["user_id".into(), "created_at".into()],
+            ),
+        ];
+        let red = detect_redundant_indexes_from_stats(&indexes);
+        assert_eq!(red.rows.len(), 1);
+        assert_eq!(red.rows[0][2].text(), "idx_user");
+        assert_eq!(red.rows[0][4].text(), "idx_user_created");
+        assert!(red.rows[0][6].text().contains("DROP INDEX `idx_user`"));
+
+        assert_eq!(
+            TableMaintenanceOp::Optimize.build_sql("app", "orders"),
+            "OPTIMIZE TABLE `app`.`orders`;"
+        );
+        assert_eq!(
+            TableMaintenanceOp::Analyze.build_sql("app", "orders"),
+            "ANALYZE TABLE `app`.`orders`;"
+        );
     }
 }

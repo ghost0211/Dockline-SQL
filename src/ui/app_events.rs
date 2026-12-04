@@ -326,6 +326,29 @@ impl App {
                         self.notice(error.display_text(), true);
                     }
                 },
+                db::Event::TableMaintenance {
+                    schema,
+                    table,
+                    op,
+                    result,
+                } => match result {
+                    Ok(grid) => {
+                        let sql = op.build_sql(&schema, &table);
+                        let title = format!("{} · {schema}.{table}", tr(op.label()));
+                        self.notice(
+                            msg!(
+                                "{} completed for `{schema}`.`{table}`",
+                                "已完成 `{schema}`.`{table}` 的 {}",
+                                op.keyword()
+                            ),
+                            false,
+                        );
+                        self.dialog = Some(Dialog::MaintenanceResult { title, sql, grid });
+                    }
+                    Err(error) => {
+                        self.notice(error.display_text(), true);
+                    }
+                },
                 db::Event::UsersLoaded { tab, result } => {
                     if let Some(Tab {
                         content: Content::Users(view),

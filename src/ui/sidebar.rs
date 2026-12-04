@@ -456,6 +456,34 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                                     ));
                                                     clicked = true;
                                                 }
+                                                if ui.button(tr("Locks & deadlocks")).clicked() {
+                                                    actions.push(Action::OpenMonitor(
+                                                        id.clone(),
+                                                        db::MonitorKind::Locks,
+                                                    ));
+                                                    clicked = true;
+                                                }
+                                                if ui.button(tr("Slow / Top SQL")).clicked() {
+                                                    actions.push(Action::OpenMonitor(
+                                                        id.clone(),
+                                                        db::MonitorKind::SlowSql,
+                                                    ));
+                                                    clicked = true;
+                                                }
+                                                if ui.button(tr("Tables & indexes")).clicked() {
+                                                    actions.push(Action::OpenMonitor(
+                                                        id.clone(),
+                                                        db::MonitorKind::TableHealth,
+                                                    ));
+                                                    clicked = true;
+                                                }
+                                                if ui.button(tr("Replication & binlog")).clicked() {
+                                                    actions.push(Action::OpenMonitor(
+                                                        id.clone(),
+                                                        db::MonitorKind::Replication,
+                                                    ));
+                                                    clicked = true;
+                                                }
                                                 if ui.button(tr("Users & roles")).clicked() {
                                                     actions.push(Action::OpenUsers(id.clone()));
                                                     clicked = true;
@@ -941,6 +969,21 @@ fn object_row(
                 table: Some(object.name.clone()),
             });
             ui.close();
+        }
+        if object.kind == db::ObjectKind::Table {
+            ui.menu_button(tr("Maintenance"), |ui| {
+                for op in db::TableMaintenanceOp::ALL {
+                    if ui.button(tr(op.label())).clicked() {
+                        actions.push(Action::RunTableMaintenance {
+                            profile: id.into(),
+                            schema: object.schema.clone(),
+                            table: object.name.clone(),
+                            op,
+                        });
+                        ui.close();
+                    }
+                }
+            });
         }
         if object.kind.has_rows() && ui.button(tr("View columns")).clicked() {
             actions.push(Action::OpenObject(id.into(), object.clone()));

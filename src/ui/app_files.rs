@@ -383,11 +383,7 @@ impl App {
         let ext = format.extension();
         let default_name = match &tab.content {
             Content::Object(i) => format!("{}.{ext}", i.object.name),
-            Content::Monitor(m) => match m.kind {
-                db::MonitorKind::Processes => format!("processlist.{ext}"),
-                db::MonitorKind::Variables => format!("server_variables.{ext}"),
-                db::MonitorKind::Status => format!("server_status.{ext}"),
-            },
+            Content::Monitor(m) => format!("{}.{ext}", m.kind.export_stem()),
             Content::Query(_)
             | Content::Console(_)
             | Content::Users(_)

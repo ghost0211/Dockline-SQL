@@ -975,6 +975,57 @@ pub fn show(ctx: &Context, app: &mut App) {
         Dialog::BackupRestore(state) => super::backup_dialog::show(ctx, app, state),
         Dialog::ResultDiff(state) => super::result_diff::show(ctx, state),
         Dialog::ProfileTransfer { feedback } => profile_transfer_dialog(ctx, app, feedback),
+        Dialog::MaintenanceResult { title, sql, grid } => {
+            let modal_w = (ctx.content_rect().width() - 96.0).clamp(520.0, 740.0);
+            let response = modal("table maintenance result").show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.label(text(title.as_str(), 18.0, palette().ink).strong());
+                ui.label(text(sql.as_str(), 12.0, palette().muted).monospace());
+                ui.add_space(6.0);
+                ScrollArea::both().max_height(280.0).show(ui, |ui| {
+                    Grid::new("maintenance_result_grid")
+                        .striped(true)
+                        .spacing(vec2(14.0, 6.0))
+                        .show(ui, |ui| {
+                            for col in &grid.columns {
+                                ui.label(text(col, 12.0, palette().muted).strong());
+                            }
+                            ui.end_row();
+                            for row in &grid.rows {
+                                for cell in row {
+                                    let txt = cell.text();
+                                    let color = if txt.eq_ignore_ascii_case("error") {
+                                        palette().error
+                                    } else if txt.eq_ignore_ascii_case("warning")
+                                        || txt.eq_ignore_ascii_case("note")
+                                    {
+                                        palette().warn
+                                    } else {
+                                        palette().ink
+                                    };
+                                    ui.label(text(txt, 12.0, color).monospace());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, None, tr("Close"), ButtonKind::Primary).clicked() {
+                        Submit::Dismiss
+                    } else {
+                        if button(ui, Some(Icon::Copy), tr("Copy SQL"), ButtonKind::Outline)
+                            .clicked()
+                        {
+                            ctx.copy_text(sql.clone());
+                        }
+                        Submit::None
+                    }
+                })
+                .inner
+            });
+            !(matches!(response.inner, Submit::Dismiss) || response.should_close())
+        }
     };
     if keep {
         app.dialog = Some(dialog);

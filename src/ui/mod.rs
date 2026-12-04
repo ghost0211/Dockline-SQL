@@ -270,6 +270,12 @@ enum PendingAdminWrite {
         reload_users: bool,
         reload_grants_for: Option<(String, String)>,
     },
+    TableMaintenance {
+        profile_id: String,
+        schema: String,
+        table: String,
+        op: db::TableMaintenanceOp,
+    },
 }
 
 enum Dialog {
@@ -361,6 +367,11 @@ enum Dialog {
     ResultDiff(Box<result_diff::ResultDiffState>),
     ProfileTransfer {
         feedback: Option<(String, bool)>,
+    },
+    MaintenanceResult {
+        title: String,
+        sql: String,
+        grid: db::Grid,
     },
 }
 
@@ -551,6 +562,20 @@ enum Action {
     ClosePinnedResult(u64, u64),
     SetEditorSplit(u64, EditorSplit),
     SetTabTimeout(u64, Option<u16>),
+    RunTableMaintenance {
+        profile: String,
+        schema: String,
+        table: String,
+        op: db::TableMaintenanceOp,
+    },
+    ExplainQueryInNewTab {
+        profile: String,
+        schema: Option<String>,
+        sql: String,
+    },
+    AskAiPrompt {
+        prompt: String,
+    },
 }
 
 pub struct App {
@@ -1373,6 +1398,43 @@ impl App {
                     })
                     .is_err()
                 {
+                    self.notice(tr("The catalog session is unavailable."), true);
+                }
+            }
+            PendingAdminWrite::TableMaintenance {
+                profile_id,
+                schema,
+                table,
+                op,
+            } => {
+                if op.is_mutating() && self.get_profile(&profile_id).is_some_and(|p| p.read_only) {
+                    self.notice(tr("Read-only connection: write statement blocked."), true);
+                    return;
+                }
+                let Some(session) = self.sessions.get(&profile_id).filter(|s| s.info.is_some())
+                else {
+                    self.notice(tr("Connect to MySQL first."), true);
+                    return;
+                };
+                if session
+                    .workers
+                    .browse
+                    .send(db::Browse::TableMaintenance {
+                        schema: schema.clone(),
+                        table: table.clone(),
+                        op,
+                    })
+                    .is_ok()
+                {
+                    self.notice(
+                        msg!(
+                            "Running {} on `{schema}`.`{table}`…",
+                            "正在对 `{schema}`.`{table}` 执行 {}…",
+                            op.keyword()
+                        ),
+                        false,
+                    );
+                } else {
                     self.notice(tr("The catalog session is unavailable."), true);
                 }
             }
@@ -3744,6 +3806,68 @@ impl App {
                     q.timeout_override_secs = secs;
                     self.workspace_dirty = true;
                 }
+            }
+            Action::RunTableMaintenance {
+                profile,
+                schema,
+                table,
+                op,
+            } => {
+                let is_prod = self
+                    .get_profile(&profile)
+                    .is_some_and(|p| p.environment == profiles::Environment::Production);
+                if op.is_mutating() && self.get_profile(&profile).is_some_and(|p| p.read_only) {
+                    self.notice(tr("Read-only connection: write statement blocked."), true);
+                    return;
+                }
+                if op.is_mutating() && is_prod && self.settings.confirm_production_writes {
+                    let connection_name = self
+                        .get_profile(&profile)
+                        .map_or_else(|| profile.clone(), |p| p.name.clone());
+                    let sql = op.build_sql(&schema, &table);
+                    self.dialog = Some(Dialog::ConfirmAdminWrite {
+                        connection_name,
+                        summary: format!("{} `{schema}`.`{table}`", op.keyword()),
+                        sql,
+                        pending: PendingAdminWrite::TableMaintenance {
+                            profile_id: profile,
+                            schema,
+                            table,
+                            op,
+                        },
+                    });
+                } else {
+                    self.execute_confirmed_admin_write(PendingAdminWrite::TableMaintenance {
+                        profile_id: profile,
+                        schema,
+                        table,
+                        op,
+                    });
+                }
+            }
+            Action::ExplainQueryInNewTab {
+                profile,
+                schema,
+                sql,
+            } => {
+                let title = tr("EXPLAIN query").to_owned();
+                self.new_query_titled(Some(title), sql, Some(profile), schema, None);
+                let new_tab = self.active;
+                self.action(
+                    ctx,
+                    Action::VisualExplain {
+                        tab: new_tab,
+                        analyze: false,
+                    },
+                );
+            }
+            Action::AskAiPrompt { prompt } => {
+                if !self.settings.ai_panel {
+                    self.change_view(ctx, menu::View::AiPanel);
+                }
+                let cur = self.active;
+                let active_tab = self.active_query().map(|_| cur);
+                self.start_ai_request(ctx, active_tab, prompt, false);
             }
         }
     }

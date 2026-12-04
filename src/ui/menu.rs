@@ -568,6 +568,38 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             item(
                                 ui,
                                 actions,
+                                tr("Locks & deadlocks"),
+                                "",
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Locks),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Slow / Top SQL"),
+                                "",
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::SlowSql),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Tables & indexes"),
+                                "",
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::TableHealth),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Replication & binlog"),
+                                "",
+                                connected,
+                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Replication),
+                            );
+                            item(
+                                ui,
+                                actions,
                                 tr("Users & roles"),
                                 "",
                                 connected,

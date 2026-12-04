@@ -142,6 +142,22 @@ fn collect_entries(app: &App, mode: PaletteMode, query: &str) -> Vec<PaletteEntr
         cmd_bonus + 2,
         Action::OpenBackupRestore,
     );
+    if let Some(pid) = active_profile.clone() {
+        for kind in [
+            db::MonitorKind::Locks,
+            db::MonitorKind::SlowSql,
+            db::MonitorKind::TableHealth,
+            db::MonitorKind::Replication,
+        ] {
+            push(
+                "Command",
+                tr(kind.label()).into(),
+                tr("Server monitor diagnostics").into(),
+                cmd_bonus + 1,
+                Action::OpenMonitor(pid.clone(), kind),
+            );
+        }
+    }
     if let (Some(pid), Some(schema)) = (active_profile.clone(), active_schema.clone()) {
         push(
             "Command",
