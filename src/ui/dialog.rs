@@ -870,7 +870,7 @@ pub fn show(ctx: &Context, app: &mut App) {
                 .inner
             });
             if matches!(response.inner, Submit::Save) {
-                app.run_sql_unchecked(sql.clone(), profile_id.clone(), *tab);
+                app.run_sql_unchecked(Some(ctx), sql.clone(), profile_id.clone(), *tab);
                 false
             } else {
                 !(matches!(response.inner, Submit::Dismiss) || response.should_close())
@@ -4166,6 +4166,7 @@ fn connection(ctx: &Context, app: &mut App, form: &mut Connection) -> bool {
         .inner
     });
     if matches!(response.inner, Submit::Dismiss) || response.should_close() {
+        app.pending_after_connect.remove(&form.profile.id);
         return false;
     }
     if matches!(response.inner, Submit::None) {

@@ -1,6 +1,7 @@
 use super::locale::{msg, tr};
 use super::{
-    App, Content, Dialog, Load, Tab, request_objects, suggestions, table_editor, workspace,
+    App, Content, Dialog, Load, PendingExecution, Tab, request_objects, suggestions, table_editor,
+    workspace,
 };
 use crate::{db, updater};
 use std::sync::mpsc;
@@ -57,6 +58,7 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let mut ready_pending: Vec<(String, PendingExecution)> = Vec::new();
         for (id, event) in events {
             let name = self
                 .get_profile(&id)
@@ -211,6 +213,7 @@ impl App {
                     };
                     self.notice = Some((notice_text, false));
                     session.info = Some(info);
+                    session.search.query.clear();
                     if let Some(tab) = self.tabs.iter_mut().find(|t| {
                         t.id == self.active
                             && t.profile.is_none()
@@ -218,9 +221,13 @@ impl App {
                     }) {
                         tab.profile = Some(id.clone());
                     }
+                    if let Some(pending) = self.pending_after_connect.remove(&id) {
+                        ready_pending.push((id.clone(), pending));
+                    }
                 }
                 db::Event::Connected(Err(error)) => {
                     self.sessions.remove(&id);
+                    self.pending_after_connect.remove(&id);
                     self.notice(
                         msg!(
                             "Connection failed · {name}: {}",
@@ -280,6 +287,20 @@ impl App {
                         .and_then(|groups| groups.get_mut(&kind))
                     {
                         group.objects = Some(result.into());
+                    }
+                }
+                db::Event::SearchObjects { query, result } => {
+                    if session.search.query == query {
+                        session.search.loading = false;
+                        match result {
+                            Ok(objects) => {
+                                session.search.results = objects;
+                                session.search.error = None;
+                            }
+                            Err(error) => {
+                                session.search.error = Some(error.display_text());
+                            }
+                        }
                     }
                 }
                 db::Event::Inspected { tab, kind, result } => {
@@ -577,6 +598,9 @@ impl App {
                 }
             }
         }
+        for (pid, pending) in ready_pending {
+            self.execute_pending_after_connect(pid, pending);
+        }
 
         // Poll dedicated per-tab MySQL sessions independently so long queries never block shared tabs
         let mut dedicated_events: Vec<(u64, String, db::Event)> = Vec::new();
@@ -830,6 +854,7 @@ impl App {
 
     pub(super) fn disconnect(&mut self, id: &str) {
         self.sessions.remove(id);
+        self.pending_after_connect.remove(id);
         if self.lookup.as_ref().is_some_and(|job| job.profile == id) {
             self.lookup = None;
         }

@@ -87,6 +87,15 @@ impl<T> From<Result<T, db::Failure>> for Load<T> {
     }
 }
 
+#[derive(Default)]
+struct SidebarSearch {
+    query: String,
+    include_system: bool,
+    loading: bool,
+    results: Vec<db::SchemaObject>,
+    error: Option<String>,
+}
+
 struct Session {
     default_schema: Option<String>,
     columns: HashMap<(String, String), Load<Vec<db::ColumnInfo>>>,
@@ -100,6 +109,30 @@ struct Session {
     schemas: Load<Vec<String>>,
     expanded: HashSet<String>,
     groups: HashMap<String, HashMap<db::ObjectKind, ObjectGroup>>,
+    search: SidebarSearch,
+}
+
+enum PendingExecution {
+    RunSql {
+        tab_id: u64,
+        sql: String,
+        server_page: Option<(usize, usize)>,
+        reset_count: bool,
+    },
+    VisualExplain {
+        tab_id: u64,
+        sql: String,
+        tab_schema: Option<String>,
+        analyze: bool,
+    },
+}
+
+impl PendingExecution {
+    fn tab_id(&self) -> u64 {
+        match self {
+            Self::RunSql { tab_id, .. } | Self::VisualExplain { tab_id, .. } => *tab_id,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -622,6 +655,10 @@ pub struct App {
     next: u64,
     preferred: Option<String>,
     filter: String,
+    filter_prev: String,
+    filter_changed_at: Option<Instant>,
+    filter_submit_now: bool,
+    pending_after_connect: HashMap<String, PendingExecution>,
     history_filter: String,
     history_conn_filter: String,
     history_status_filter: HistoryStatusFilter,
@@ -712,6 +749,10 @@ impl App {
             active: 0,
             next: 1,
             filter: String::new(),
+            filter_prev: String::new(),
+            filter_changed_at: None,
+            filter_submit_now: false,
+            pending_after_connect: HashMap::new(),
             history_filter: String::new(),
             history_conn_filter: String::new(),
             history_status_filter: HistoryStatusFilter::All,
@@ -1096,6 +1137,7 @@ impl App {
                 .is_some_and(|s| s.default_schema.as_deref() != Some(target_schema.as_str()))
         {
             self.run_sql_unchecked_opts(
+                None,
                 format!("USE {};", db::identifier(&target_schema)),
                 profile_id,
                 id,
@@ -1561,6 +1603,7 @@ impl App {
                     c.pending_schema = Some(db_name.clone());
                 }
                 self.run_sql_unchecked_opts(
+                    None,
                     format!("USE {};", db::identifier(&db_name)),
                     pid,
                     tab_id,
@@ -1585,7 +1628,7 @@ impl App {
                     c.pending_vertical = vertical;
                     c.pending_schema = None;
                 }
-                self.run_sql_opts(sql, pid, tab_id, None, false);
+                self.run_sql_opts(None, sql, pid, tab_id, None, false);
             }
         }
     }
@@ -1682,6 +1725,7 @@ impl App {
         self.profiles.iter().find(|profile| profile.id == id)
     }
 
+    #[cfg(test)]
     fn connect(&mut self, ctx: &Context, profile: Profile, password: String) {
         self.connect_with_ssh_secret(ctx, profile, password, None);
     }
@@ -1730,12 +1774,155 @@ impl App {
                 schemas: Load::Loading,
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
+                search: SidebarSearch::default(),
             },
         );
         self.notice(
             msg!("Connecting to {}…", "正在连接 {}…", profile.name),
             false,
         );
+    }
+
+    fn initiate_connect(&mut self, ctx: &Context, profile: Profile) -> bool {
+        let ssh_secret = match profile
+            .ssh
+            .as_ref()
+            .filter(|s| s.enabled)
+            .and_then(|s| s.ssh_credential_id.as_deref())
+        {
+            Some(ssh_cred) => match profiles::password(ssh_cred) {
+                Ok(secret) => Some(secret),
+                Err(_) => {
+                    self.dialog = Some(Dialog::Connection(Box::new(dialog::Connection::new(
+                        profile,
+                        true,
+                        self.settings.remember_password,
+                    ))));
+                    return false;
+                }
+            },
+            None => None,
+        };
+        if let Some(credential) = &profile.credential_id
+            && let Ok(password) = profiles::password(credential)
+        {
+            self.connect_with_ssh_secret(ctx, profile, password, ssh_secret);
+            true
+        } else {
+            self.dialog = Some(Dialog::Connection(Box::new(dialog::Connection::new(
+                profile,
+                true,
+                self.settings.remember_password,
+            ))));
+            false
+        }
+    }
+
+    fn poll_sidebar_search(&mut self, ctx: &Context) {
+        let trimmed = self.filter.trim().to_lowercase();
+        if trimmed != self.filter_prev {
+            self.filter_prev = trimmed.clone();
+            self.filter_changed_at = (!trimmed.is_empty()).then(Instant::now);
+            if trimmed.is_empty() {
+                for session in self.sessions.values_mut() {
+                    session.search = SidebarSearch::default();
+                }
+                return;
+            }
+        }
+        if trimmed.is_empty() {
+            return;
+        }
+        const DEBOUNCE: Duration = Duration::from_millis(180);
+        let immediate = std::mem::take(&mut self.filter_submit_now);
+        if !immediate && let Some(changed_at) = self.filter_changed_at {
+            let elapsed = changed_at.elapsed();
+            if elapsed < DEBOUNCE {
+                ctx.request_repaint_after(DEBOUNCE - elapsed);
+                return;
+            }
+        }
+        let include_system = self.settings.system_schemas;
+        for session in self.sessions.values_mut() {
+            if session.info.is_none() {
+                continue;
+            }
+            if session.search.query != trimmed || session.search.include_system != include_system {
+                session.search.query = trimmed.clone();
+                session.search.include_system = include_system;
+                session.search.loading = true;
+                session.search.error = None;
+                let _ = session.workers.browse.send(db::Browse::SearchObjects {
+                    query: trimmed.clone(),
+                    include_system,
+                });
+            }
+        }
+    }
+
+    fn execute_pending_after_connect(&mut self, pid: String, pending: PendingExecution) {
+        let tab_id = pending.tab_id();
+        let tab_valid = self.tabs.iter().any(|t| {
+            t.id == tab_id
+                && t.profile.as_deref() == Some(pid.as_str())
+                && matches!(t.content, Content::Query(_))
+        });
+        if !tab_valid {
+            return;
+        }
+        match pending {
+            PendingExecution::RunSql {
+                tab_id,
+                sql,
+                server_page,
+                reset_count,
+            } => {
+                self.run_sql_unchecked_opts(None, sql, pid, tab_id, server_page, reset_count);
+            }
+            PendingExecution::VisualExplain {
+                tab_id,
+                sql,
+                tab_schema,
+                analyze,
+            } => {
+                self.start_visual_explain(tab_id, pid, tab_schema, sql, analyze);
+            }
+        }
+    }
+
+    fn start_visual_explain(
+        &mut self,
+        tab: u64,
+        pid: String,
+        tab_schema: Option<String>,
+        sql: String,
+        analyze: bool,
+    ) {
+        let Some(session) = self.sessions.get(&pid).filter(|s| s.info.is_some()) else {
+            self.notice(tr("Connect to MySQL before running EXPLAIN."), true);
+            return;
+        };
+        let effective_schema = tab_schema.or_else(|| session.default_schema.clone());
+        match session
+            .workers
+            .run_explain_async(sql.clone(), effective_schema, analyze)
+        {
+            Ok(rx) => {
+                if let Some(Tab {
+                    content: Content::Query(q),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == tab)
+                {
+                    q.explain.sql = sql;
+                    q.explain.loading = true;
+                    q.explain.plan = None;
+                    q.explain.rx = Some(rx);
+                    q.history = false;
+                    q.result_view_mode = ResultViewMode::Explain;
+                }
+            }
+            Err(e) => self.notice(e, true),
+        }
     }
 
     fn persist(&mut self, profiles: Vec<Profile>) -> Result<(), String> {
@@ -1904,11 +2091,22 @@ impl App {
     }
 
     fn run_sql(&mut self, sql: String, profile_id: String, tab_id: u64) {
-        self.run_sql_opts(sql, profile_id, tab_id, None, true);
+        self.run_sql_opts(None, sql, profile_id, tab_id, None, true);
+    }
+
+    pub(super) fn run_sql_with_ctx(
+        &mut self,
+        ctx: &Context,
+        sql: String,
+        profile_id: String,
+        tab_id: u64,
+    ) {
+        self.run_sql_opts(Some(ctx), sql, profile_id, tab_id, None, true);
     }
 
     fn run_sql_opts(
         &mut self,
+        ctx: Option<&Context>,
         sql: String,
         profile_id: String,
         tab_id: u64,
@@ -1947,15 +2145,22 @@ impl App {
                 return;
             }
         }
-        self.run_sql_unchecked_opts(sql, profile_id, tab_id, server_page, reset_count);
+        self.run_sql_unchecked_opts(ctx, sql, profile_id, tab_id, server_page, reset_count);
     }
 
-    fn run_sql_unchecked(&mut self, sql: String, profile_id: String, tab_id: u64) {
-        self.run_sql_unchecked_opts(sql, profile_id, tab_id, None, true);
+    pub(super) fn run_sql_unchecked(
+        &mut self,
+        ctx: Option<&Context>,
+        sql: String,
+        profile_id: String,
+        tab_id: u64,
+    ) {
+        self.run_sql_unchecked_opts(ctx, sql, profile_id, tab_id, None, true);
     }
 
     fn run_sql_unchecked_opts(
         &mut self,
+        ctx: Option<&Context>,
         sql: String,
         profile_id: String,
         tab_id: u64,
@@ -2029,6 +2234,75 @@ impl App {
                 self.notice(tr("Running on dedicated session…"), false);
             }
             return;
+        }
+        let session_state = self
+            .sessions
+            .get(&profile_id)
+            .map(|s| (s.info.is_some(), s.running.is_some() || s.cancelling));
+        match session_state {
+            Some((true, false)) => {}
+            Some((true, true)) => {
+                self.notice(tr("A query is already running on this connection."), true);
+                return;
+            }
+            Some((false, _)) => {
+                let conn_name = self
+                    .get_profile(&profile_id)
+                    .map_or_else(|| profile_id.clone(), |p| p.name.clone());
+                self.pending_after_connect.insert(
+                    profile_id,
+                    PendingExecution::RunSql {
+                        tab_id,
+                        sql,
+                        server_page,
+                        reset_count,
+                    },
+                );
+                self.notice(
+                    msg!(
+                        "Connecting to {conn_name}… SQL will run once connected.",
+                        "正在连接 {conn_name}，连接成功后将自动执行 SQL…"
+                    ),
+                    false,
+                );
+                return;
+            }
+            None => {
+                if let Some(ctx) = ctx
+                    && let Some(profile) = self.get_profile(&profile_id).cloned()
+                {
+                    let conn_name = profile.name.clone();
+                    self.pending_after_connect.insert(
+                        profile_id,
+                        PendingExecution::RunSql {
+                            tab_id,
+                            sql,
+                            server_page,
+                            reset_count,
+                        },
+                    );
+                    if self.initiate_connect(ctx, profile) {
+                        self.notice(
+                            msg!(
+                                "Connecting to {conn_name}… SQL will run once connected.",
+                                "正在连接 {conn_name}，连接成功后将自动执行 SQL…"
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.notice(
+                            msg!(
+                                "Enter password to connect {conn_name} and run SQL.",
+                                "请输入 {conn_name} 的密码，连接成功后将自动执行 SQL。"
+                            ),
+                            false,
+                        );
+                    }
+                } else {
+                    self.notice(tr("Connect to MySQL first."), true);
+                }
+                return;
+            }
         }
         let Some(session) = self
             .sessions
@@ -2146,6 +2420,7 @@ impl App {
             return;
         };
         let Some(id) = tab.profile.clone() else {
+            self.notice(tr("Select a MySQL connection first."), true);
             return;
         };
         let tab_id = tab.id;
@@ -2181,7 +2456,7 @@ impl App {
         }
         let server_page =
             (!run_all && !explain && self.settings.results.auto_limit).then_some((0, page_size));
-        self.run_sql_opts(sql, id, tab_id, server_page, true);
+        self.run_sql_opts(Some(ctx), sql, id, tab_id, server_page, true);
     }
 
     fn open_object(
@@ -2525,6 +2800,7 @@ impl App {
     }
 
     fn close_tab(&mut self, id: u64) {
+        self.pending_after_connect.retain(|_, p| p.tab_id() != id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
             ai::remove_draft_file(id);
@@ -2607,17 +2883,7 @@ impl App {
                     return;
                 }
                 if let Some(profile) = self.get_profile(&id).cloned() {
-                    if let Some(credential) = &profile.credential_id
-                        && let Ok(password) = profiles::password(credential)
-                    {
-                        self.connect(ctx, profile, password);
-                    } else {
-                        self.dialog = Some(Dialog::Connection(Box::new(dialog::Connection::new(
-                            profile,
-                            true,
-                            self.settings.remember_password,
-                        ))));
-                    }
+                    self.initiate_connect(ctx, profile);
                 }
             }
             Action::Disconnect(id) => {
@@ -2647,6 +2913,7 @@ impl App {
                     && !matches!(session.schemas, Load::Loading)
                 {
                     session.columns.clear();
+                    session.search.query.clear();
                     session.schemas = if session.workers.browse.send(db::Browse::Schemas).is_ok() {
                         Load::Loading
                     } else {
@@ -2783,6 +3050,7 @@ impl App {
                     if kind.has_rows() {
                         session.columns.retain(|(db, _), _| db != &schema);
                     }
+                    session.search.query.clear();
                     let group = session
                         .groups
                         .entry(schema.clone())
@@ -2982,6 +3250,7 @@ impl App {
                 });
                 if let Some((profile_id, sql)) = target {
                     self.run_sql_unchecked_opts(
+                        Some(ctx),
                         sql,
                         profile_id,
                         tab,
@@ -3239,11 +3508,11 @@ impl App {
             Action::Explain => self.run(ctx, false, true),
             Action::Commit(id) => {
                 let tab = self.active;
-                self.run_sql_unchecked("COMMIT;".into(), id, tab);
+                self.run_sql_unchecked(None, "COMMIT;".into(), id, tab);
             }
             Action::Rollback(id) => {
                 let tab = self.active;
-                self.run_sql_unchecked("ROLLBACK;".into(), id, tab);
+                self.run_sql_unchecked(None, "ROLLBACK;".into(), id, tab);
             }
             Action::Cancel(id) => {
                 if let Some(session) = self.sessions.get_mut(&id)
@@ -3615,30 +3884,64 @@ impl App {
                 if sql.trim().is_empty() {
                     return;
                 }
-                let Some(session) = self.sessions.get(&pid).filter(|s| s.info.is_some()) else {
-                    self.notice(tr("Connect to MySQL before running EXPLAIN."), true);
-                    return;
-                };
-                let effective_schema = tab_schema.or_else(|| session.default_schema.clone());
-                match session
-                    .workers
-                    .run_explain_async(sql.clone(), effective_schema, analyze)
-                {
-                    Ok(rx) => {
-                        if let Some(Tab {
-                            content: Content::Query(q),
-                            ..
-                        }) = self.tabs.iter_mut().find(|t| t.id == tab)
-                        {
-                            q.explain.sql = sql;
-                            q.explain.loading = true;
-                            q.explain.plan = None;
-                            q.explain.rx = Some(rx);
-                            q.history = false;
-                            q.result_view_mode = ResultViewMode::Explain;
+                match self.sessions.get(&pid).map(|s| s.info.is_some()) {
+                    Some(true) => {
+                        self.start_visual_explain(tab, pid, tab_schema, sql, analyze);
+                    }
+                    Some(false) => {
+                        let conn_name = self
+                            .get_profile(&pid)
+                            .map_or_else(|| pid.clone(), |p| p.name.clone());
+                        self.pending_after_connect.insert(
+                            pid,
+                            PendingExecution::VisualExplain {
+                                tab_id: tab,
+                                sql,
+                                tab_schema,
+                                analyze,
+                            },
+                        );
+                        self.notice(
+                            msg!(
+                                "Connecting to {conn_name}… EXPLAIN will run once connected.",
+                                "正在连接 {conn_name}，连接成功后将自动执行 EXPLAIN…"
+                            ),
+                            false,
+                        );
+                    }
+                    None => {
+                        if let Some(profile) = self.get_profile(&pid).cloned() {
+                            let conn_name = profile.name.clone();
+                            self.pending_after_connect.insert(
+                                pid,
+                                PendingExecution::VisualExplain {
+                                    tab_id: tab,
+                                    sql,
+                                    tab_schema,
+                                    analyze,
+                                },
+                            );
+                            if self.initiate_connect(ctx, profile) {
+                                self.notice(
+                                    msg!(
+                                        "Connecting to {conn_name}… EXPLAIN will run once connected.",
+                                        "正在连接 {conn_name}，连接成功后将自动执行 EXPLAIN…"
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.notice(
+                                    msg!(
+                                        "Enter password to connect {conn_name} and run EXPLAIN.",
+                                        "请输入 {conn_name} 的密码，连接成功后将自动执行 EXPLAIN。"
+                                    ),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.notice(tr("Connect to MySQL before running EXPLAIN."), true);
                         }
                     }
-                    Err(e) => self.notice(e, true),
                 }
             }
             Action::AiOptimizeExplain { tab, prompt } => {
@@ -4392,6 +4695,7 @@ impl eframe::App for App {
         locale::set(self.settings.language);
         style::sync(ctx, self.settings.accent);
         self.process_events();
+        self.poll_sidebar_search(ctx);
         self.poll_scheduled_tasks(ctx);
         self.poll_ai(ctx);
         self.handle_dropped_files(ctx);
@@ -4620,5 +4924,81 @@ fn saved_connection_and_preferences_survive_reopening() {
             output.shapes.iter().any(|s| contains_text(&s.shape, label)),
             "{label}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn run_on_disconnected_tab_auto_connects_and_executes_pending_sql() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    app.profiles = vec![Profile {
+        id: "srv-1".into(),
+        name: "Unified Dev".into(),
+        host: "127.0.0.1".into(),
+        port: 3306,
+        user: "root".into(),
+        credential_id: None,
+        ..Profile::default()
+    }];
+    app.tabs.clear();
+    app.new_query_titled(
+        None,
+        "SELECT 42;".into(),
+        Some("srv-1".into()),
+        Some("erow_biz".into()),
+        None,
+    );
+    let tab_id = app.active;
+
+    // 1. Disconnected tab with unsaved password opens Connection dialog and queues pending SQL.
+    app.action(&ctx, Action::Run);
+    assert!(matches!(app.dialog, Some(Dialog::Connection(_))));
+    assert!(app.pending_after_connect.contains_key("srv-1"));
+
+    // 2. Simulate connecting session created after user submits credentials.
+    app.dialog = None;
+    let (workers, qrx, _brx, ev_tx) = db::Workers::dummy_with_channels(ctx.clone());
+    app.sessions.insert(
+        "srv-1".into(),
+        Session {
+            default_schema: Some("default_db".into()),
+            columns: HashMap::new(),
+            expanded_tables: HashSet::new(),
+            workers,
+            info: None,
+            running: None,
+            cancelling: false,
+            in_transaction: false,
+            no_backslash_escapes: false,
+            schemas: Load::Loading,
+            expanded: HashSet::new(),
+            groups: HashMap::new(),
+            search: SidebarSearch::default(),
+        },
+    );
+
+    // 3. Once Connected(Ok(info)) arrives, the queued SQL runs automatically on the preserved schema.
+    ev_tx
+        .send(db::Event::Connected(Ok(db::SessionInfo {
+            version: "8.0.35".into(),
+            id: 7,
+            cancel_token: None,
+            tls_tunnel_downgraded: false,
+        })))
+        .unwrap();
+    app.process_events();
+
+    assert!(!app.pending_after_connect.contains_key("srv-1"));
+    match qrx
+        .try_recv()
+        .expect("expected queued SQL to execute on connect")
+    {
+        db::QueryJob::Execute(run) => {
+            assert_eq!(run.tab, tab_id);
+            assert_eq!(run.sql, "SELECT 42");
+            assert_eq!(run.schema.as_deref(), Some("erow_biz"));
+        }
+        _ => panic!("expected QueryJob::Execute"),
     }
 }

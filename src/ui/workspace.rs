@@ -921,7 +921,16 @@ fn query_view(
         } else {
             !query.sql.trim().is_empty()
         };
-    let possible = info.is_some() && running.is_none() && !cancelling && active_sql_non_empty;
+    let connecting = !dedicated_active && session.is_some() && shared_info.is_none();
+    let has_saved_profile = connections
+        .active
+        .is_some_and(|id| connections.profiles.iter().any(|p| p.id == id));
+    let can_auto_connect = !dedicated_active && session.is_none() && has_saved_profile;
+    let possible = (info.is_some() || can_auto_connect)
+        && running.is_none()
+        && !cancelling
+        && !connecting
+        && active_sql_non_empty;
 
     let toolbar_resp = frame(palette().surface, 10, 4).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -931,7 +940,11 @@ fn query_view(
                 })
                 .inner;
             if run
-                .on_hover_text(tr("Ctrl+Enter · Run selection or statement at cursor"))
+                .on_hover_text(if can_auto_connect {
+                    tr("Ctrl+Enter · Connect and run selection or statement at cursor")
+                } else {
+                    tr("Ctrl+Enter · Run selection or statement at cursor")
+                })
                 .clicked()
             {
                 actions.push(Action::Run);
@@ -941,7 +954,11 @@ fn query_view(
                     button(ui, None, tr("Run all"), ButtonKind::Outline)
                 })
                 .inner
-                .on_hover_text(tr("Ctrl+Shift+Enter · Run entire tab"))
+                .on_hover_text(if can_auto_connect {
+                    tr("Ctrl+Shift+Enter · Connect and run entire tab")
+                } else {
+                    tr("Ctrl+Shift+Enter · Run entire tab")
+                })
                 .clicked()
             {
                 actions.push(Action::RunAll);
@@ -951,13 +968,21 @@ fn query_view(
                     button(ui, None, tr("Plan"), ButtonKind::Ghost)
                 })
                 .inner
-                .on_hover_text(tr("Visual EXPLAIN (FORMAT=JSON & ANALYZE) with AI optimization"))
+                .on_hover_text(if can_auto_connect {
+                    tr("Connect and run Visual EXPLAIN (FORMAT=JSON & ANALYZE)")
+                } else {
+                    tr("Visual EXPLAIN (FORMAT=JSON & ANALYZE) with AI optimization")
+                })
                 .clicked()
             {
                 actions.push(Action::VisualExplain {
                     tab,
                     analyze: false,
                 });
+            }
+            if connecting {
+                ui.spinner();
+                ui.label(text(tr("Connecting…"), 12.0, palette().muted));
             }
             if (running.is_some() || cancelling)
                 && !dedicated_active

@@ -47,6 +47,11 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         .and_then(|tab| tab.profile.as_ref())
         .and_then(|profile| app.sessions.get(profile));
     let connected = session.is_some_and(|session| session.info.is_some());
+    let connecting = session.is_some_and(|session| session.info.is_none());
+    let can_auto_connect = session.is_none()
+        && tab
+            .and_then(|t| t.profile.as_deref())
+            .is_some_and(|pid| app.get_profile(pid).is_some());
     let any_connected = app.sessions.values().any(|s| s.info.is_some());
     let can_find = query.is_some()
         || tab.is_some_and(|t| {
@@ -56,7 +61,10 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
             )
         });
     let busy = session.is_some_and(|s| s.running.is_some() || s.cancelling);
-    let can_run = connected && !busy && query.is_some_and(|q| !q.sql.trim().is_empty());
+    let can_run = (connected || can_auto_connect)
+        && !busy
+        && !connecting
+        && query.is_some_and(|q| !q.sql.trim().is_empty());
     let can_export = tab.is_some_and(|tab| match &tab.content {
         Content::Query(q) => {
             if let Some(pin_id) = q.active_pinned {

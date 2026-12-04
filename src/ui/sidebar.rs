@@ -118,18 +118,23 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                             icon(ui, Icon::Search, 13.5, palette().nav_muted);
                             let has_filter = !app.filter.is_empty();
                             let clear_w = if has_filter { 22.0 } else { 0.0 };
-                            ui.add(
+                            let edit_resp = ui.add(
                                 TextEdit::singleline(&mut app.filter)
                                     .frame(false)
                                     .margin(Margin::symmetric(0, 2))
                                     .text_color(palette().nav_text)
                                     .hint_text(text(
-                                        tr("Filter loaded objects"),
+                                        tr("Search schemas & objects…"),
                                         12.0,
                                         palette().nav_muted,
                                     ))
                                     .desired_width((ui.available_width() - clear_w).max(24.0)),
                             );
+                            if (edit_resp.has_focus() || edit_resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                app.filter_submit_now = true;
+                            }
                             if has_filter {
                                 let (btn_rect, btn_resp) =
                                     ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
@@ -564,7 +569,7 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     popup_menu(&menu, |ui| draw_conn_menu(ui, actions));
                                 });
                                 if let Some(session) = session
-                                    && !collapsed
+                                    && (!collapsed || !filter.is_empty())
                                 {
                                     match &session.schemas {
                                         Load::Loading => loading(
@@ -654,6 +659,7 @@ fn schema_tree(
         Some(Load::Ready(objects)) if objects.iter().any(|object| matches_filter(&object.name)))
     };
 
+    let mut visible_schemas = 0usize;
     for schema in schemas {
         if !show_system
             && matches!(
@@ -665,11 +671,21 @@ fn schema_tree(
         }
         let groups = session.groups.get(schema);
         let schema_matches = matches_filter(schema);
-        if !schema_matches && !groups.is_some_and(|groups| groups.values().any(has_match)) {
+        let has_local_obj_match =
+            !filter.is_empty() && groups.is_some_and(|groups| groups.values().any(has_match));
+        let has_remote_obj_match = !filter.is_empty()
+            && session
+                .search
+                .results
+                .iter()
+                .any(|o| o.schema == *schema && (schema_matches || matches_filter(&o.name)));
+        if !schema_matches && !has_local_obj_match && !has_remote_obj_match {
             continue;
         }
+        visible_schemas += 1;
         ui.push_id(schema, |ui| {
-            let opened = session.expanded.contains(schema) || !schema_matches;
+            let opened = session.expanded.contains(schema)
+                || (!filter.is_empty() && (has_local_obj_match || has_remote_obj_match));
             let is_default = session.default_schema.as_deref() == Some(schema.as_str());
             let row = tree_item(
                 ui,
@@ -762,13 +778,31 @@ fn schema_tree(
 
             for kind in db::ObjectKind::ALL {
                 let group = groups.and_then(|groups| groups.get(&kind));
-                if !schema_matches && !group.is_some_and(has_match) {
+                let has_group_local_match = !filter.is_empty() && group.is_some_and(has_match);
+                let remote_for_kind: Vec<&db::SchemaObject> = if filter.is_empty() {
+                    Vec::new()
+                } else {
+                    session
+                        .search
+                        .results
+                        .iter()
+                        .filter(|o| {
+                            o.schema == *schema
+                                && o.kind == kind
+                                && (schema_matches || matches_filter(&o.name))
+                        })
+                        .collect()
+                };
+                if !schema_matches && !has_group_local_match && remote_for_kind.is_empty() {
                     continue;
                 }
                 ui.push_id(kind, |ui| {
-                    let opened = group.is_some_and(|group| group.expanded) || !schema_matches;
+                    let opened = group.is_some_and(|group| group.expanded)
+                        || (!filter.is_empty()
+                            && (has_group_local_match || !remote_for_kind.is_empty()));
                     let count = match group.and_then(|g| g.objects.as_ref()) {
                         Some(Load::Ready(objects)) => Some(objects.len()),
+                        _ if !remote_for_kind.is_empty() => Some(remote_for_kind.len()),
                         _ => None,
                     };
                     let row = tree_item(
@@ -819,69 +853,81 @@ fn schema_tree(
                     if !opened {
                         return;
                     }
+                    let mut render_list = |ui: &mut Ui, matching: &[&db::SchemaObject]| {
+                        let has_expanded = kind.has_rows()
+                            && session.expanded_tables.iter().any(|(s, _)| s == schema);
+                        if !has_expanded && matching.len() > 60 {
+                            let row_h = 24.0 + ui.spacing().item_spacing.y;
+                            let top_y = ui.cursor().top();
+                            let clip = ui.clip_rect();
+                            let first = if clip.top() > top_y {
+                                (((clip.top() - top_y) / row_h).floor() as usize)
+                                    .saturating_sub(2)
+                                    .min(matching.len())
+                            } else {
+                                0
+                            };
+                            let visible_budget =
+                                ((clip.height() / row_h).ceil() as usize).saturating_add(5);
+                            let last = (first + visible_budget).min(matching.len());
+                            if first > 0 {
+                                ui.add_space(first as f32 * row_h);
+                            }
+                            for object in &matching[first..last] {
+                                ui.push_id(&object.name, |ui| {
+                                    object_row(
+                                        ui,
+                                        id,
+                                        session,
+                                        object,
+                                        selected == Some(*object),
+                                        results,
+                                        actions,
+                                    )
+                                });
+                            }
+                            if last < matching.len() {
+                                ui.add_space((matching.len() - last) as f32 * row_h);
+                            }
+                        } else {
+                            for object in matching {
+                                ui.push_id(&object.name, |ui| {
+                                    object_row(
+                                        ui,
+                                        id,
+                                        session,
+                                        object,
+                                        selected == Some(*object),
+                                        results,
+                                        actions,
+                                    )
+                                });
+                            }
+                        }
+                    };
                     match group.and_then(|group| group.objects.as_ref()) {
-                        Some(Load::Ready(objects)) if objects.is_empty() => {
+                        Some(Load::Ready(objects))
+                            if objects.is_empty() && remote_for_kind.is_empty() =>
+                        {
                             loading_label(ui, tr("No visible objects"), 44.0)
                         }
                         Some(Load::Ready(objects)) => {
-                            let has_expanded = kind.has_rows()
-                                && session.expanded_tables.iter().any(|(s, _)| s == schema);
-                            if !has_expanded && objects.len() > 60 {
-                                // Fast viewport culling for large flat object lists without expanded child columns.
-                                let matching: Vec<&db::SchemaObject> = objects
+                            let mut matching: Vec<&db::SchemaObject> = objects
+                                .iter()
+                                .filter(|object| schema_matches || matches_filter(&object.name))
+                                .collect();
+                            for remote in &remote_for_kind {
+                                if !matching
                                     .iter()
-                                    .filter(|object| schema_matches || matches_filter(&object.name))
-                                    .collect();
-                                let row_h = 24.0 + ui.spacing().item_spacing.y;
-                                let top_y = ui.cursor().top();
-                                let clip = ui.clip_rect();
-                                let first = if clip.top() > top_y {
-                                    (((clip.top() - top_y) / row_h).floor() as usize)
-                                        .saturating_sub(2)
-                                        .min(matching.len())
-                                } else {
-                                    0
-                                };
-                                let visible_budget =
-                                    ((clip.height() / row_h).ceil() as usize).saturating_add(5);
-                                let last = (first + visible_budget).min(matching.len());
-                                if first > 0 {
-                                    ui.add_space(first as f32 * row_h);
-                                }
-                                for object in &matching[first..last] {
-                                    ui.push_id(&object.name, |ui| {
-                                        object_row(
-                                            ui,
-                                            id,
-                                            session,
-                                            object,
-                                            selected == Some(*object),
-                                            results,
-                                            actions,
-                                        )
-                                    });
-                                }
-                                if last < matching.len() {
-                                    ui.add_space((matching.len() - last) as f32 * row_h);
-                                }
-                            } else {
-                                for object in objects
-                                    .iter()
-                                    .filter(|object| schema_matches || matches_filter(&object.name))
+                                    .any(|o| o.name.eq_ignore_ascii_case(&remote.name))
                                 {
-                                    ui.push_id(&object.name, |ui| {
-                                        object_row(
-                                            ui,
-                                            id,
-                                            session,
-                                            object,
-                                            selected == Some(object),
-                                            results,
-                                            actions,
-                                        )
-                                    });
+                                    matching.push(*remote);
                                 }
                             }
+                            render_list(ui, &matching);
+                        }
+                        _ if !remote_for_kind.is_empty() => {
+                            render_list(ui, &remote_for_kind);
                         }
                         Some(Load::Error(error)) => loading_label(ui, error, 44.0),
                         Some(Load::Loading) | None => loading(ui, tr("Loading…"), 44.0),
@@ -889,6 +935,15 @@ fn schema_tree(
                 });
             }
         });
+    }
+    if !filter.is_empty() {
+        if session.search.loading {
+            loading(ui, tr("Searching objects…"), 12.0);
+        } else if let Some(err) = &session.search.error {
+            loading_label(ui, err, 12.0);
+        } else if visible_schemas == 0 && session.search.query == filter {
+            loading_label(ui, tr("No matching objects"), 12.0);
+        }
     }
 }
 
@@ -1322,6 +1377,7 @@ mod tests {
                 schemas: Load::Ready(vec!["shop".into()]),
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
+                search: Default::default(),
             },
         );
 
@@ -1468,6 +1524,7 @@ mod tests {
                 schemas: Load::Ready(vec!["shop".into()]),
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
+                search: Default::default(),
             },
         );
         render(
@@ -1554,6 +1611,7 @@ mod tests {
     fn schema_context_menu_new_query_selects_schema_without_injecting_use_sql() {
         let ctx = Context::default();
         let mut app = App::new(&ctx);
+        app.settings.system_schemas = false;
         app.profiles = vec![Profile {
             id: "srv-1".into(),
             name: "Unified Dev".into(),
@@ -1579,6 +1637,7 @@ mod tests {
                 schemas: Load::Ready(vec!["app".into(), "erow_biz".into()]),
                 expanded: HashSet::new(),
                 groups: HashMap::new(),
+                search: Default::default(),
             },
         );
 
@@ -1717,6 +1776,7 @@ mod tests {
     fn filtering_sidebar_does_not_expand_or_leave_gap() {
         let ctx = Context::default();
         let mut app = App::new(&ctx);
+        app.settings.system_schemas = false;
         app.profiles = vec![Profile {
             id: "srv-1".into(),
             name: "Unified Dev".into(),
@@ -1823,5 +1883,96 @@ mod tests {
                 "gap after resizing filtered sidebar: right={wr}, central_left={cr}"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_search_shows_unloaded_server_procedure_and_dispatches_browse_query() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.settings.system_schemas = false;
+        app.profiles = vec![Profile {
+            id: "srv-1".into(),
+            name: "Unified Dev".into(),
+            ..Profile::default()
+        }];
+        let (workers, _qrx, brx, ev_tx) = db::Workers::dummy_with_channels(ctx.clone());
+        app.sessions.insert(
+            "srv-1".into(),
+            Session {
+                default_schema: Some("erow_biz".into()),
+                columns: HashMap::new(),
+                expanded_tables: HashSet::new(),
+                workers,
+                info: Some(db::SessionInfo {
+                    version: "8.0.35".into(),
+                    id: 1,
+                    cancel_token: None,
+                    tls_tunnel_downgraded: false,
+                }),
+                running: None,
+                cancelling: false,
+                in_transaction: false,
+                no_backslash_escapes: false,
+                schemas: Load::Ready(vec!["app".into(), "dbo".into(), "erow_biz".into()]),
+                expanded: HashSet::new(),
+                groups: HashMap::new(),
+                search: Default::default(),
+            },
+        );
+        // Even if the connection is collapsed and `dbo` / `Procedures` were never expanded:
+        app.collapsed_connections.insert("srv-1".into());
+        app.filter = "SyncGeographyEnableOnSave".into();
+        app.filter_submit_now = true;
+        app.poll_sidebar_search(&ctx);
+
+        match brx.try_recv().expect("expected Browse::SearchObjects") {
+            db::Browse::SearchObjects {
+                query,
+                include_system,
+            } => {
+                assert_eq!(query, "syncgeographyenableonsave");
+                assert!(!include_system);
+            }
+            _ => panic!("expected Browse::SearchObjects"),
+        }
+        assert!(app.sessions["srv-1"].search.loading);
+
+        // Simulate server returning the matching procedure from unloaded `dbo` schema
+        ev_tx
+            .send(db::Event::SearchObjects {
+                query: "syncgeographyenableonsave".into(),
+                result: Ok(vec![db::SchemaObject {
+                    schema: "dbo".into(),
+                    name: "SyncGeographyEnableOnSave".into(),
+                    kind: db::ObjectKind::Procedure,
+                }]),
+            })
+            .unwrap();
+        app.process_events();
+        assert!(!app.sessions["srv-1"].search.loading);
+
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| show(ctx, &mut app, &mut actions),
+        );
+        assert!(
+            out.shapes.iter().any(|s| has_text(&s.shape, "dbo")),
+            "matching schema dbo should auto-expand"
+        );
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| has_text(&s.shape, "SyncGeographyEnableOnSave")),
+            "unloaded procedure from server search should be displayed"
+        );
+
+        // Clearing filter cleans up remote search state cleanly
+        app.filter.clear();
+        app.poll_sidebar_search(&ctx);
+        assert!(app.sessions["srv-1"].search.results.is_empty());
     }
 }

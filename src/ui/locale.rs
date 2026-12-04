@@ -107,6 +107,9 @@ pub(super) fn tr(text: &str) -> &str {
         "CSV export" => "CSV 导出",
         "Ctrl+Click" => "Ctrl+单击",
         "Ctrl+E · Explain current statement" => "Ctrl+E · 查看当前语句执行计划",
+        "Ctrl+Enter · Connect and run selection or statement at cursor" => {
+            "Ctrl+Enter · 自动连接并执行选中内容或光标所在语句"
+        }
         "Ctrl+Enter · Run selection or statement at cursor" => {
             "Ctrl+Enter · 执行选区或光标所在语句"
         }
@@ -174,6 +177,17 @@ pub(super) fn tr(text: &str) -> &str {
         "Exporting full query in background…" => "正在后台流式导出全量查询…",
         "Export…" => "导出…",
         "File" => "文件",
+        "Ctrl+Shift+Enter · Connect and run entire tab" => {
+            "Ctrl+Shift+Enter · 自动连接并执行整页脚本"
+        }
+        "Connect and run Visual EXPLAIN (FORMAT=JSON & ANALYZE)" => {
+            "自动连接并执行可视化 EXPLAIN (FORMAT=JSON & ANALYZE)"
+        }
+        "A query is already running on this connection." => "当前连接正在执行其他查询，请稍候。",
+        "Select a MySQL connection first." => "请先选择一个 MySQL 连接。",
+        "Search schemas & objects…" => "搜索库、表、例程与对象…",
+        "Searching objects…" => "正在搜索全库对象…",
+        "No matching objects" => "未找到匹配的对象",
         "Filter loaded objects" => "筛选已加载的对象",
         "Filter query history…" => "筛选查询历史…",
         "Filter rows…" => "筛选结果行…",

@@ -874,7 +874,7 @@ pub(super) fn show_sql_params_dialog(
         let map: HashMap<String, ParamValue> = state.params.iter().cloned().collect();
         let rendered = snippets::substitute_sql_params(&state.template_sql, &map, no_bs);
         if state.run_immediately {
-            app.run_sql(rendered, state.profile_id.clone(), state.tab);
+            app.run_sql_with_ctx(ctx, rendered, state.profile_id.clone(), state.tab);
         } else {
             app.action(ctx, Action::InsertSql(rendered));
         }

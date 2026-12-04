@@ -960,6 +960,10 @@ pub enum Browse {
         schema: String,
         kind: ObjectKind,
     },
+    SearchObjects {
+        query: String,
+        include_system: bool,
+    },
     Inspect {
         tab: u64,
         object: SchemaObject,
@@ -1091,6 +1095,10 @@ pub enum Event {
     Objects {
         schema: String,
         kind: ObjectKind,
+        result: Result<Vec<SchemaObject>, Failure>,
+    },
+    SearchObjects {
+        query: String,
         result: Result<Vec<SchemaObject>, Failure>,
     },
     Inspected {
@@ -1774,6 +1782,15 @@ impl Workers {
                             result,
                         }
                     }
+                    Browse::SearchObjects {
+                        query,
+                        include_system,
+                    } => {
+                        let result = with_catalog(&mut catalog, &opts, read_only, |conn| {
+                            search_catalog_objects(conn, &query, include_system)
+                        });
+                        Event::SearchObjects { query, result }
+                    }
                     Browse::Inspect {
                         tab,
                         object,
@@ -1935,6 +1952,31 @@ impl Workers {
             endpoint: Arc::new(Mutex::new(None)),
             cancel_events: Events { sender, wake },
         }
+    }
+
+    #[cfg(test)]
+    pub fn dummy_with_channels(
+        wake: eframe::egui::Context,
+    ) -> (
+        Self,
+        mpsc::Receiver<QueryJob>,
+        mpsc::Receiver<Browse>,
+        mpsc::Sender<Event>,
+    ) {
+        let (query, qrx) = mpsc::channel();
+        let (browse, brx) = mpsc::channel();
+        let (sender, events) = mpsc::channel();
+        let workers = Self {
+            query,
+            browse,
+            events,
+            endpoint: Arc::new(Mutex::new(None)),
+            cancel_events: Events {
+                sender: sender.clone(),
+                wake,
+            },
+        };
+        (workers, qrx, brx, sender)
     }
 
     pub fn cancel(&self, info: SessionInfo) {
@@ -3549,6 +3591,159 @@ fn catalog_objects(
             SchemaObject { schema, name, kind }
         })?,
     )
+}
+
+fn escape_like_bang(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 4);
+    for ch in needle.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn search_catalog_objects(
+    conn: &mut Conn,
+    query: &str,
+    include_system: bool,
+) -> Result<Vec<SchemaObject>, Failure> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{}%", escape_like_bang(&trimmed.to_lowercase()));
+    let sys_clause = |col: &str| -> String {
+        if include_system {
+            String::new()
+        } else {
+            format!(
+                " AND {col} NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+            )
+        }
+    };
+
+    let mut found = Vec::new();
+    let mut any_ok = false;
+    let mut first_err: Option<Failure> = None;
+
+    let tables_sql = format!(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+         FROM INFORMATION_SCHEMA.TABLES \
+         WHERE LOWER(TABLE_NAME) LIKE ? ESCAPE '!'{sys} \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 500",
+        sys = sys_clause("TABLE_SCHEMA")
+    );
+    match conn.exec_map(
+        tables_sql,
+        (&pattern,),
+        |(schema, name, table_type): (String, String, String)| {
+            let kind = if table_type.eq_ignore_ascii_case("VIEW")
+                || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
+            {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            };
+            SchemaObject { schema, name, kind }
+        },
+    ) {
+        Ok(rows) => {
+            any_ok = true;
+            found.extend(rows);
+        }
+        Err(err) => first_err = Some(Failure::from(err)),
+    }
+
+    let routines_sql = format!(
+        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE \
+         FROM INFORMATION_SCHEMA.ROUTINES \
+         WHERE LOWER(ROUTINE_NAME) LIKE ? ESCAPE '!'{sys} \
+         ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME LIMIT 500",
+        sys = sys_clause("ROUTINE_SCHEMA")
+    );
+    match conn.exec_map(
+        routines_sql,
+        (&pattern,),
+        |(schema, name, routine_type): (String, String, String)| {
+            let kind = if routine_type.eq_ignore_ascii_case("FUNCTION") {
+                ObjectKind::Function
+            } else {
+                ObjectKind::Procedure
+            };
+            SchemaObject { schema, name, kind }
+        },
+    ) {
+        Ok(rows) => {
+            any_ok = true;
+            found.extend(rows);
+        }
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(Failure::from(err));
+            }
+        }
+    }
+
+    let triggers_sql = format!(
+        "SELECT TRIGGER_SCHEMA, TRIGGER_NAME \
+         FROM INFORMATION_SCHEMA.TRIGGERS \
+         WHERE LOWER(TRIGGER_NAME) LIKE ? ESCAPE '!'{sys} \
+         ORDER BY TRIGGER_SCHEMA, TRIGGER_NAME LIMIT 300",
+        sys = sys_clause("TRIGGER_SCHEMA")
+    );
+    match conn.exec_map(
+        triggers_sql,
+        (&pattern,),
+        |(schema, name): (String, String)| SchemaObject {
+            schema,
+            name,
+            kind: ObjectKind::Trigger,
+        },
+    ) {
+        Ok(rows) => {
+            any_ok = true;
+            found.extend(rows);
+        }
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(Failure::from(err));
+            }
+        }
+    }
+
+    let events_sql = format!(
+        "SELECT EVENT_SCHEMA, EVENT_NAME \
+         FROM INFORMATION_SCHEMA.EVENTS \
+         WHERE LOWER(EVENT_NAME) LIKE ? ESCAPE '!'{sys} \
+         ORDER BY EVENT_SCHEMA, EVENT_NAME LIMIT 300",
+        sys = sys_clause("EVENT_SCHEMA")
+    );
+    match conn.exec_map(
+        events_sql,
+        (&pattern,),
+        |(schema, name): (String, String)| SchemaObject {
+            schema,
+            name,
+            kind: ObjectKind::Event,
+        },
+    ) {
+        Ok(rows) => {
+            any_ok = true;
+            found.extend(rows);
+        }
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(Failure::from(err));
+            }
+        }
+    }
+
+    if !any_ok && let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(found)
 }
 
 fn sql_quote(value: &str) -> String {
@@ -5774,6 +5969,10 @@ Trx id counter 12345
         assert_eq!(
             TableMaintenanceOp::Analyze.build_sql("app", "orders"),
             "ANALYZE TABLE `app`.`orders`;"
+        );
+        assert_eq!(
+            escape_like_bang("sync_geo%100!test"),
+            "sync!_geo!%100!!test"
         );
     }
 }
