@@ -47,6 +47,14 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         .and_then(|tab| tab.profile.as_ref())
         .and_then(|profile| app.sessions.get(profile));
     let connected = session.is_some_and(|session| session.info.is_some());
+    let any_connected = app.sessions.values().any(|s| s.info.is_some());
+    let can_find = query.is_some()
+        || tab.is_some_and(|t| {
+            matches!(
+                &t.content,
+                Content::Object(i) if i.kind == db::Inspection::Definition
+            )
+        });
     let busy = session.is_some_and(|s| s.running.is_some() || s.cancelling);
     let can_run = connected && !busy && query.is_some_and(|q| !q.sql.trim().is_empty());
     let can_export = tab.is_some_and(|tab| match &tab.content {
@@ -206,7 +214,7 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             actions,
                             tr("Find in SQL…"),
                             "Ctrl+F",
-                            enabled,
+                            can_find,
                             Action::Find,
                         );
                         item(
@@ -466,41 +474,6 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                             Action::OpenProfileTransfer,
                         );
                         ui.separator();
-                        item(
-                            ui,
-                            actions,
-                            tr("Schema Diff & Migration…"),
-                            "",
-                            !app.sessions.is_empty(),
-                            Action::OpenSchemaDiff,
-                        );
-                        item(
-                            ui,
-                            actions,
-                            tr("SQL Backup & Large Script Runner…"),
-                            "",
-                            !app.sessions.is_empty(),
-                            Action::OpenBackupRestore,
-                        );
-                        if let Some(pid) = tab.and_then(|t| t.profile.clone()) {
-                            let er_schema = tab
-                                .and_then(|t| match &t.content {
-                                    Content::Query(q) => q.schema.clone(),
-                                    Content::Object(i) => Some(i.object.schema.clone()),
-                                    _ => None,
-                                })
-                                .or_else(|| session.and_then(|s| s.default_schema.clone()))
-                                .unwrap_or_default();
-                            item(
-                                ui,
-                                actions,
-                                tr("ER Diagram"),
-                                "",
-                                connected && !er_schema.is_empty(),
-                                Action::OpenErDiagram(pid, er_schema),
-                            );
-                        }
-                        ui.separator();
                         ui.menu_button(tr("Saved connections"), |ui| {
                             if app.profiles.is_empty() {
                                 ui.label(tr("No saved connections"));
@@ -549,62 +522,77 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 connected,
                                 Action::Refresh(profile.clone()),
                             );
-                            item(
-                                ui,
-                                actions,
-                                tr("Active sessions (PROCESSLIST)"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Processes),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Server variables"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Variables),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Server status"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Status),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Locks & deadlocks"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Locks),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Slow / Top SQL"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::SlowSql),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Tables & indexes"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::TableHealth),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Replication & binlog"),
-                                "",
-                                connected,
-                                Action::OpenMonitor(profile.clone(), db::MonitorKind::Replication),
-                            );
+                            ui.menu_button(tr("Server monitor"), |ui| {
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Active sessions (PROCESSLIST)"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(
+                                        profile.clone(),
+                                        db::MonitorKind::Processes,
+                                    ),
+                                );
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Server variables"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(
+                                        profile.clone(),
+                                        db::MonitorKind::Variables,
+                                    ),
+                                );
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Server status"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(profile.clone(), db::MonitorKind::Status),
+                                );
+                                ui.separator();
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Locks & deadlocks"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(profile.clone(), db::MonitorKind::Locks),
+                                );
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Slow / Top SQL"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(profile.clone(), db::MonitorKind::SlowSql),
+                                );
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Tables & indexes"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(
+                                        profile.clone(),
+                                        db::MonitorKind::TableHealth,
+                                    ),
+                                );
+                                item(
+                                    ui,
+                                    actions,
+                                    tr("Replication & binlog"),
+                                    "",
+                                    connected,
+                                    Action::OpenMonitor(
+                                        profile.clone(),
+                                        db::MonitorKind::Replication,
+                                    ),
+                                );
+                            });
                             item(
                                 ui,
                                 actions,
@@ -613,98 +601,7 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 connected,
                                 Action::OpenUsers(profile.clone()),
                             );
-                            item(
-                                ui,
-                                actions,
-                                tr("Import data…"),
-                                "",
-                                connected,
-                                Action::OpenImport {
-                                    profile: profile.clone(),
-                                    schema: tab
-                                        .and_then(|t| match &t.content {
-                                            Content::Query(q) => q.schema.clone(),
-                                            _ => None,
-                                        })
-                                        .or_else(|| session.and_then(|s| s.default_schema.clone()))
-                                        .unwrap_or_default(),
-                                    table: None,
-                                },
-                            );
                             ui.separator();
-                            item(
-                                ui,
-                                actions,
-                                tr("Global object & data search…"),
-                                "",
-                                connected,
-                                Action::OpenGlobalSearch(None),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Cross-connection data transfer…"),
-                                "",
-                                connected,
-                                Action::OpenDataTransfer(None),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Table data compare…"),
-                                "",
-                                connected,
-                                Action::OpenDataCompare(None),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Export data dictionary…"),
-                                "",
-                                connected,
-                                Action::OpenDataDictionary(None),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Code generator…"),
-                                "",
-                                connected,
-                                Action::OpenCodegen(None),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Mock data generator…"),
-                                "",
-                                connected,
-                                Action::OpenMockData(None),
-                            );
-                            let qb_schema = tab
-                                .and_then(|t| match &t.content {
-                                    Content::Query(q) => q.schema.clone(),
-                                    _ => None,
-                                })
-                                .or_else(|| session.and_then(|s| s.default_schema.clone()));
-                            item(
-                                ui,
-                                actions,
-                                tr("Visual query builder…"),
-                                "",
-                                connected && qb_schema.is_some(),
-                                Action::OpenQueryBuilder(
-                                    profile.clone(),
-                                    qb_schema.unwrap_or_default(),
-                                ),
-                            );
-                            item(
-                                ui,
-                                actions,
-                                tr("Scheduled tasks…"),
-                                "",
-                                true,
-                                Action::OpenScheduler,
-                            );
                             item(
                                 ui,
                                 actions,
@@ -714,6 +611,142 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 Action::Disconnect(profile),
                             );
                         }
+                    });
+                    ui.menu_button(tr("Tools"), |ui| {
+                        let resolved_profile = tab
+                            .and_then(|t| t.profile.clone())
+                            .filter(|pid| app.sessions.get(pid).is_some_and(|s| s.info.is_some()))
+                            .or_else(|| {
+                                app.preferred.clone().filter(|pid| {
+                                    app.sessions.get(pid).is_some_and(|s| s.info.is_some())
+                                })
+                            })
+                            .or_else(|| {
+                                app.sessions
+                                    .iter()
+                                    .find(|(_, s)| s.info.is_some())
+                                    .map(|(pid, _)| pid.clone())
+                            });
+                        let resolved_session = resolved_profile
+                            .as_deref()
+                            .and_then(|pid| app.sessions.get(pid));
+                        let resolved_schema = tab
+                            .and_then(|t| match &t.content {
+                                Content::Query(q) => q.schema.clone(),
+                                Content::Object(i) => Some(i.object.schema.clone()),
+                                _ => None,
+                            })
+                            .or_else(|| resolved_session.and_then(|s| s.default_schema.clone()))
+                            .unwrap_or_default();
+
+                        item(
+                            ui,
+                            actions,
+                            tr("Global object & data search…"),
+                            "",
+                            any_connected,
+                            Action::OpenGlobalSearch(None),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Import data…"),
+                            "",
+                            resolved_profile.is_some(),
+                            Action::OpenImport {
+                                profile: resolved_profile.clone().unwrap_or_default(),
+                                schema: resolved_schema.clone(),
+                                table: None,
+                            },
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("SQL Backup & Large Script Runner…"),
+                            "",
+                            any_connected,
+                            Action::OpenBackupRestore,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Cross-connection data transfer…"),
+                            "",
+                            any_connected,
+                            Action::OpenDataTransfer(None),
+                        );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
+                            tr("Schema Diff & Migration…"),
+                            "",
+                            any_connected,
+                            Action::OpenSchemaDiff,
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Table data compare…"),
+                            "",
+                            any_connected,
+                            Action::OpenDataCompare(None),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("ER Diagram"),
+                            "",
+                            resolved_profile.is_some() && !resolved_schema.is_empty(),
+                            Action::OpenErDiagram(
+                                resolved_profile.clone().unwrap_or_default(),
+                                resolved_schema.clone(),
+                            ),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Visual query builder…"),
+                            "",
+                            resolved_profile.is_some() && !resolved_schema.is_empty(),
+                            Action::OpenQueryBuilder(
+                                resolved_profile.unwrap_or_default(),
+                                resolved_schema,
+                            ),
+                        );
+                        ui.separator();
+                        item(
+                            ui,
+                            actions,
+                            tr("Export data dictionary…"),
+                            "",
+                            any_connected,
+                            Action::OpenDataDictionary(None),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Code generator…"),
+                            "",
+                            any_connected,
+                            Action::OpenCodegen(None),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Mock data generator…"),
+                            "",
+                            any_connected,
+                            Action::OpenMockData(None),
+                        );
+                        item(
+                            ui,
+                            actions,
+                            tr("Scheduled tasks…"),
+                            "",
+                            true,
+                            Action::OpenScheduler,
+                        );
                     });
                     ui.menu_button(tr("Settings"), |ui| {
                         item(

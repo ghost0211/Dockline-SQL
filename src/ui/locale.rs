@@ -333,6 +333,7 @@ pub(super) fn tr(text: &str) -> &str {
         "Select column · Ctrl+click to toggle" => "选择列 · Ctrl+单击可多选",
         "Select connection" => "选择连接",
         "Select Refresh to load this view." => "点击刷新以加载此视图。",
+        "Server monitor" => "服务器监控",
         "Server status" => "服务器状态 (STATUS)",
         "Server variables" => "服务器变量 (VARIABLES)",
         "Set as active schema" => "设为当前数据库",
@@ -386,6 +387,7 @@ pub(super) fn tr(text: &str) -> &str {
         }
         "The server definition exceeded the display limit." => "服务器返回的源码超过显示上限。",
         "Theme" => "主题",
+        "Tools" => "工具",
         "this connection" => "此连接",
         "This server does not expose session attributes to this account" => {
             "服务器未向此账号开放会话属性"
