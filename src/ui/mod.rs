@@ -21,8 +21,10 @@ mod locale;
 mod menu;
 mod monitor;
 mod palette;
+mod query_builder;
 mod record_view;
 mod result_diff;
+mod scheduler_ui;
 mod schema_diff_dialog;
 mod sidebar;
 mod style;
@@ -239,6 +241,8 @@ enum Content {
     DataDictionary(Box<dev_tools_ui::DataDictionaryView>),
     Codegen(Box<dev_tools_ui::CodegenView>),
     MockData(Box<dev_tools_ui::MockDataView>),
+    QueryBuilder(Box<query_builder::QueryBuilderView>),
+    Scheduler(Box<scheduler_ui::SchedulerView>),
 }
 
 struct Tab {
@@ -596,6 +600,9 @@ enum Action {
     OpenDataDictionary(Option<(String, String)>),
     OpenCodegen(Option<(String, String, String)>),
     OpenMockData(Option<(String, String, String)>),
+    OpenQueryBuilder(String, String),
+    OpenScheduler,
+    RunScheduledTaskNow(String),
 }
 
 pub struct App {
@@ -635,6 +642,9 @@ pub struct App {
     available_update: Option<updater::ReleaseInfo>,
     pending_table_refresh: Option<(String, String, String)>,
     ai_panel: ai_panel::AiPanelState,
+    scheduled_tasks: Vec<crate::scheduler::ScheduledTask>,
+    running_scheduled_tasks: HashMap<String, mpsc::Receiver<crate::scheduler::TaskRunLog>>,
+    last_schedule_tick: Instant,
 }
 
 struct PendingLookup {
@@ -721,6 +731,9 @@ impl App {
             available_update: None,
             pending_table_refresh: None,
             ai_panel: ai_panel::AiPanelState::default(),
+            scheduled_tasks: crate::scheduler::load(),
+            running_scheduled_tasks: HashMap::new(),
+            last_schedule_tick: Instant::now(),
         };
         if cfg!(not(test)) && app.settings.check_updates_on_startup {
             app.startup_update_rx = Some(updater::check_latest_async(ctx.clone()));
@@ -2469,7 +2482,9 @@ impl App {
             | Content::DataCompare(_)
             | Content::DataDictionary(_)
             | Content::Codegen(_)
-            | Content::MockData(_) => false,
+            | Content::MockData(_)
+            | Content::QueryBuilder(_)
+            | Content::Scheduler(_) => false,
         }
     }
 
@@ -4130,6 +4145,173 @@ impl App {
                 });
                 self.active = id;
             }
+            Action::OpenQueryBuilder(profile, schema) => {
+                let Some(session) = self.sessions.get(&profile).filter(|s| s.info.is_some()) else {
+                    self.notice(tr("Connect to MySQL first."), true);
+                    return;
+                };
+                match session.workers.load_er_diagram_async(schema.clone()) {
+                    Ok(rx) => {
+                        let id = self.next;
+                        self.next += 1;
+                        self.tabs.push(Tab {
+                            id,
+                            name: msg!("Query Builder · {schema}", "查询构建器 · {schema}"),
+                            profile: Some(profile.clone()),
+                            content: Content::QueryBuilder(Box::new(
+                                query_builder::QueryBuilderView::new(profile, schema, rx),
+                            )),
+                        });
+                        self.active = id;
+                    }
+                    Err(e) => self.notice(e, true),
+                }
+            }
+            Action::OpenScheduler => {
+                if let Some(existing) = self
+                    .tabs
+                    .iter()
+                    .find(|t| matches!(t.content, Content::Scheduler(_)))
+                    .map(|t| t.id)
+                {
+                    self.active = existing;
+                    return;
+                }
+                let id = self.next;
+                self.next += 1;
+                let view = scheduler_ui::SchedulerView::new(&self.scheduled_tasks);
+                self.tabs.push(Tab {
+                    id,
+                    name: tr("Scheduled tasks").into(),
+                    profile: None,
+                    content: Content::Scheduler(Box::new(view)),
+                });
+                self.active = id;
+            }
+            Action::RunScheduledTaskNow(task_id) => {
+                self.trigger_scheduled_task(&task_id);
+            }
+        }
+    }
+
+    fn trigger_scheduled_task(&mut self, task_id: &str) {
+        if self.running_scheduled_tasks.contains_key(task_id) {
+            return;
+        }
+        let Some(task) = self
+            .scheduled_tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(session) = self
+            .sessions
+            .get(&task.profile_id)
+            .filter(|s| s.info.is_some())
+        else {
+            self.notice(
+                msg!(
+                    "Scheduled task '{}' skipped: target connection is offline.",
+                    "定时任务「{}」跳过：目标连接未在线。",
+                    task.name
+                ),
+                true,
+            );
+            return;
+        };
+        match session.workers.run_scheduled_task_async(
+            task.clone(),
+            self.settings.results.csv_bom,
+            self.settings.results.csv_null_literal,
+        ) {
+            Ok(rx) => {
+                self.running_scheduled_tasks.insert(task.id.clone(), rx);
+                self.notice(
+                    msg!(
+                        "Running scheduled task '{}'…",
+                        "正在执行定时任务「{}」…",
+                        task.name
+                    ),
+                    false,
+                );
+            }
+            Err(err) => self.notice(err, true),
+        }
+    }
+
+    fn poll_scheduled_tasks(&mut self, ctx: &Context) {
+        let mut finished: Vec<(String, crate::scheduler::TaskRunLog)> = Vec::new();
+        let mut disconnected: Vec<String> = Vec::new();
+        for (id, rx) in &self.running_scheduled_tasks {
+            match rx.try_recv() {
+                Ok(log) => finished.push((id.clone(), log)),
+                Err(mpsc::TryRecvError::Disconnected) => disconnected.push(id.clone()),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        for id in disconnected {
+            self.running_scheduled_tasks.remove(&id);
+        }
+        let mut changed = false;
+        for (id, log) in finished {
+            self.running_scheduled_tasks.remove(&id);
+            let ok = log.success;
+            let summary = log.summary.clone();
+            let err_text = log.error.clone();
+            let mut task_name = id.clone();
+            if let Some(task) = self.scheduled_tasks.iter_mut().find(|t| t.id == id) {
+                task_name = task.name.clone();
+                task.record_log(log);
+                changed = true;
+            }
+            if ok {
+                self.notice(
+                    msg!(
+                        "Scheduled task '{task_name}' finished · {summary}",
+                        "定时任务「{task_name}」完成 · {summary}"
+                    ),
+                    false,
+                );
+            } else {
+                let detail = err_text.unwrap_or(summary);
+                self.notice(
+                    msg!(
+                        "Scheduled task '{task_name}' failed: {detail}",
+                        "定时任务「{task_name}」失败：{detail}"
+                    ),
+                    true,
+                );
+            }
+        }
+        if changed {
+            let _ = crate::scheduler::save(&self.scheduled_tasks);
+        }
+
+        let has_enabled = self.scheduled_tasks.iter().any(|t| t.enabled);
+        if has_enabled && self.last_schedule_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_schedule_tick = Instant::now();
+            let now = crate::scheduler::now_unix_secs();
+            let due_ids: Vec<String> = self
+                .scheduled_tasks
+                .iter()
+                .filter(|t| {
+                    t.is_due(now)
+                        && !self.running_scheduled_tasks.contains_key(&t.id)
+                        && self
+                            .sessions
+                            .get(&t.profile_id)
+                            .is_some_and(|s| s.info.is_some())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            for id in due_ids {
+                self.trigger_scheduled_task(&id);
+            }
+        }
+        if has_enabled || !self.running_scheduled_tasks.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 }
@@ -4180,6 +4362,7 @@ impl eframe::App for App {
         locale::set(self.settings.language);
         style::sync(ctx, self.settings.accent);
         self.process_events();
+        self.poll_scheduled_tasks(ctx);
         self.poll_ai(ctx);
         self.handle_dropped_files(ctx);
         self.sync_active_tab_context(ctx);

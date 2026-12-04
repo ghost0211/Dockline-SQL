@@ -10,6 +10,7 @@ mod explain;
 mod import;
 mod preferences;
 mod profiles;
+mod scheduler;
 mod schema_diff;
 mod session_store;
 mod snippets;

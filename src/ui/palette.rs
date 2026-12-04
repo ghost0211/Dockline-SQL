@@ -179,6 +179,25 @@ fn collect_entries(app: &App, mode: PaletteMode, query: &str) -> Vec<PaletteEntr
     );
     push(
         "Command",
+        tr("Scheduled tasks…").into(),
+        tr("Automate recurring SQL, exports, and backups").into(),
+        cmd_bonus + 2,
+        Action::OpenScheduler,
+    );
+    if let (Some(pid), Some(schema)) = (active_profile.clone(), active_schema.clone()) {
+        push(
+            "Command",
+            msg!(
+                "Open Visual Query Builder · {schema}",
+                "打开可视化查询构建器 · {schema}"
+            ),
+            tr("Drag tables, link JOINs, and build SQL visually").into(),
+            cmd_bonus + 2,
+            Action::OpenQueryBuilder(pid, schema),
+        );
+    }
+    push(
+        "Command",
         tr("SQL backup & large script restore…").into(),
         tr("Dump schema/tables or stream big .sql files").into(),
         cmd_bonus + 2,

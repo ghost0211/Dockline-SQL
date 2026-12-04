@@ -2450,6 +2450,248 @@ impl Workers {
         Ok(rx)
     }
 
+    pub fn run_scheduled_task_async(
+        &self,
+        task: crate::scheduler::ScheduledTask,
+        export_csv_bom: bool,
+        export_csv_null_literal: bool,
+    ) -> Result<Receiver<crate::scheduler::TaskRunLog>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let started_unix = crate::scheduler::now_unix_secs();
+            let started = Instant::now();
+            let log = match task.kind {
+                crate::scheduler::TaskActionKind::RunSql => {
+                    if ep.read_only
+                        && crate::sql::write_statement_risk(&task.sql)
+                            != crate::sql::WriteRisk::ReadOnly
+                    {
+                        crate::scheduler::TaskRunLog {
+                            started_unix,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            success: false,
+                            summary: "Blocked on read-only connection".into(),
+                            output_path: None,
+                            error: Some("Write SQL is blocked on read-only connections.".into()),
+                        }
+                    } else {
+                        match Conn::new(ep.query_opts) {
+                            Ok(mut conn) => {
+                                if ep.read_only
+                                    && let Err(err) = enforce_read_only(&mut conn)
+                                {
+                                    crate::scheduler::TaskRunLog {
+                                        started_unix,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        success: false,
+                                        summary: "Failed to enforce read-only".into(),
+                                        output_path: None,
+                                        error: Some(err.display_text()),
+                                    }
+                                } else {
+                                    if !task.schema.is_empty() {
+                                        let _ = conn.query_drop(format!(
+                                            "USE {};",
+                                            identifier(&task.schema)
+                                        ));
+                                    }
+                                    let report = execute(&mut conn, &task.sql, 2_000, false, None);
+                                    if let Some(err) = report.failure {
+                                        crate::scheduler::TaskRunLog {
+                                            started_unix,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                            success: false,
+                                            summary: "SQL error".into(),
+                                            output_path: None,
+                                            error: Some(err.display_text()),
+                                        }
+                                    } else {
+                                        let mut rows = 0usize;
+                                        let mut affected = 0u64;
+                                        for o in &report.outputs {
+                                            match o {
+                                                Output::Grid(g) => rows += g.total_rows,
+                                                Output::Status { affected: a, .. } => {
+                                                    affected += *a
+                                                }
+                                            }
+                                        }
+                                        crate::scheduler::TaskRunLog {
+                                            started_unix,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                            success: true,
+                                            summary: format!(
+                                                "{} statement(s) · {rows} rows · {affected} affected",
+                                                report.outputs.len()
+                                            ),
+                                            output_path: None,
+                                            error: None,
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => crate::scheduler::TaskRunLog {
+                                started_unix,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                success: false,
+                                summary: "Connection error".into(),
+                                output_path: None,
+                                error: Some(err.to_string()),
+                            },
+                        }
+                    }
+                }
+                crate::scheduler::TaskActionKind::ExportQuery => {
+                    let out_path =
+                        task.build_output_path(started_unix, task.export_format.extension());
+                    let dir_ok = out_path
+                        .parent()
+                        .map_or(Ok(()), fs::create_dir_all)
+                        .map_err(|e| format!("Could not create output directory: {e}"));
+                    match dir_ok {
+                        Err(err) => crate::scheduler::TaskRunLog {
+                            started_unix,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            success: false,
+                            summary: "Output dir error".into(),
+                            output_path: None,
+                            error: Some(err),
+                        },
+                        Ok(()) => {
+                            let cfg = ExportOptions {
+                                format: task.export_format,
+                                csv_bom: export_csv_bom,
+                                csv_null_literal: export_csv_null_literal,
+                                table_name: None,
+                            };
+                            let schema_ref =
+                                (!task.schema.is_empty()).then_some(task.schema.as_str());
+                            match run_stream_export(
+                                ep.bulk_opts,
+                                ep.read_only,
+                                schema_ref,
+                                &task.sql,
+                                &out_path,
+                                &cfg,
+                            ) {
+                                Ok(rows) => crate::scheduler::TaskRunLog {
+                                    started_unix,
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    success: true,
+                                    summary: format!("Exported {rows} rows"),
+                                    output_path: Some(out_path),
+                                    error: None,
+                                },
+                                Err(err) => crate::scheduler::TaskRunLog {
+                                    started_unix,
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    success: false,
+                                    summary: "Export failed".into(),
+                                    output_path: None,
+                                    error: Some(err),
+                                },
+                            }
+                        }
+                    }
+                }
+                crate::scheduler::TaskActionKind::BackupSchema => {
+                    let out_path = task.build_output_path(started_unix, "sql");
+                    let dir_ok = out_path
+                        .parent()
+                        .map_or(Ok(()), fs::create_dir_all)
+                        .map_err(|e| format!("Could not create output directory: {e}"));
+                    match dir_ok {
+                        Err(err) => crate::scheduler::TaskRunLog {
+                            started_unix,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            success: false,
+                            summary: "Output dir error".into(),
+                            output_path: None,
+                            error: Some(err),
+                        },
+                        Ok(()) => match Conn::new(ep.bulk_opts) {
+                            Ok(mut conn) => {
+                                if ep.read_only {
+                                    let _ = enforce_read_only(&mut conn);
+                                }
+                                let tables: Vec<String> = conn
+                                    .exec(
+                                        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
+                                         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
+                                         ORDER BY TABLE_NAME",
+                                        (&task.schema,),
+                                    )
+                                    .unwrap_or_default();
+                                let job = crate::backup::BackupJob {
+                                    schema: task.schema.clone(),
+                                    tables,
+                                    include_views: true,
+                                    include_routines: true,
+                                    include_triggers: true,
+                                    include_events: true,
+                                    include_structure: task.backup_include_structure,
+                                    include_data: task.backup_include_data,
+                                    drop_if_exists: true,
+                                    disable_fk_checks: true,
+                                    batch_rows: 500,
+                                    path: out_path.clone(),
+                                };
+                                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let mut outcome: Result<(usize, usize), String> = Ok((0, 0));
+                                crate::backup::run_backup(&mut conn, &job, &cancel, |p| match p {
+                                    crate::backup::BackupProgress::Done {
+                                        objects, rows, ..
+                                    } => outcome = Ok((objects, rows)),
+                                    crate::backup::BackupProgress::Error(e) => outcome = Err(e),
+                                    crate::backup::BackupProgress::Running { .. } => {}
+                                });
+                                match outcome {
+                                    Ok((objs, rows)) => crate::scheduler::TaskRunLog {
+                                        started_unix,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        success: true,
+                                        summary: format!(
+                                            "Backed up {objs} object(s) · {rows} rows"
+                                        ),
+                                        output_path: Some(out_path),
+                                        error: None,
+                                    },
+                                    Err(err) => crate::scheduler::TaskRunLog {
+                                        started_unix,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        success: false,
+                                        summary: "Backup failed".into(),
+                                        output_path: None,
+                                        error: Some(err),
+                                    },
+                                }
+                            }
+                            Err(err) => crate::scheduler::TaskRunLog {
+                                started_unix,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                success: false,
+                                summary: "Connection error".into(),
+                                output_path: None,
+                                error: Some(err.to_string()),
+                            },
+                        },
+                    }
+                }
+            };
+            let _ = tx.send(log);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
     pub fn run_explain_async(
         &self,
         sql: String,

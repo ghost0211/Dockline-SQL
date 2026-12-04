@@ -918,7 +918,9 @@ impl App {
                 | Content::DataCompare(_)
                 | Content::DataDictionary(_)
                 | Content::Codegen(_)
-                | Content::MockData(_) => {}
+                | Content::MockData(_)
+                | Content::QueryBuilder(_)
+                | Content::Scheduler(_) => {}
             }
         }
     }

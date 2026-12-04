@@ -279,6 +279,16 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                             Content::MockData(_) => {
                                 ui.label(text(tr("Mock data"), 11.5, palette().muted));
                             }
+                            Content::QueryBuilder(qb) => {
+                                ui.label(text(
+                                    msg!("Query Builder · {}", "查询构建器 · {}", qb.schema),
+                                    11.5,
+                                    palette().muted,
+                                ));
+                            }
+                            Content::Scheduler(_) => {
+                                ui.label(text(tr("Scheduled tasks"), 11.5, palette().muted));
+                            }
                         }
                     }
                 });
@@ -450,6 +460,23 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                         actions,
                     );
                 }
+                Content::QueryBuilder(view) => {
+                    super::query_builder::show(ui, tab.id, view, actions);
+                }
+                Content::Scheduler(view) => {
+                    let running_ids: std::collections::HashSet<String> =
+                        app.running_scheduled_tasks.keys().cloned().collect();
+                    super::scheduler_ui::show(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        &mut app.scheduled_tasks,
+                        &running_ids,
+                        view,
+                        actions,
+                    );
+                }
             }
         });
 }
@@ -516,6 +543,8 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 Content::DataDictionary(_) => Icon::Export,
                                 Content::Codegen(_) => Icon::Query,
                                 Content::MockData(_) => Icon::Sparkles,
+                                Content::QueryBuilder(_) => Icon::Database,
+                                Content::Scheduler(_) => Icon::Event,
                             };
                             let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
                             let online = tab

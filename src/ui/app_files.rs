@@ -365,7 +365,9 @@ impl App {
             | Content::DataCompare(_)
             | Content::DataDictionary(_)
             | Content::Codegen(_)
-            | Content::MockData(_) => (false, false),
+            | Content::MockData(_)
+            | Content::QueryBuilder(_)
+            | Content::Scheduler(_) => (false, false),
         };
         if !has_grid {
             return;
@@ -400,7 +402,9 @@ impl App {
             | Content::DataCompare(_)
             | Content::DataDictionary(_)
             | Content::Codegen(_)
-            | Content::MockData(_) => {
+            | Content::MockData(_)
+            | Content::QueryBuilder(_)
+            | Content::Scheduler(_) => {
                 format!("results.{ext}")
             }
         };
@@ -424,7 +428,9 @@ impl App {
             | Content::DataCompare(_)
             | Content::DataDictionary(_)
             | Content::Codegen(_)
-            | Content::MockData(_) => None,
+            | Content::MockData(_)
+            | Content::QueryBuilder(_)
+            | Content::Scheduler(_) => None,
         };
         let cfg = db::ExportOptions {
             format,
@@ -545,7 +551,9 @@ impl App {
             | Content::DataCompare(_)
             | Content::DataDictionary(_)
             | Content::Codegen(_)
-            | Content::MockData(_) => return,
+            | Content::MockData(_)
+            | Content::QueryBuilder(_)
+            | Content::Scheduler(_) => return,
         };
         let had_truncated = grid_owned.truncated_cells;
         let active_session = tab

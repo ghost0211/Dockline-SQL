@@ -696,6 +696,10 @@ fn schema_tree(
                     actions.push(Action::OpenErDiagram(id.into(), schema.clone()));
                     ui.close();
                 }
+                if ui.button(tr("Visual query builder…")).clicked() {
+                    actions.push(Action::OpenQueryBuilder(id.into(), schema.clone()));
+                    ui.close();
+                }
                 if ui.button(tr("Schema Diff & Migration…")).clicked() {
                     actions.push(Action::OpenSchemaDiff);
                     ui.close();

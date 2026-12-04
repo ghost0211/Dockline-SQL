@@ -74,7 +74,9 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         | Content::DataCompare(_)
         | Content::DataDictionary(_)
         | Content::Codegen(_)
-        | Content::MockData(_) => false,
+        | Content::MockData(_)
+        | Content::QueryBuilder(_)
+        | Content::Scheduler(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -677,6 +679,31 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                 "",
                                 connected,
                                 Action::OpenMockData(None),
+                            );
+                            let qb_schema = tab
+                                .and_then(|t| match &t.content {
+                                    Content::Query(q) => q.schema.clone(),
+                                    _ => None,
+                                })
+                                .or_else(|| session.and_then(|s| s.default_schema.clone()));
+                            item(
+                                ui,
+                                actions,
+                                tr("Visual query builder…"),
+                                "",
+                                connected && qb_schema.is_some(),
+                                Action::OpenQueryBuilder(
+                                    profile.clone(),
+                                    qb_schema.unwrap_or_default(),
+                                ),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Scheduled tasks…"),
+                                "",
+                                true,
+                                Action::OpenScheduler,
                             );
                             item(
                                 ui,
