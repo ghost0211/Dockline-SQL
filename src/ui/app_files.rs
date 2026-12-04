@@ -359,7 +359,10 @@ impl App {
             Content::Console(_)
             | Content::Users(_)
             | Content::SchemaDiff(_)
-            | Content::ErDiagram(_) => (false, false),
+            | Content::ErDiagram(_)
+            | Content::GlobalSearch(_)
+            | Content::DataTransfer(_)
+            | Content::DataCompare(_) => (false, false),
         };
         if !has_grid {
             return;
@@ -388,7 +391,10 @@ impl App {
             | Content::Console(_)
             | Content::Users(_)
             | Content::SchemaDiff(_)
-            | Content::ErDiagram(_) => {
+            | Content::ErDiagram(_)
+            | Content::GlobalSearch(_)
+            | Content::DataTransfer(_)
+            | Content::DataCompare(_) => {
                 format!("results.{ext}")
             }
         };
@@ -406,7 +412,10 @@ impl App {
             | Content::Monitor(_)
             | Content::Users(_)
             | Content::SchemaDiff(_)
-            | Content::ErDiagram(_) => None,
+            | Content::ErDiagram(_)
+            | Content::GlobalSearch(_)
+            | Content::DataTransfer(_)
+            | Content::DataCompare(_) => None,
         };
         let cfg = db::ExportOptions {
             format,
@@ -521,7 +530,10 @@ impl App {
             Content::Console(_)
             | Content::Users(_)
             | Content::SchemaDiff(_)
-            | Content::ErDiagram(_) => return,
+            | Content::ErDiagram(_)
+            | Content::GlobalSearch(_)
+            | Content::DataTransfer(_)
+            | Content::DataCompare(_) => return,
         };
         let had_truncated = grid_owned.truncated_cells;
         let active_session = tab

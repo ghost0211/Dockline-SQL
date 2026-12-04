@@ -700,6 +700,14 @@ fn schema_tree(
                     actions.push(Action::OpenSchemaDiff);
                     ui.close();
                 }
+                if ui.button(tr("Global search in schema…")).clicked() {
+                    actions.push(Action::OpenGlobalSearch(Some((id.into(), schema.clone()))));
+                    ui.close();
+                }
+                if ui.button(tr("Data transfer from schema…")).clicked() {
+                    actions.push(Action::OpenDataTransfer(Some((id.into(), schema.clone()))));
+                    ui.close();
+                }
                 if ui.button(tr("Backup schema (.sql)…")).clicked() {
                     actions.push(Action::OpenBackupForSchema(id.into(), schema.clone()));
                     ui.close();
@@ -984,6 +992,15 @@ fn object_row(
                     }
                 }
             });
+        }
+        if object.kind == db::ObjectKind::Table && ui.button(tr("Compare table data…")).clicked()
+        {
+            actions.push(Action::OpenDataCompare(Some((
+                id.into(),
+                object.schema.clone(),
+                object.name.clone(),
+            ))));
+            ui.close();
         }
         if object.kind.has_rows() && ui.button(tr("View columns")).clicked() {
             actions.push(Action::OpenObject(id.into(), object.clone()));

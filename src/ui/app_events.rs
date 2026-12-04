@@ -912,7 +912,10 @@ impl App {
                 | Content::Monitor(_)
                 | Content::Users(_)
                 | Content::SchemaDiff(_)
-                | Content::ErDiagram(_) => {}
+                | Content::ErDiagram(_)
+                | Content::GlobalSearch(_)
+                | Content::DataTransfer(_)
+                | Content::DataCompare(_) => {}
             }
         }
     }

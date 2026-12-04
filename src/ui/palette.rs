@@ -137,6 +137,27 @@ fn collect_entries(app: &App, mode: PaletteMode, query: &str) -> Vec<PaletteEntr
     );
     push(
         "Command",
+        tr("Global object & data search…").into(),
+        tr("Search schemas, definitions, and table text values").into(),
+        cmd_bonus + 2,
+        Action::OpenGlobalSearch(None),
+    );
+    push(
+        "Command",
+        tr("Cross-connection data transfer…").into(),
+        tr("Copy table structure and rows between connections").into(),
+        cmd_bonus + 2,
+        Action::OpenDataTransfer(None),
+    );
+    push(
+        "Command",
+        tr("Table data compare…").into(),
+        tr("Row-by-row diff and sync SQL generation").into(),
+        cmd_bonus + 2,
+        Action::OpenDataCompare(None),
+    );
+    push(
+        "Command",
         tr("SQL backup & large script restore…").into(),
         tr("Dump schema/tables or stream big .sql files").into(),
         cmd_bonus + 2,

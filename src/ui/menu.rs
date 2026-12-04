@@ -68,7 +68,10 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
         Content::Console(_)
         | Content::Users(_)
         | Content::SchemaDiff(_)
-        | Content::ErDiagram(_) => false,
+        | Content::ErDiagram(_)
+        | Content::GlobalSearch(_)
+        | Content::DataTransfer(_)
+        | Content::DataCompare(_) => false,
     });
     let (height, fill, padding) = if cfg!(windows) {
         (34.0, palette().canvas, 0)
@@ -622,6 +625,31 @@ pub(super) fn show(ctx: &Context, app: &App, actions: &mut Vec<Action>) {
                                         .unwrap_or_default(),
                                     table: None,
                                 },
+                            );
+                            ui.separator();
+                            item(
+                                ui,
+                                actions,
+                                tr("Global object & data search…"),
+                                "",
+                                connected,
+                                Action::OpenGlobalSearch(None),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Cross-connection data transfer…"),
+                                "",
+                                connected,
+                                Action::OpenDataTransfer(None),
+                            );
+                            item(
+                                ui,
+                                actions,
+                                tr("Table data compare…"),
+                                "",
+                                connected,
+                                Action::OpenDataCompare(None),
                             );
                             item(
                                 ui,

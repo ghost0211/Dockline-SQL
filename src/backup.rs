@@ -78,7 +78,7 @@ fn temp_backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn format_dump_value(value: Value, is_numeric: bool, is_binary: bool) -> String {
+pub(crate) fn format_dump_value(value: Value, is_numeric: bool, is_binary: bool) -> String {
     match value {
         Value::NULL => "NULL".into(),
         Value::Bytes(bytes) if is_binary => {

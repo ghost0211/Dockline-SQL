@@ -8,6 +8,7 @@ mod chart;
 #[cfg(windows)]
 mod chrome;
 mod console;
+mod data_tools_ui;
 mod dialog;
 mod editor;
 mod edits;
@@ -231,6 +232,9 @@ enum Content {
     Users(users::UsersView),
     SchemaDiff(Box<schema_diff_dialog::SchemaDiffView>),
     ErDiagram(Box<er_diagram::ErDiagramView>),
+    GlobalSearch(Box<data_tools_ui::GlobalSearchView>),
+    DataTransfer(Box<data_tools_ui::DataTransferView>),
+    DataCompare(Box<data_tools_ui::DataCompareView>),
 }
 
 struct Tab {
@@ -575,6 +579,15 @@ enum Action {
     },
     AskAiPrompt {
         prompt: String,
+    },
+    OpenGlobalSearch(Option<(String, String)>),
+    OpenDataTransfer(Option<(String, String)>),
+    OpenDataCompare(Option<(String, String, String)>),
+    OpenTableWithFilter {
+        profile: String,
+        schema: String,
+        table: String,
+        where_clause: String,
     },
 }
 
@@ -2443,7 +2456,10 @@ impl App {
             | Content::Monitor(_)
             | Content::Users(_)
             | Content::SchemaDiff(_)
-            | Content::ErDiagram(_) => false,
+            | Content::ErDiagram(_)
+            | Content::GlobalSearch(_)
+            | Content::DataTransfer(_)
+            | Content::DataCompare(_) => false,
         }
     }
 
@@ -3868,6 +3884,124 @@ impl App {
                 let cur = self.active;
                 let active_tab = self.active_query().map(|_| cur);
                 self.start_ai_request(ctx, active_tab, prompt, false);
+            }
+            Action::OpenGlobalSearch(target) => {
+                if let Some(existing) = self
+                    .tabs
+                    .iter()
+                    .find(|t| matches!(t.content, Content::GlobalSearch(_)))
+                    .map(|t| t.id)
+                {
+                    if let Some((pid, sc)) = target
+                        && let Some(Tab {
+                            content: Content::GlobalSearch(v),
+                            ..
+                        }) = self.tabs.iter_mut().find(|t| t.id == existing)
+                    {
+                        v.profile_id = pid;
+                        v.schema_filter = sc;
+                    }
+                    self.active = existing;
+                    return;
+                }
+                let (pid, sc) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s)
+                });
+                let id = self.next;
+                self.next += 1;
+                self.tabs.push(Tab {
+                    id,
+                    name: tr("Global search").into(),
+                    profile: (!pid.is_empty()).then_some(pid.clone()),
+                    content: Content::GlobalSearch(Box::new(data_tools_ui::GlobalSearchView::new(
+                        pid, sc,
+                    ))),
+                });
+                self.active = id;
+            }
+            Action::OpenDataTransfer(target) => {
+                let (pid, sc) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s)
+                });
+                let id = self.next;
+                self.next += 1;
+                self.tabs.push(Tab {
+                    id,
+                    name: tr("Data transfer").into(),
+                    profile: (!pid.is_empty()).then_some(pid.clone()),
+                    content: Content::DataTransfer(Box::new(data_tools_ui::DataTransferView::new(
+                        pid, sc,
+                    ))),
+                });
+                self.active = id;
+            }
+            Action::OpenDataCompare(target) => {
+                let (pid, sc, tb) = target.unwrap_or_else(|| {
+                    let p = self
+                        .active_tab()
+                        .and_then(|t| t.profile.clone())
+                        .or_else(|| self.sessions.keys().next().cloned())
+                        .unwrap_or_default();
+                    let s = self
+                        .sessions
+                        .get(&p)
+                        .and_then(|sess| sess.default_schema.clone())
+                        .unwrap_or_default();
+                    (p, s, String::new())
+                });
+                let id = self.next;
+                self.next += 1;
+                self.tabs.push(Tab {
+                    id,
+                    name: tr("Data compare").into(),
+                    profile: (!pid.is_empty()).then_some(pid.clone()),
+                    content: Content::DataCompare(Box::new(data_tools_ui::DataCompareView::new(
+                        pid, sc, tb,
+                    ))),
+                });
+                self.active = id;
+            }
+            Action::OpenTableWithFilter {
+                profile,
+                schema,
+                table,
+                where_clause,
+            } => {
+                let obj = db::SchemaObject {
+                    schema,
+                    name: table,
+                    kind: db::ObjectKind::Table,
+                };
+                self.open_object(profile, obj, Some(db::Inspection::Data));
+                if let Some(Tab {
+                    content: Content::Object(insp),
+                    ..
+                }) = self.tabs.iter_mut().find(|t| t.id == self.active)
+                {
+                    insp.data_filter = where_clause;
+                    insp.data_page = 0;
+                }
+                self.inspect(db::Inspection::Data, true);
             }
         }
     }

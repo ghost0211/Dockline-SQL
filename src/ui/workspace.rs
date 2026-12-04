@@ -261,6 +261,15 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                                     palette().muted,
                                 ));
                             }
+                            Content::GlobalSearch(_) => {
+                                ui.label(text(tr("Global search"), 11.5, palette().muted));
+                            }
+                            Content::DataTransfer(_) => {
+                                ui.label(text(tr("Data transfer"), 11.5, palette().muted));
+                            }
+                            Content::DataCompare(_) => {
+                                ui.label(text(tr("Data compare"), 11.5, palette().muted));
+                            }
                         }
                     }
                 });
@@ -374,6 +383,35 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                 Content::ErDiagram(er) => {
                     super::er_diagram::show(ui, tab.id, tab.profile.as_deref(), er, actions);
                 }
+                Content::GlobalSearch(view) => {
+                    super::data_tools_ui::show_global_search(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                        actions,
+                    );
+                }
+                Content::DataTransfer(view) => {
+                    super::data_tools_ui::show_data_transfer(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                    );
+                }
+                Content::DataCompare(view) => {
+                    super::data_tools_ui::show_data_compare(
+                        ui,
+                        tab.id,
+                        &app.profiles,
+                        &app.sessions,
+                        view,
+                        actions,
+                    );
+                }
             }
         });
 }
@@ -434,6 +472,9 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
                                 Content::Users(_) => Icon::Users,
                                 Content::SchemaDiff(_) => Icon::Sliders,
                                 Content::ErDiagram(_) => Icon::Database,
+                                Content::GlobalSearch(_) => Icon::Search,
+                                Content::DataTransfer(_) => Icon::Export,
+                                Content::DataCompare(_) => Icon::Table,
                             };
                             let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
                             let online = tab

@@ -2188,6 +2188,173 @@ impl Workers {
         Ok(rx)
     }
 
+    pub fn list_schema_tables_async(
+        &self,
+        schema: String,
+    ) -> Result<Receiver<Result<Vec<String>, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<Vec<String>, Failure> {
+                let mut conn = Conn::new(ep.browse_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                let tables: Vec<String> = conn.exec(
+                    "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
+                     ORDER BY TABLE_NAME",
+                    (&schema,),
+                )?;
+                Ok(tables)
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
+    pub fn start_global_search(
+        &self,
+        req: crate::data_tools::SearchRequest,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Receiver<crate::data_tools::SearchProgress>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            match Conn::new(ep.bulk_opts) {
+                Ok(mut conn) => {
+                    if let Err(err) = enforce_read_only(&mut conn) {
+                        let _ = tx.send(crate::data_tools::SearchProgress::Error(err.message));
+                        wake.request_repaint();
+                        return;
+                    }
+                    crate::data_tools::run_global_search(&mut conn, &req, &cancel, |p| {
+                        let _ = tx.send(p);
+                        wake.request_repaint();
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(crate::data_tools::SearchProgress::Error(err.to_string()));
+                    wake.request_repaint();
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    pub fn start_data_transfer(
+        source: &Workers,
+        target: &Workers,
+        job: crate::data_tools::TransferJob,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Receiver<crate::data_tools::TransferProgress>, String> {
+        let src_ep = source
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Source connection is not active.".to_owned())?;
+        let tgt_ep = target
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Target connection is not active.".to_owned())?;
+        if tgt_ep.read_only {
+            return Err(
+                "Data transfer is blocked because the target connection is read-only.".into(),
+            );
+        }
+        let wake = source.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_src_tunnel = src_ep.tunnel;
+            let _keep_tgt_tunnel = tgt_ep.tunnel;
+            let mut src_conn = match Conn::new(src_ep.bulk_opts) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(crate::data_tools::TransferProgress::Error(format!(
+                        "Source connection failed: {err}"
+                    )));
+                    wake.request_repaint();
+                    return;
+                }
+            };
+            if src_ep.read_only
+                && let Err(err) = enforce_read_only(&mut src_conn)
+            {
+                let _ = tx.send(crate::data_tools::TransferProgress::Error(err.message));
+                wake.request_repaint();
+                return;
+            }
+            let mut tgt_conn = match Conn::new(tgt_ep.bulk_opts) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = tx.send(crate::data_tools::TransferProgress::Error(format!(
+                        "Target connection failed: {err}"
+                    )));
+                    wake.request_repaint();
+                    return;
+                }
+            };
+            crate::data_tools::run_data_transfer(
+                &mut src_conn,
+                &mut tgt_conn,
+                &job,
+                &cancel,
+                |p| {
+                    let _ = tx.send(p);
+                    wake.request_repaint();
+                },
+            );
+        });
+        Ok(rx)
+    }
+
+    pub fn load_table_data_snapshot_async(
+        &self,
+        schema: String,
+        table: String,
+        row_limit: usize,
+    ) -> Result<Receiver<Result<crate::data_tools::TableDataSnapshot, Failure>>, String> {
+        let ep = self
+            .endpoint
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Connection is not active.".to_owned())?;
+        let wake = self.cancel_events.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _keep_tunnel = ep.tunnel;
+            let res = (|| -> Result<crate::data_tools::TableDataSnapshot, Failure> {
+                let mut conn = Conn::new(ep.bulk_opts)?;
+                if ep.read_only {
+                    enforce_read_only(&mut conn)?;
+                }
+                crate::data_tools::load_table_data_snapshot(&mut conn, &schema, &table, row_limit)
+            })();
+            let _ = tx.send(res);
+            wake.request_repaint();
+        });
+        Ok(rx)
+    }
+
     pub fn run_explain_async(
         &self,
         sql: String,

@@ -2,6 +2,7 @@
 
 mod ai;
 mod backup;
+mod data_tools;
 mod db;
 mod excel;
 mod explain;
