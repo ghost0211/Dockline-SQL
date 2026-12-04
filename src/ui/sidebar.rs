@@ -109,33 +109,52 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                 .corner_radius(5)
                 .stroke(Stroke::new(1.0_f32, palette().border))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        icon(ui, Icon::Search, 13.5, palette().nav_muted);
-                        let clear_w = if app.filter.is_empty() { 0.0 } else { 22.0 };
-                        ui.add(
-                            TextEdit::singleline(&mut app.filter)
-                                .frame(false)
-                                .text_color(palette().nav_text)
-                                .hint_text(text(
-                                    tr("Filter loaded objects"),
-                                    12.0,
-                                    palette().nav_muted,
-                                ))
-                                .desired_width((ui.available_width() - clear_w).max(40.0)),
-                        );
-                        if !app.filter.is_empty()
-                            && ui
-                                .add(
-                                    Button::new(text("×", 13.0, palette().nav_muted))
-                                        .frame(false)
-                                        .min_size(vec2(18.0, 18.0)),
-                                )
-                                .on_hover_text(tr("Clear filter"))
-                                .clicked()
-                        {
-                            app.filter.clear();
-                        }
-                    });
+                    let inner_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            icon(ui, Icon::Search, 13.5, palette().nav_muted);
+                            let has_filter = !app.filter.is_empty();
+                            let clear_w = if has_filter { 22.0 } else { 0.0 };
+                            ui.add(
+                                TextEdit::singleline(&mut app.filter)
+                                    .frame(false)
+                                    .margin(Margin::symmetric(0, 2))
+                                    .text_color(palette().nav_text)
+                                    .hint_text(text(
+                                        tr("Filter loaded objects"),
+                                        12.0,
+                                        palette().nav_muted,
+                                    ))
+                                    .desired_width((ui.available_width() - clear_w).max(24.0)),
+                            );
+                            if has_filter {
+                                let (btn_rect, btn_resp) =
+                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                let color = if btn_resp.hovered() {
+                                    palette().nav_text
+                                } else {
+                                    palette().nav_muted
+                                };
+                                ui.painter().text(
+                                    btn_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::proportional(13.0),
+                                    color,
+                                );
+                                if btn_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(tr("Clear filter"))
+                                    .clicked()
+                                {
+                                    app.filter.clear();
+                                }
+                            }
+                        },
+                    );
                 });
             ui.add_space(7.0);
             let filter = app.filter.trim().to_lowercase();
@@ -1692,5 +1711,117 @@ mod tests {
             &switched.content,
             Content::Query(q) if q.schema.as_deref() == Some("erow_biz")
         ));
+    }
+
+    #[test]
+    fn filtering_sidebar_does_not_expand_or_leave_gap() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.profiles = vec![Profile {
+            id: "srv-1".into(),
+            name: "Unified Dev".into(),
+            ..Profile::default()
+        }];
+
+        let render = |app: &mut App, events: Vec<Event>| -> (f32, f32) {
+            let mut actions = Vec::new();
+            let mut central_left = 0.0_f32;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, app, &mut actions);
+                    CentralPanel::default()
+                        .frame(frame(palette().surface, 0, 0))
+                        .show(ctx, |ui| {
+                            central_left = ui.max_rect().left();
+                        });
+                },
+            );
+            let nav_bg = palette().nav;
+            let nav_right = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    Shape::Rect(r) if r.fill == nav_bg => Some(r.rect.right()),
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            (nav_right, central_left)
+        };
+
+        // Baseline with empty filter should stay stable at default width (256.0) with no gap.
+        let mut w0 = 0.0;
+        let mut c0 = 0.0;
+        for _ in 0..10 {
+            (w0, c0) = render(&mut app, vec![]);
+        }
+        assert!(
+            (w0 - 256.0).abs() <= 1.0,
+            "baseline sidebar width unexpected: w0={w0}, c0={c0}"
+        );
+        assert!(
+            (c0 - w0).abs() <= 1.0,
+            "baseline gap between sidebar (right={w0}) and central panel (left={c0})"
+        );
+
+        // Typing a long filter string must NOT grow the sidebar or create a gap.
+        app.filter = "BatchSetGeographyEnable_VeryLongRoutineNameToVerifyNoHorizontalOverflowInSidebar_1234567890".into();
+        let mut w1 = 0.0;
+        let mut c1 = 0.0;
+        for _ in 0..40 {
+            (w1, c1) = render(&mut app, vec![]);
+        }
+        assert!(
+            (w1 - w0).abs() <= 1.0,
+            "sidebar width drifted when filtering: before={w0}, after={w1}, central_after={c1}"
+        );
+        assert!(
+            (c1 - w1).abs() <= 1.0,
+            "gap between sidebar (right={w1}) and central panel (left={c1})"
+        );
+
+        // Dragging the sidebar resize handle wider and narrower while filtered must stick without snapping back.
+        for target_x in [330.0_f32, 215.0_f32] {
+            let cur_w = render(&mut app, vec![]).0;
+            let handle = pos2(cur_w, 300.0);
+            let target = pos2(target_x, 300.0);
+            let _ = render(&mut app, vec![Event::PointerMoved(handle)]);
+            let _ = render(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: handle,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            let _ = render(&mut app, vec![Event::PointerMoved(target)]);
+            let _ = render(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: target,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            let mut wr = 0.0;
+            let mut cr = 0.0;
+            for _ in 0..10 {
+                (wr, cr) = render(&mut app, vec![]);
+            }
+            assert!(
+                (wr - target_x).abs() <= 6.0,
+                "resized sidebar width did not stick while filtered: target={target_x}, got={wr}, c={cr}"
+            );
+            assert!(
+                (cr - wr).abs() <= 1.0,
+                "gap after resizing filtered sidebar: right={wr}, central_left={cr}"
+            );
+        }
     }
 }
