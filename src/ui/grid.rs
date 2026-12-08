@@ -1392,7 +1392,7 @@ pub(super) fn show_full(
                 if y + row_height <= data_top {
                     continue;
                 }
-                let band = Rect::from_min_size(pos2(rect.left(), y), vec2(width, row_height));
+                let band = Rect::from_min_size(pos2(rect.left(), y), vec2(data_right, row_height));
                 let row_painter = p.with_clip_rect(data_clip);
                 if row_deleted {
                     row_painter.rect_filled(band, 0, palette().error_bg);
@@ -1759,7 +1759,7 @@ pub(super) fn show_full(
                 }
             }
 
-            let head = Rect::from_min_size(pos2(rect.left(), header), vec2(width, header_h));
+            let head = Rect::from_min_size(pos2(rect.left(), header), vec2(data_right, header_h));
             p.rect_filled(head, 0, palette().canvas);
             p.hline(
                 head.x_range(),
@@ -1877,6 +1877,21 @@ pub(super) fn show_full(
                         if asc { "▲" } else { "▼" },
                         FontId::proportional(9.5),
                         palette().accent,
+                    );
+                }
+            }
+            if !grid.columns.is_empty() && last_col == grid.columns.len() {
+                let right_x = rect.left() + data_right - 0.5;
+                if right_x >= clip.left() - 1.0 && right_x <= clip.right() + 1.0 {
+                    let bottom = if settings.column_lines || data_right < viewport.x {
+                        (rect.top() + body_height).min(clip.bottom())
+                    } else {
+                        (header + header_h).min(clip.bottom())
+                    };
+                    p.vline(
+                        right_x,
+                        Rangef::new(header, bottom),
+                        Stroke::new(1.0_f32, palette().border),
                     );
                 }
             }
@@ -2325,5 +2340,91 @@ mod tests {
         sel.select_row(0, 3);
         let copied = sel.clipboard(&grid, true).unwrap();
         assert_eq!(copied, "Second\tThird\tFirst\ntwo\tfive\tone\n");
+    }
+
+    #[test]
+    fn last_column_stops_at_content_width_with_closing_right_border() {
+        let ctx = Context::default();
+        let grid = sample();
+        let mut sel = Selection::default();
+        let settings = Results::default();
+        let viewport_w = 1000.0;
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(viewport_w, 260.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    show(
+                        ui,
+                        "narrow cols in wide viewport",
+                        &grid,
+                        &mut sel,
+                        GridPaging::default(),
+                        &mut actions,
+                        &settings,
+                    );
+                });
+            },
+        );
+
+        let data_right = NUMBER + sel.col_widths.iter().sum::<f32>();
+        assert!(
+            data_right < viewport_w - 200.0,
+            "expected narrow table in wide viewport: data_right={data_right}"
+        );
+
+        let mut max_painted_x = 0.0_f32;
+        let mut has_closing_right_border = false;
+        fn inspect_shape(
+            shape: &Shape,
+            data_right: f32,
+            max_painted_x: &mut f32,
+            has_closing_right_border: &mut bool,
+        ) {
+            match shape {
+                Shape::Rect(r) => {
+                    // Ignore the panel's own full-viewport background rect (if any).
+                    if r.rect.height() < 120.0 {
+                        *max_painted_x = max_painted_x.max(r.rect.right());
+                    }
+                }
+                Shape::LineSegment { points: [a, b], .. } => {
+                    *max_painted_x = max_painted_x.max(a.x.max(b.x));
+                    if (a.x - b.x).abs() < 0.1
+                        && (a.x - (data_right - 0.5)).abs() < 1.0
+                        && (b.y - a.y).abs() > HEADER_SINGLE
+                    {
+                        *has_closing_right_border = true;
+                    }
+                }
+                Shape::Vec(list) => {
+                    for s in list {
+                        inspect_shape(s, data_right, max_painted_x, has_closing_right_border);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            inspect_shape(
+                &cs.shape,
+                data_right,
+                &mut max_painted_x,
+                &mut has_closing_right_border,
+            );
+        }
+
+        assert!(
+            max_painted_x <= data_right + 1.0,
+            "table header/rows must not visually stretch past last column: max_painted_x={max_painted_x}, data_right={data_right}"
+        );
+        assert!(
+            has_closing_right_border,
+            "last column must paint a closing right vertical border at x≈{}",
+            data_right - 0.5
+        );
     }
 }
