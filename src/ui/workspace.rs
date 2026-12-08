@@ -1,7 +1,7 @@
 use super::locale::{msg, tr};
 use super::{
     Action, App, Content, EditorPane, EditorSplit, History, HistoryStatusFilter, Inspector, Load,
-    Query, ResultViewMode, Session, editor, grid, record_view, style::*,
+    PinnedResult, Query, ResultViewMode, Session, editor, grid, record_view, style::*,
 };
 use crate::{
     db,
@@ -1448,376 +1448,22 @@ fn query_view(
         .frame(frame(palette().surface, 0, 0))
         .show_inside(&mut results, |ui| {
             let mut close_pin_id: Option<u64> = None;
-            let header_resp = frame(palette().canvas, 10, 3).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let viewing_pinned = query.active_pinned.is_some();
-                    if pane_tab(
-                        ui,
-                        tr("Results"),
-                        !query.history
-                            && !viewing_pinned
-                            && query.result_view_mode == ResultViewMode::Grid,
-                    )
-                    .clicked()
-                    {
-                        query.history = false;
-                        query.active_pinned = None;
-                        query.result_view_mode = ResultViewMode::Grid;
-                    }
-                    if pane_tab(
-                        ui,
-                        tr("Form"),
-                        !query.history
-                            && !viewing_pinned
-                            && query.result_view_mode == ResultViewMode::Form,
-                    )
-                    .on_hover_text(tr("Single-record vertical form view"))
-                    .clicked()
-                    {
-                        query.history = false;
-                        query.active_pinned = None;
-                        if let Some(sel) = query.selections.get_mut(&query.selected_output) {
-                            sel.sync_form_row_from_cursor();
-                        }
-                        query.result_view_mode = ResultViewMode::Form;
-                    }
-                    if pane_tab(
-                        ui,
-                        tr("Chart"),
-                        !query.history
-                            && !viewing_pinned
-                            && query.result_view_mode == ResultViewMode::Chart,
-                    )
-                    .clicked()
-                    {
-                        query.history = false;
-                        query.active_pinned = None;
-                        query.result_view_mode = ResultViewMode::Chart;
-                    }
-                    if pane_tab(
-                        ui,
-                        tr("EXPLAIN"),
-                        !query.history
-                            && !viewing_pinned
-                            && query.result_view_mode == ResultViewMode::Explain,
-                    )
-                    .clicked()
-                    {
-                        query.history = false;
-                        query.active_pinned = None;
-                        query.result_view_mode = ResultViewMode::Explain;
-                    }
-                    if pane_tab(ui, tr("History"), query.history).clicked() {
-                        query.history = true;
-                        query.active_pinned = None;
-                    }
-                    if !query.pinned_results.is_empty() {
-                        ui.separator();
-                        for pinned in &query.pinned_results {
-                            let is_sel = !query.history && query.active_pinned == Some(pinned.id);
-                            let pin_id = pinned.id;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if pane_tab(ui, &pinned.title, is_sel)
-                                    .on_hover_text(&pinned.sql_preview)
-                                    .clicked()
-                                {
-                                    query.history = false;
-                                    query.active_pinned = Some(pin_id);
-                                }
-                                if ui
-                                    .add(
-                                        Button::new(text("×", 11.5, palette().muted))
-                                            .frame(false)
-                                            .min_size(vec2(14.0, 18.0)),
-                                    )
-                                    .on_hover_text(tr("Close pinned result tab"))
-                                    .clicked()
-                                {
-                                    close_pin_id = Some(pin_id);
-                                }
-                            });
-                        }
-                    }
-                    if !query.history
-                        && query.active_pinned.is_none()
-                        && query.result_view_mode != ResultViewMode::Explain
-                        && let Some(report) = &query.report
-                        && (report.outputs.len() > 1 || report.omitted_sets != 0)
-                    {
-                        ui.separator();
-                        for (index, output) in report.outputs.iter().enumerate() {
-                            let title = format!(
-                                "{} {}",
-                                if matches!(output, db::Output::Grid(_)) {
-                                    tr("Result")
-                                } else {
-                                    tr("Status")
-                                },
-                                index + 1
-                            );
-                            if pane_tab(ui, &title, query.selected_output == index).clicked() {
-                                query.selected_output = index;
-                            }
-                        }
-                        if report.omitted_sets > 0 {
-                            ui.label(text(
-                                msg!("+{} omitted", "+{} 已省略", report.omitted_sets),
-                                11.5,
-                                palette().muted,
-                            ));
-                        }
-                    }
-                    if let Some(pin_id) = query.active_pinned
-                        && !query.history
-                    {
-                        if let Some(pinned) =
-                            query.pinned_results.iter_mut().find(|p| p.id == pin_id)
-                        {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if button(
-                                    ui,
-                                    Some(Icon::Export),
-                                    tr("Export…"),
-                                    ButtonKind::Outline,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(Action::Export);
-                                }
-                                if connections.has_diff_baseline
-                                    && button(ui, None, tr("Diff"), ButtonKind::Ghost)
-                                        .on_hover_text(tr("Compare this result grid against the pinned baseline"))
-                                        .clicked()
-                                {
-                                    actions.push(Action::CompareWithBaseline(
-                                        pinned.title.clone(),
-                                        pinned.grid.clone(),
-                                    ));
-                                }
-                                if button(ui, Some(Icon::Pin), "", ButtonKind::Ghost)
-                                    .on_hover_text(tr("Pin this result grid as diff baseline"))
-                                    .clicked()
-                                {
-                                    actions.push(Action::PinDiffBaseline(
-                                        pinned.title.clone(),
-                                        pinned.grid.clone(),
-                                    ));
-                                }
-                                ui.separator();
-                                if pane_tab(
-                                    ui,
-                                    tr("Chart"),
-                                    pinned.view_mode == ResultViewMode::Chart,
-                                )
-                                .clicked()
-                                {
-                                    pinned.view_mode = ResultViewMode::Chart;
-                                }
-                                if pane_tab(
-                                    ui,
-                                    tr("Form"),
-                                    pinned.view_mode == ResultViewMode::Form,
-                                )
-                                .clicked()
-                                {
-                                    pinned.selection.sync_form_row_from_cursor();
-                                    pinned.view_mode = ResultViewMode::Form;
-                                }
-                                if pane_tab(
-                                    ui,
-                                    tr("Grid"),
-                                    pinned.view_mode == ResultViewMode::Grid,
-                                )
-                                .clicked()
-                                {
-                                    pinned.view_mode = ResultViewMode::Grid;
-                                }
-                                ui.separator();
-                                ui.label(text(elapsed(pinned.elapsed), 11.5, palette().muted));
-                                ui.label(text(
-                                    grid::row_summary(&pinned.grid),
-                                    11.5,
-                                    palette().muted,
-                                ));
-                                frame(palette().surface, 6, 1)
-                                    .corner_radius(4)
-                                    .stroke(Stroke::new(1.0_f32, palette().border))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            if !pinned.selection.filter.is_empty()
-                                                && ui
-                                                    .add(
-                                                        Button::new(text(
-                                                            "×",
-                                                            12.0,
-                                                            palette().muted,
-                                                        ))
-                                                        .frame(false)
-                                                        .min_size(vec2(14.0, 14.0)),
-                                                    )
-                                                    .clicked()
-                                            {
-                                                pinned.selection.filter.clear();
-                                            }
-                                            ui.add(
-                                                TextEdit::singleline(&mut pinned.selection.filter)
-                                                    .frame(false)
-                                                    .hint_text(text(
-                                                        tr("Filter rows…"),
-                                                        11.5,
-                                                        palette().muted,
-                                                    ))
-                                                    .desired_width(110.0),
-                                            );
-                                        });
-                                    });
-                            });
-                        }
-                    } else if !query.history && query.result_view_mode != ResultViewMode::Explain {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let active_grid = query
-                                .report
-                                .as_ref()
-                                .and_then(|report| report.outputs.get(query.selected_output))
-                                .and_then(|output| match output {
-                                    db::Output::Grid(g) => Some(g),
-                                    _ => None,
-                                });
-                            if running != Some(tab)
-                                && active_grid.is_some()
-                                && button(
-                                    ui,
-                                    Some(Icon::Export),
-                                    tr("Export…"),
-                                    ButtonKind::Outline,
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::Export);
-                            }
-                            if running != Some(tab)
-                                && let Some(g) = active_grid
-                            {
-                                if button(ui, Some(Icon::Pin), tr("Pin tab"), ButtonKind::Ghost)
-                                    .on_hover_text(tr(
-                                        "Keep this result in an independent tab so future queries will not overwrite it",
-                                    ))
-                                    .clicked()
-                                {
-                                    actions.push(Action::PinResultTab(tab));
-                                }
-                                if connections.has_diff_baseline
-                                    && button(ui, None, tr("Diff"), ButtonKind::Ghost)
-                                        .on_hover_text(tr("Compare this result grid against the pinned baseline"))
-                                        .clicked()
-                                {
-                                    actions.push(Action::CompareWithBaseline(
-                                        tab_name.to_owned(),
-                                        g.clone(),
-                                    ));
-                                }
-                                if button(ui, None, tr("Baseline"), ButtonKind::Ghost)
-                                    .on_hover_text(tr("Pin this result grid as diff baseline"))
-                                    .clicked()
-                                {
-                                    actions.push(Action::PinDiffBaseline(
-                                        tab_name.to_owned(),
-                                        g.clone(),
-                                    ));
-                                }
-                                if connections.mask_eligible {
-                                    let mask_label = if connections.mask_revealed {
-                                        tr("Unmasked")
-                                    } else {
-                                        tr("Masked")
-                                    };
-                                    if pill(
-                                        ui,
-                                        mask_label,
-                                        if connections.mask_revealed {
-                                            palette().error_bg
-                                        } else {
-                                            palette().warn_bg
-                                        },
-                                        if connections.mask_revealed {
-                                            palette().error
-                                        } else {
-                                            palette().warn
-                                        },
-                                    )
-                                    .on_hover_text(tr(
-                                        "Sensitive column masking active on this connection. Click to toggle temporary reveal for this tab.",
-                                    ))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                    {
-                                        actions.push(Action::ToggleMaskReveal(tab));
-                                    }
-                                }
-                            }
-                            if let Some(report) = &query.report
-                                && running != Some(tab)
-                            {
-                                ui.label(text(elapsed(report.elapsed), 11.5, palette().muted));
-                                if let Some(g) = active_grid {
-                                    ui.separator();
-                                    let sel =
-                                        query.selections.entry(query.selected_output).or_default();
-                                    let visible = sel.visible_rows(g.rows.len());
-                                    let summary = if !sel.filter.trim().is_empty() {
-                                        msg!("{} / {} rows", "{} / {} 行", visible, g.rows.len())
-                                    } else {
-                                        grid::row_summary(g)
-                                    };
-                                    ui.label(text(summary, 11.5, palette().muted));
-                                    ui.separator();
-                                    frame(palette().surface, 6, 1)
-                                        .corner_radius(4)
-                                        .stroke(Stroke::new(1.0_f32, palette().border))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                if !sel.filter.is_empty()
-                                                    && ui
-                                                        .add(
-                                                            Button::new(text(
-                                                                "×",
-                                                                12.0,
-                                                                palette().muted,
-                                                            ))
-                                                            .frame(false)
-                                                            .min_size(vec2(14.0, 14.0)),
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    sel.filter.clear();
-                                                }
-                                                ui.add(
-                                                    TextEdit::singleline(&mut sel.filter)
-                                                        .frame(false)
-                                                        .hint_text(text(
-                                                            tr("Filter rows…"),
-                                                            11.5,
-                                                            palette().muted,
-                                                        ))
-                                                        .desired_width(115.0),
-                                                );
-                                            });
-                                        });
-                                }
-                            }
-                        });
-                    }
-                });
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                result_primary_header(
+                    ui,
+                    tab,
+                    tab_name,
+                    query,
+                    &connections,
+                    running,
+                    actions,
+                );
+                result_tabs_strip(ui, tab, query, &mut close_pin_id);
             });
             if let Some(pin_id) = close_pin_id {
                 actions.push(Action::ClosePinnedResult(tab, pin_id));
             }
-            ui.painter().hline(
-                header_resp.response.rect.x_range(),
-                header_resp.response.rect.bottom() - 0.5,
-                Stroke::new(1.0_f32, palette().border),
-            );
             let mask_active = connections.mask_eligible && !connections.mask_revealed;
             if query.history {
                 history_view(
@@ -2306,6 +1952,1070 @@ fn clipped_pane(ui: &mut Ui, id: impl std::hash::Hash, rect: Rect) -> Ui {
     let mut pane = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
     pane.set_clip_rect(pane.clip_rect().intersect(rect));
     pane
+}
+
+const RESULT_TAB_STRIP_HEIGHT: f32 = 30.0;
+
+#[derive(Clone, Copy, Default)]
+struct ResultStripState {
+    sig: (usize, usize, usize, usize),
+    content_w: f32,
+    offset_x: f32,
+    viewport_w: f32,
+    last_selected: (Option<u64>, usize),
+    initialized: bool,
+}
+
+fn inline_sep(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(7.0, 16.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().vline(
+            rect.center().x,
+            rect.top() + 1.0..=rect.bottom() - 1.0,
+            Stroke::new(1.0_f32, palette().border),
+        );
+    }
+}
+
+fn measure_text_width(ui: &Ui, value: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(value.to_owned(), FontId::proportional(size), palette().ink)
+        .size()
+        .x
+}
+
+fn measure_button_width(ui: &Ui, has_icon: bool, label: &str) -> f32 {
+    if label.is_empty() {
+        ICON_BUTTON_WIDTH
+    } else {
+        18.0 + measure_text_width(ui, label, 12.5) + if has_icon { 19.0 } else { 0.0 }
+    }
+}
+
+fn measure_pill_width(ui: &Ui, label: &str) -> f32 {
+    measure_text_width(ui, label, 11.5) + 12.0
+}
+
+fn measure_pane_tab_width(ui: &Ui, label: &str) -> f32 {
+    (measure_text_width(ui, label, 12.5) + ui.spacing().button_padding.x * 2.0 + 4.0)
+        .max(ui.spacing().interact_size.x)
+}
+
+fn measure_filter_box_width(filter: &str, desired_width: f32, item_spacing_x: f32) -> f32 {
+    desired_width
+        + 16.0
+        + if filter.is_empty() {
+            0.0
+        } else {
+            14.0 + item_spacing_x
+        }
+}
+
+fn result_filter_input(ui: &mut Ui, filter: &mut String, desired_width: f32) {
+    frame(palette().surface, 6, 1)
+        .corner_radius(4)
+        .stroke(Stroke::new(1.0_f32, palette().border))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if !filter.is_empty()
+                    && ui
+                        .add(
+                            Button::new(text("×", 12.0, palette().muted))
+                                .frame(false)
+                                .min_size(vec2(14.0, 14.0)),
+                        )
+                        .clicked()
+                {
+                    filter.clear();
+                }
+                ui.add(
+                    TextEdit::singleline(filter)
+                        .frame(false)
+                        .hint_text(text(tr("Filter rows…"), 11.5, palette().muted))
+                        .desired_width(desired_width),
+                );
+            });
+        });
+}
+
+fn measure_pinned_controls_width(ui: &Ui, pinned: &PinnedResult, has_diff_baseline: bool) -> f32 {
+    let sp = ui.spacing().item_spacing.x;
+    let mut w = 0.0_f32;
+    let mut count = 0usize;
+    let mut push = |item_w: f32| {
+        if count > 0 {
+            w += sp;
+        }
+        w += item_w;
+        count += 1;
+    };
+    push(measure_filter_box_width(
+        &pinned.selection.filter,
+        110.0,
+        sp,
+    ));
+    push(measure_text_width(
+        ui,
+        &grid::row_summary(&pinned.grid),
+        11.5,
+    ));
+    push(measure_text_width(ui, &elapsed(pinned.elapsed), 11.5));
+    push(7.0);
+    push(measure_pane_tab_width(ui, tr("Grid")));
+    push(measure_pane_tab_width(ui, tr("Form")));
+    push(measure_pane_tab_width(ui, tr("Chart")));
+    push(7.0);
+    push(measure_button_width(ui, true, ""));
+    if has_diff_baseline {
+        push(measure_button_width(ui, false, tr("Diff")));
+    }
+    push(measure_button_width(ui, true, tr("Export…")));
+    w + 12.0
+}
+
+fn render_pinned_controls(
+    ui: &mut Ui,
+    pinned: &mut PinnedResult,
+    has_diff_baseline: bool,
+    rtl: bool,
+    actions: &mut Vec<Action>,
+) {
+    let elapsed_text = elapsed(pinned.elapsed);
+    let summary_text = grid::row_summary(&pinned.grid);
+    if rtl {
+        if button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Outline).clicked() {
+            actions.push(Action::Export);
+        }
+        if has_diff_baseline
+            && button(ui, None, tr("Diff"), ButtonKind::Ghost)
+                .on_hover_text(tr("Compare this result grid against the pinned baseline"))
+                .clicked()
+        {
+            actions.push(Action::CompareWithBaseline(
+                pinned.title.clone(),
+                pinned.grid.clone(),
+            ));
+        }
+        if button(ui, Some(Icon::Pin), "", ButtonKind::Ghost)
+            .on_hover_text(tr("Pin this result grid as diff baseline"))
+            .clicked()
+        {
+            actions.push(Action::PinDiffBaseline(
+                pinned.title.clone(),
+                pinned.grid.clone(),
+            ));
+        }
+        inline_sep(ui);
+        if pane_tab(ui, tr("Chart"), pinned.view_mode == ResultViewMode::Chart).clicked() {
+            pinned.view_mode = ResultViewMode::Chart;
+        }
+        if pane_tab(ui, tr("Form"), pinned.view_mode == ResultViewMode::Form).clicked() {
+            pinned.selection.sync_form_row_from_cursor();
+            pinned.view_mode = ResultViewMode::Form;
+        }
+        if pane_tab(ui, tr("Grid"), pinned.view_mode == ResultViewMode::Grid).clicked() {
+            pinned.view_mode = ResultViewMode::Grid;
+        }
+        inline_sep(ui);
+        ui.label(text(elapsed_text, 11.5, palette().muted));
+        ui.label(text(summary_text, 11.5, palette().muted));
+        result_filter_input(ui, &mut pinned.selection.filter, 110.0);
+    } else {
+        result_filter_input(ui, &mut pinned.selection.filter, 110.0);
+        ui.label(text(summary_text, 11.5, palette().muted));
+        ui.label(text(elapsed_text, 11.5, palette().muted));
+        inline_sep(ui);
+        if pane_tab(ui, tr("Grid"), pinned.view_mode == ResultViewMode::Grid).clicked() {
+            pinned.view_mode = ResultViewMode::Grid;
+        }
+        if pane_tab(ui, tr("Form"), pinned.view_mode == ResultViewMode::Form).clicked() {
+            pinned.selection.sync_form_row_from_cursor();
+            pinned.view_mode = ResultViewMode::Form;
+        }
+        if pane_tab(ui, tr("Chart"), pinned.view_mode == ResultViewMode::Chart).clicked() {
+            pinned.view_mode = ResultViewMode::Chart;
+        }
+        inline_sep(ui);
+        if button(ui, Some(Icon::Pin), "", ButtonKind::Ghost)
+            .on_hover_text(tr("Pin this result grid as diff baseline"))
+            .clicked()
+        {
+            actions.push(Action::PinDiffBaseline(
+                pinned.title.clone(),
+                pinned.grid.clone(),
+            ));
+        }
+        if has_diff_baseline
+            && button(ui, None, tr("Diff"), ButtonKind::Ghost)
+                .on_hover_text(tr("Compare this result grid against the pinned baseline"))
+                .clicked()
+        {
+            actions.push(Action::CompareWithBaseline(
+                pinned.title.clone(),
+                pinned.grid.clone(),
+            ));
+        }
+        if button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Outline).clicked() {
+            actions.push(Action::Export);
+        }
+    }
+}
+
+fn measure_normal_controls_width(
+    ui: &Ui,
+    query: &Query,
+    connections: &Connections<'_>,
+    is_running: bool,
+) -> f32 {
+    if is_running {
+        return 0.0;
+    }
+    let Some(report) = &query.report else {
+        return 0.0;
+    };
+    let active_grid = report
+        .outputs
+        .get(query.selected_output)
+        .and_then(|output| match output {
+            db::Output::Grid(g) => Some(g),
+            _ => None,
+        });
+    let sp = ui.spacing().item_spacing.x;
+    let mut w = 0.0_f32;
+    let mut count = 0usize;
+    let mut push = |item_w: f32| {
+        if count > 0 {
+            w += sp;
+        }
+        w += item_w;
+        count += 1;
+    };
+    if let Some(g) = active_grid {
+        let sel = query.selections.get(&query.selected_output);
+        let filter = sel.map_or("", |s| s.filter.as_str());
+        let summary = if !filter.trim().is_empty() {
+            let visible = sel.map_or(g.rows.len(), |s| s.visible_rows(g.rows.len()));
+            msg!("{} / {} rows", "{} / {} 行", visible, g.rows.len())
+        } else {
+            grid::row_summary(g)
+        };
+        push(measure_filter_box_width(filter, 115.0, sp));
+        push(7.0);
+        push(measure_text_width(ui, &summary, 11.5));
+        push(7.0);
+    }
+    push(measure_text_width(ui, &elapsed(report.elapsed), 11.5));
+    if active_grid.is_some() {
+        if connections.mask_eligible {
+            let mask_label = if connections.mask_revealed {
+                tr("Unmasked")
+            } else {
+                tr("Masked")
+            };
+            push(measure_pill_width(ui, mask_label));
+        }
+        push(measure_button_width(ui, false, tr("Baseline")));
+        if connections.has_diff_baseline {
+            push(measure_button_width(ui, false, tr("Diff")));
+        }
+        push(measure_button_width(ui, true, tr("Pin tab")));
+        push(measure_button_width(ui, true, tr("Export…")));
+    }
+    w + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_normal_controls(
+    ui: &mut Ui,
+    tab: u64,
+    tab_name: &str,
+    query: &mut Query,
+    connections: &Connections<'_>,
+    is_running: bool,
+    rtl: bool,
+    actions: &mut Vec<Action>,
+) {
+    if is_running {
+        return;
+    }
+    let Some(report) = &query.report else {
+        return;
+    };
+    let active_grid = report
+        .outputs
+        .get(query.selected_output)
+        .and_then(|output| match output {
+            db::Output::Grid(g) => Some(g),
+            _ => None,
+        });
+    let elapsed_text = elapsed(report.elapsed);
+
+    let show_mask_pill = |ui: &mut Ui, actions: &mut Vec<Action>| {
+        if connections.mask_eligible {
+            let mask_label = if connections.mask_revealed {
+                tr("Unmasked")
+            } else {
+                tr("Masked")
+            };
+            if pill(
+                ui,
+                mask_label,
+                if connections.mask_revealed {
+                    palette().error_bg
+                } else {
+                    palette().warn_bg
+                },
+                if connections.mask_revealed {
+                    palette().error
+                } else {
+                    palette().warn
+                },
+            )
+            .on_hover_text(tr(
+                "Sensitive column masking active on this connection. Click to toggle temporary reveal for this tab.",
+            ))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+            {
+                actions.push(Action::ToggleMaskReveal(tab));
+            }
+        }
+    };
+
+    if rtl {
+        if let Some(g) = active_grid {
+            if button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Outline).clicked() {
+                actions.push(Action::Export);
+            }
+            if button(ui, Some(Icon::Pin), tr("Pin tab"), ButtonKind::Ghost)
+                .on_hover_text(tr(
+                    "Keep this result in an independent tab so future queries will not overwrite it",
+                ))
+                .clicked()
+            {
+                actions.push(Action::PinResultTab(tab));
+            }
+            if connections.has_diff_baseline
+                && button(ui, None, tr("Diff"), ButtonKind::Ghost)
+                    .on_hover_text(tr("Compare this result grid against the pinned baseline"))
+                    .clicked()
+            {
+                actions.push(Action::CompareWithBaseline(tab_name.to_owned(), g.clone()));
+            }
+            if button(ui, None, tr("Baseline"), ButtonKind::Ghost)
+                .on_hover_text(tr("Pin this result grid as diff baseline"))
+                .clicked()
+            {
+                actions.push(Action::PinDiffBaseline(tab_name.to_owned(), g.clone()));
+            }
+            show_mask_pill(ui, actions);
+        }
+        ui.label(text(elapsed_text, 11.5, palette().muted));
+        if let Some(g) = active_grid {
+            inline_sep(ui);
+            let sel = query.selections.entry(query.selected_output).or_default();
+            let visible = sel.visible_rows(g.rows.len());
+            let summary = if !sel.filter.trim().is_empty() {
+                msg!("{} / {} rows", "{} / {} 行", visible, g.rows.len())
+            } else {
+                grid::row_summary(g)
+            };
+            ui.label(text(summary, 11.5, palette().muted));
+            inline_sep(ui);
+            result_filter_input(ui, &mut sel.filter, 115.0);
+        }
+    } else {
+        if let Some(g) = active_grid {
+            let sel = query.selections.entry(query.selected_output).or_default();
+            let visible = sel.visible_rows(g.rows.len());
+            let summary = if !sel.filter.trim().is_empty() {
+                msg!("{} / {} rows", "{} / {} 行", visible, g.rows.len())
+            } else {
+                grid::row_summary(g)
+            };
+            result_filter_input(ui, &mut sel.filter, 115.0);
+            inline_sep(ui);
+            ui.label(text(summary, 11.5, palette().muted));
+            inline_sep(ui);
+        }
+        ui.label(text(elapsed_text, 11.5, palette().muted));
+        if let Some(g) = active_grid {
+            show_mask_pill(ui, actions);
+            if button(ui, None, tr("Baseline"), ButtonKind::Ghost)
+                .on_hover_text(tr("Pin this result grid as diff baseline"))
+                .clicked()
+            {
+                actions.push(Action::PinDiffBaseline(tab_name.to_owned(), g.clone()));
+            }
+            if connections.has_diff_baseline
+                && button(ui, None, tr("Diff"), ButtonKind::Ghost)
+                    .on_hover_text(tr("Compare this result grid against the pinned baseline"))
+                    .clicked()
+            {
+                actions.push(Action::CompareWithBaseline(tab_name.to_owned(), g.clone()));
+            }
+            if button(ui, Some(Icon::Pin), tr("Pin tab"), ButtonKind::Ghost)
+                .on_hover_text(tr(
+                    "Keep this result in an independent tab so future queries will not overwrite it",
+                ))
+                .clicked()
+            {
+                actions.push(Action::PinResultTab(tab));
+            }
+            if button(ui, Some(Icon::Export), tr("Export…"), ButtonKind::Outline).clicked() {
+                actions.push(Action::Export);
+            }
+        }
+    }
+}
+
+fn result_primary_header(
+    ui: &mut Ui,
+    tab: u64,
+    tab_name: &str,
+    query: &mut Query,
+    connections: &Connections<'_>,
+    running: Option<u64>,
+    actions: &mut Vec<Action>,
+) {
+    let is_running = running == Some(tab);
+    let header_resp = frame(palette().canvas, 10, 3).show(ui, |ui| {
+        let mut wrap_right = false;
+        ui.horizontal(|ui| {
+            let viewing_pinned = query.active_pinned.is_some();
+            if pane_tab(
+                ui,
+                tr("Results"),
+                !query.history && !viewing_pinned && query.result_view_mode == ResultViewMode::Grid,
+            )
+            .clicked()
+            {
+                query.history = false;
+                query.active_pinned = None;
+                query.result_view_mode = ResultViewMode::Grid;
+            }
+            if pane_tab(
+                ui,
+                tr("Form"),
+                !query.history && !viewing_pinned && query.result_view_mode == ResultViewMode::Form,
+            )
+            .on_hover_text(tr("Single-record vertical form view"))
+            .clicked()
+            {
+                query.history = false;
+                query.active_pinned = None;
+                if let Some(sel) = query.selections.get_mut(&query.selected_output) {
+                    sel.sync_form_row_from_cursor();
+                }
+                query.result_view_mode = ResultViewMode::Form;
+            }
+            if pane_tab(
+                ui,
+                tr("Chart"),
+                !query.history
+                    && !viewing_pinned
+                    && query.result_view_mode == ResultViewMode::Chart,
+            )
+            .clicked()
+            {
+                query.history = false;
+                query.active_pinned = None;
+                query.result_view_mode = ResultViewMode::Chart;
+            }
+            if pane_tab(
+                ui,
+                tr("EXPLAIN"),
+                !query.history
+                    && !viewing_pinned
+                    && query.result_view_mode == ResultViewMode::Explain,
+            )
+            .clicked()
+            {
+                query.history = false;
+                query.active_pinned = None;
+                query.result_view_mode = ResultViewMode::Explain;
+            }
+            if pane_tab(ui, tr("History"), query.history).clicked() {
+                query.history = true;
+                query.active_pinned = None;
+            }
+
+            let remaining = ui.available_width();
+            if let Some(pin_id) = query.active_pinned
+                && !query.history
+            {
+                if let Some(pinned) = query.pinned_results.iter_mut().find(|p| p.id == pin_id) {
+                    let needed =
+                        measure_pinned_controls_width(ui, pinned, connections.has_diff_baseline);
+                    if remaining >= needed {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_pinned_controls(
+                                ui,
+                                pinned,
+                                connections.has_diff_baseline,
+                                true,
+                                actions,
+                            );
+                        });
+                    } else {
+                        wrap_right = true;
+                    }
+                }
+            } else if !query.history && query.result_view_mode != ResultViewMode::Explain {
+                let needed = measure_normal_controls_width(ui, query, connections, is_running);
+                if needed > 0.0 {
+                    if remaining >= needed {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_normal_controls(
+                                ui,
+                                tab,
+                                tab_name,
+                                query,
+                                connections,
+                                is_running,
+                                true,
+                                actions,
+                            );
+                        });
+                    } else {
+                        wrap_right = true;
+                    }
+                }
+            }
+        });
+
+        if wrap_right {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if let Some(pin_id) = query.active_pinned
+                    && !query.history
+                {
+                    if let Some(pinned) = query.pinned_results.iter_mut().find(|p| p.id == pin_id) {
+                        render_pinned_controls(
+                            ui,
+                            pinned,
+                            connections.has_diff_baseline,
+                            false,
+                            actions,
+                        );
+                    }
+                } else if !query.history && query.result_view_mode != ResultViewMode::Explain {
+                    render_normal_controls(
+                        ui,
+                        tab,
+                        tab_name,
+                        query,
+                        connections,
+                        is_running,
+                        false,
+                        actions,
+                    );
+                }
+            });
+        }
+    });
+    ui.painter().hline(
+        header_resp.response.rect.x_range(),
+        header_resp.response.rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+}
+
+fn output_tab_title(index: usize, output: &db::Output) -> String {
+    format!(
+        "{} {}",
+        if matches!(output, db::Output::Grid(_)) {
+            tr("Result")
+        } else {
+            tr("Status")
+        },
+        index + 1
+    )
+}
+
+fn output_tab_tooltip(output: &db::Output) -> String {
+    match output {
+        db::Output::Grid(g) => msg!(
+            "{} · {} cols",
+            "{} · {} 列",
+            grid::row_summary(g),
+            g.columns.len()
+        ),
+        db::Output::Status {
+            affected, warnings, ..
+        } => {
+            if *warnings > 0 {
+                msg!(
+                    "{} affected · {} warnings",
+                    "影响 {} 行 · {} 条警告",
+                    affected,
+                    warnings
+                )
+            } else {
+                msg!("{} affected", "影响 {} 行", affected)
+            }
+        }
+    }
+}
+
+fn estimate_result_strip_width(ui: &Ui, query: &Query, has_multi_outputs: bool) -> f32 {
+    let sp = ui.spacing().item_spacing.x;
+    let mut w = 0.0_f32;
+    let mut count = 0usize;
+    let mut push = |item_w: f32| {
+        if count > 0 {
+            w += sp;
+        }
+        w += item_w;
+        count += 1;
+    };
+    for pinned in &query.pinned_results {
+        push(measure_pane_tab_width(ui, &pinned.title) + 16.0);
+    }
+    if !query.pinned_results.is_empty() && has_multi_outputs {
+        push(7.0);
+    }
+    if has_multi_outputs && let Some(report) = &query.report {
+        for (index, output) in report.outputs.iter().enumerate() {
+            let title = output_tab_title(index, output);
+            push(measure_pane_tab_width(ui, &title));
+        }
+        if report.omitted_sets > 0 {
+            let omitted = msg!("+{} omitted", "+{} 已省略", report.omitted_sets);
+            push(measure_text_width(ui, &omitted, 11.5));
+        }
+    }
+    w
+}
+
+fn result_strip_nav_button(ui: &mut Ui, left: bool, enabled: bool, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(22.0, 22.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if enabled && resp.hovered() {
+            p.rect_filled(rect, 4, palette().soft);
+        }
+        let fg = if !enabled {
+            palette().border
+        } else if resp.hovered() {
+            palette().accent
+        } else {
+            palette().muted
+        };
+        let c = rect.center();
+        let s = 11.0 / 16.0;
+        let pts = if left {
+            vec![
+                c + vec2(2.0, -4.0) * s,
+                c + vec2(-2.0, 0.0) * s,
+                c + vec2(2.0, 4.0) * s,
+            ]
+        } else {
+            vec![
+                c + vec2(-2.0, -4.0) * s,
+                c + vec2(2.0, 0.0) * s,
+                c + vec2(-2.0, 4.0) * s,
+            ]
+        };
+        p.add(Shape::line(pts, Stroke::new(1.4_f32, fg)));
+    }
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    resp.on_hover_text(tooltip)
+}
+
+fn result_strip_picker_button(ui: &mut Ui, label: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(11.5),
+        palette().muted,
+    );
+    let w = (galley.size().x + 22.0).max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let hot = resp.hovered() || resp.has_focus();
+        let fill = if hot {
+            palette().soft
+        } else {
+            palette().canvas
+        };
+        let stroke = if hot {
+            palette().accent
+        } else {
+            palette().border
+        };
+        let fg = if hot {
+            palette().accent
+        } else {
+            palette().muted
+        };
+        p.rect(
+            rect,
+            4,
+            fill,
+            Stroke::new(1.0_f32, stroke),
+            StrokeKind::Inside,
+        );
+        p.galley_with_override_text_color(
+            pos2(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        Icon::Down.paint(p, pos2(rect.right() - 8.5, rect.center().y + 0.5), 9.0, fg);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tr("All result tabs"))
+}
+
+fn result_tabs_strip(ui: &mut Ui, tab: u64, query: &mut Query, close_pin_id: &mut Option<u64>) {
+    let has_pinned = !query.pinned_results.is_empty();
+    let has_multi_outputs = !query.history
+        && query.result_view_mode != ResultViewMode::Explain
+        && query
+            .report
+            .as_ref()
+            .is_some_and(|report| report.outputs.len() > 1 || report.omitted_sets != 0);
+    if !has_pinned && !has_multi_outputs {
+        return;
+    }
+
+    let (bar_rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), RESULT_TAB_STRIP_HEIGHT),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(bar_rect);
+    painter.rect_filled(bar_rect, 0, palette().surface);
+    painter.hline(
+        bar_rect.x_range(),
+        bar_rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, palette().border),
+    );
+
+    let inner_rect = Rect::from_min_max(
+        pos2(bar_rect.left() + 10.0, bar_rect.top()),
+        pos2(
+            (bar_rect.right() - 10.0).max(bar_rect.left() + 10.0),
+            bar_rect.bottom() - 1.0,
+        ),
+    );
+    let avail_w = inner_rect.width().max(0.0);
+
+    let output_count = if has_multi_outputs {
+        query.report.as_ref().map_or(0, |r| r.outputs.len())
+    } else {
+        0
+    };
+    let omitted_sets = if has_multi_outputs {
+        query.report.as_ref().map_or(0, |r| r.omitted_sets)
+    } else {
+        0
+    };
+    let total_tabs = query.pinned_results.len() + output_count;
+    let picker_label = if has_multi_outputs && query.active_pinned.is_none() && output_count > 0 {
+        let current = (query.selected_output + 1).min(output_count);
+        if omitted_sets > 0 {
+            format!("{current}/{output_count}+")
+        } else {
+            format!("{current}/{output_count}")
+        }
+    } else {
+        format!("{total_tabs}")
+    };
+    let picker_w = (measure_text_width(ui, &picker_label, 11.5) + 22.0).max(40.0);
+
+    let pinned_chars: usize = query.pinned_results.iter().map(|p| p.title.len()).sum();
+    let sig = (
+        query.pinned_results.len(),
+        pinned_chars,
+        output_count,
+        omitted_sets,
+    );
+    let state_id = Id::new((tab, "result_strip_state"));
+    let strip_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<ResultStripState>(state_id))
+        .unwrap_or_default();
+
+    let content_w = if strip_state.sig == sig && strip_state.content_w > 0.0 {
+        strip_state.content_w
+    } else {
+        estimate_result_strip_width(ui, query, has_multi_outputs)
+    };
+
+    let show_picker = total_tabs >= 8 || content_w > avail_w + 1.0;
+    let picker_only_w = if show_picker { picker_w + 13.0 } else { 0.0 };
+    let overflows = content_w > (avail_w - picker_only_w) + 1.0;
+    let raw_controls_w = if overflows {
+        63.0 + picker_w
+    } else if show_picker {
+        13.0 + picker_w
+    } else {
+        0.0
+    };
+    let controls_w = raw_controls_w.min((avail_w * 0.65).max(0.0));
+    let scroll_w = (avail_w - controls_w).max(0.0);
+
+    let scroll_rect = Rect::from_min_size(inner_rect.min, vec2(scroll_w, inner_rect.height()));
+    let controls_rect =
+        Rect::from_min_max(pos2(scroll_rect.right(), inner_rect.top()), inner_rect.max);
+
+    let mut nudge_x = 0.0_f32;
+    let mut scroll_to_selected_center = false;
+    if controls_w > 0.0 {
+        let mut controls_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("result tab controls", tab))
+                .max_rect(controls_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        controls_ui.set_clip_rect(controls_ui.clip_rect().intersect(controls_rect));
+        controls_ui.spacing_mut().item_spacing.x = 2.0;
+
+        inline_sep(&mut controls_ui);
+        controls_ui.add_space(2.0);
+        if overflows {
+            let max_offset = (content_w - strip_state.viewport_w.max(scroll_w)).max(0.0);
+            let can_left = strip_state.offset_x > 1.0;
+            let can_right = strip_state.offset_x < max_offset - 1.0;
+            if result_strip_nav_button(
+                &mut controls_ui,
+                true,
+                can_left,
+                tr("Scroll result tabs left"),
+            )
+            .clicked()
+            {
+                nudge_x += (scroll_w * 0.6).clamp(120.0, 260.0);
+            }
+            if result_strip_nav_button(
+                &mut controls_ui,
+                false,
+                can_right,
+                tr("Scroll result tabs right"),
+            )
+            .clicked()
+            {
+                nudge_x -= (scroll_w * 0.6).clamp(120.0, 260.0);
+            }
+            controls_ui.add_space(2.0);
+        }
+        let picker_resp = result_strip_picker_button(&mut controls_ui, &picker_label);
+        popup_menu(&picker_resp, |ui| {
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                if has_pinned {
+                    ui.label(text(tr("Pinned results"), 11.0, palette().muted).strong());
+                    for pinned in &query.pinned_results {
+                        let is_sel = !query.history && query.active_pinned == Some(pinned.id);
+                        let label =
+                            format!("{} · {}", pinned.title, grid::row_summary(&pinned.grid));
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            query.history = false;
+                            query.active_pinned = Some(pinned.id);
+                            scroll_to_selected_center = true;
+                            ui.close();
+                        }
+                    }
+                    if has_multi_outputs {
+                        ui.separator();
+                    }
+                }
+                if has_multi_outputs && let Some(report) = &query.report {
+                    for (index, output) in report.outputs.iter().enumerate() {
+                        let is_sel = !query.history
+                            && query.active_pinned.is_none()
+                            && query.selected_output == index;
+                        let title = output_tab_title(index, output);
+                        let summary = match output {
+                            db::Output::Grid(g) => grid::row_summary(g),
+                            db::Output::Status { affected, .. } => {
+                                msg!("{} affected", "影响 {} 行", affected)
+                            }
+                        };
+                        if ui
+                            .selectable_label(is_sel, format!("{title} · {summary}"))
+                            .clicked()
+                        {
+                            query.history = false;
+                            query.active_pinned = None;
+                            query.selected_output = index;
+                            scroll_to_selected_center = true;
+                            ui.close();
+                        }
+                    }
+                    if report.omitted_sets > 0 {
+                        ui.separator();
+                        ui.label(text(
+                            msg!("+{} omitted", "+{} 已省略", report.omitted_sets),
+                            11.5,
+                            palette().muted,
+                        ));
+                    }
+                }
+            });
+        });
+    }
+
+    let current_selected = (query.active_pinned, query.selected_output);
+    let selection_changed =
+        strip_state.initialized && strip_state.last_selected != current_selected;
+
+    let mut scroll_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("result tab scroll box", tab))
+            .max_rect(scroll_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    scroll_ui.set_clip_rect(scroll_ui.clip_rect().intersect(scroll_rect));
+    let scroll_out = ScrollArea::horizontal()
+        .id_salt(("result tabs scroll", tab))
+        .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false])
+        .animated(false)
+        .show(&mut scroll_ui, |ui| {
+            if overflows && ui.rect_contains_pointer(scroll_rect) {
+                let wheel = ui.input(|i| i.smooth_scroll_delta);
+                if wheel.y != 0.0 && wheel.x == 0.0 {
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                    ui.scroll_with_delta_animation(
+                        vec2(wheel.y, 0.0),
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
+            if nudge_x != 0.0 {
+                ui.scroll_with_delta_animation(
+                    vec2(nudge_x, 0.0),
+                    eframe::egui::style::ScrollAnimation::none(),
+                );
+            }
+            ui.horizontal_centered(|ui| {
+                if has_pinned {
+                    for pinned in &query.pinned_results {
+                        let is_sel = !query.history && query.active_pinned == Some(pinned.id);
+                        let pin_id = pinned.id;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tab_resp = pane_tab(ui, &pinned.title, is_sel)
+                                .on_hover_text(&pinned.sql_preview);
+                            if tab_resp.clicked() {
+                                query.history = false;
+                                query.active_pinned = Some(pin_id);
+                                ui.scroll_to_rect_animation(
+                                    tab_resp.rect,
+                                    None,
+                                    eframe::egui::style::ScrollAnimation::none(),
+                                );
+                            } else if is_sel && scroll_to_selected_center {
+                                ui.scroll_to_rect_animation(
+                                    tab_resp.rect,
+                                    Some(Align::Center),
+                                    eframe::egui::style::ScrollAnimation::none(),
+                                );
+                            } else if is_sel && selection_changed {
+                                ui.scroll_to_rect_animation(
+                                    tab_resp.rect,
+                                    None,
+                                    eframe::egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            if ui
+                                .add(
+                                    Button::new(text("×", 11.5, palette().muted))
+                                        .frame(false)
+                                        .min_size(vec2(14.0, 18.0)),
+                                )
+                                .on_hover_text(tr("Close pinned result tab"))
+                                .clicked()
+                            {
+                                *close_pin_id = Some(pin_id);
+                            }
+                        });
+                    }
+                    if has_multi_outputs {
+                        inline_sep(ui);
+                    }
+                }
+                if has_multi_outputs && let Some(report) = &query.report {
+                    for (index, output) in report.outputs.iter().enumerate() {
+                        let title = output_tab_title(index, output);
+                        let is_sel = !query.history
+                            && query.active_pinned.is_none()
+                            && query.selected_output == index;
+                        let tab_resp =
+                            pane_tab(ui, &title, is_sel).on_hover_text(output_tab_tooltip(output));
+                        if tab_resp.clicked() {
+                            query.history = false;
+                            query.active_pinned = None;
+                            query.selected_output = index;
+                            ui.scroll_to_rect_animation(
+                                tab_resp.rect,
+                                None,
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                        } else if is_sel && scroll_to_selected_center {
+                            ui.scroll_to_rect_animation(
+                                tab_resp.rect,
+                                Some(Align::Center),
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                        } else if is_sel && selection_changed {
+                            ui.scroll_to_rect_animation(
+                                tab_resp.rect,
+                                None,
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                    }
+                    if report.omitted_sets > 0 {
+                        ui.label(text(
+                            msg!("+{} omitted", "+{} 已省略", report.omitted_sets),
+                            11.5,
+                            palette().muted,
+                        ));
+                    }
+                }
+            })
+            .response
+            .rect
+            .width()
+        });
+
+    let actual_content_w = scroll_out.inner;
+    let actual_show_picker = total_tabs >= 8 || actual_content_w > avail_w + 1.0;
+    let actual_picker_reserve = if actual_show_picker {
+        picker_w + 13.0
+    } else {
+        0.0
+    };
+    let actual_overflows = actual_content_w > (avail_w - actual_picker_reserve) + 1.0;
+    if actual_overflows != overflows || actual_show_picker != show_picker {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            state_id,
+            ResultStripState {
+                sig,
+                content_w: actual_content_w,
+                offset_x: scroll_out.state.offset.x,
+                viewport_w: scroll_out.inner_rect.width(),
+                last_selected: (query.active_pinned, query.selected_output),
+                initialized: true,
+            },
+        );
+    });
 }
 
 fn pane_tab(ui: &mut Ui, name: &str, selected: bool) -> Response {
@@ -3805,6 +4515,414 @@ mod tests {
         assert!(
             (left_y - right_y).abs() < 0.5,
             "vertical split line 1 must align vertically: left_y={left_y}, right_y={right_y}"
+        );
+    }
+
+    fn test_query(report: db::RunReport) -> Query {
+        Query {
+            schema: None,
+            sql: "SELECT 1;".into(),
+            last_executed_sql: None,
+            path: None,
+            crlf: false,
+            has_bom: false,
+            dirty: false,
+            report: Some(report),
+            selected_output: 0,
+            history: false,
+            result_fraction: None,
+            assist: Box::default(),
+            selections: HashMap::new(),
+            server_page: 0,
+            server_page_size: None,
+            total_row_count: None,
+            counting_rows: false,
+            page_jump: String::new(),
+            dedicated: None,
+            explain: Default::default(),
+            result_view_mode: ResultViewMode::Grid,
+            chart: Default::default(),
+            form_filter: String::new(),
+            split_mode: EditorSplit::None,
+            split_ratio: 0.5,
+            active_pane: EditorPane::Primary,
+            secondary_sql: String::new(),
+            secondary_assist: None,
+            pinned_results: Vec::new(),
+            active_pinned: None,
+            next_pin_id: 1,
+            timeout_override_secs: None,
+        }
+    }
+
+    fn multi_report(count: usize, omitted_sets: usize) -> db::RunReport {
+        db::RunReport {
+            outputs: (0..count)
+                .map(|i| {
+                    db::Output::Grid(db::Grid {
+                        columns: vec!["id".into()],
+                        column_meta: Vec::new(),
+                        rows: vec![vec![db::Cell::Text(format!("{i}"))]],
+                        total_rows: i + 1,
+                        truncated_cells: false,
+                        more_rows: false,
+                    })
+                })
+                .collect(),
+            failure: None,
+            elapsed: Duration::from_millis(12),
+            omitted_sets,
+            server_page: None,
+            in_transaction: None,
+            no_backslash_escapes: false,
+        }
+    }
+
+    fn collect_clipped_texts(output: &FullOutput) -> Vec<(String, Rect)> {
+        fn walk(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size()).intersect(clip);
+                    if rect.is_positive() {
+                        out.push((t.galley.text().to_owned(), rect));
+                    }
+                }
+                Shape::Vec(list) => {
+                    for s in list {
+                        walk(s, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &output.shapes {
+            walk(&cs.shape, cs.clip_rect, &mut texts);
+        }
+        texts
+    }
+
+    fn render_query_frame(
+        ctx: &Context,
+        query: &mut Query,
+        width: f32,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        let mut settings = Preferences::default();
+        settings.editor.syntax_check = false;
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut history_filter = String::new();
+                    let mut history_conn_filter = String::new();
+                    let mut history_status_filter = HistoryStatusFilter::All;
+                    query_view(
+                        ui,
+                        1,
+                        "Query 1",
+                        query,
+                        Connections {
+                            profiles: &[],
+                            sessions: &HashMap::new(),
+                            active: None,
+                            settings: &settings,
+                            snippets: &[],
+                            has_diff_baseline: true,
+                            mask_eligible: false,
+                            mask_revealed: false,
+                        },
+                        &VecDeque::new(),
+                        &mut history_filter,
+                        &mut history_conn_filter,
+                        &mut history_status_filter,
+                        false,
+                        &mut vec![],
+                    );
+                });
+            },
+        )
+    }
+
+    fn test_ctx() -> Context {
+        let ctx = Context::default();
+        apply(
+            &ctx,
+            crate::preferences::Theme::Light,
+            crate::preferences::Accent::Teal,
+        );
+        ctx
+    }
+
+    fn click_pos(ctx: &Context, query: &mut Query, width: f32, pos: Pos2) -> FullOutput {
+        let btn = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            modifiers: Modifiers::NONE,
+            button: PointerButton::Primary,
+        };
+        let _ = render_query_frame(ctx, query, width, vec![Event::PointerMoved(pos), btn(true)]);
+        let _ = render_query_frame(ctx, query, width, vec![btn(false)]);
+        render_query_frame(ctx, query, width, vec![])
+    }
+
+    #[test]
+    fn many_result_sets_never_overlap_action_buttons_or_overflow_controls() {
+        let ctx = test_ctx();
+        let mut query = test_query(multi_report(24, 3));
+
+        // Run two frames so cached layout measurements settle.
+        let _ = render_query_frame(&ctx, &mut query, 1100.0, vec![]);
+        let out = render_query_frame(&ctx, &mut query, 1100.0, vec![]);
+        let texts = collect_clipped_texts(&out);
+
+        let find_rect = |needle: &str| -> Rect {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("expected text '{needle}' in output"))
+        };
+
+        let export_rect = find_rect(tr("Export…"));
+        let pin_rect = find_rect(tr("Pin tab"));
+        let baseline_rect = find_rect(tr("Baseline"));
+        let diff_rect = find_rect(tr("Diff"));
+        let picker_rect = find_rect("1/24+");
+
+        let result_prefix = format!("{} ", tr("Result"));
+        let visible_result_tabs: Vec<&(String, Rect)> = texts
+            .iter()
+            .filter(|(t, _)| t.starts_with(&result_prefix))
+            .collect();
+        assert!(
+            !visible_result_tabs.is_empty(),
+            "expected visible result set tabs"
+        );
+
+        let action_rects = [export_rect, pin_rect, baseline_rect, diff_rect];
+        for (label, tab_rect) in &visible_result_tabs {
+            for action_rect in action_rects {
+                assert!(
+                    !tab_rect.intersects(action_rect),
+                    "result tab '{label}' {tab_rect:?} overlapped action button {action_rect:?}"
+                );
+            }
+            assert!(
+                tab_rect.top() >= export_rect.bottom() - 1.0,
+                "result tab '{label}' should sit on its own row below primary actions: tab={tab_rect:?}, export={export_rect:?}"
+            );
+            assert!(
+                tab_rect.right() <= picker_rect.left() - 20.0,
+                "result tab '{label}' {tab_rect:?} must be clipped strictly left of overflow controls (picker={picker_rect:?})"
+            );
+        }
+        assert!(
+            picker_rect.right() <= 1100.0,
+            "picker button should fit cleanly inside viewport: {picker_rect:?}"
+        );
+    }
+
+    #[test]
+    fn result_strip_scrolls_horizontally_on_mouse_wheel_and_picker_jump() {
+        let ctx = test_ctx();
+        let mut query = test_query(multi_report(24, 0));
+
+        let _ = render_query_frame(&ctx, &mut query, 900.0, vec![]);
+        let out = render_query_frame(&ctx, &mut query, 900.0, vec![]);
+        let texts = collect_clipped_texts(&out);
+        let tab1_title = format!("{} 1", tr("Result"));
+        let tab1_rect = texts
+            .iter()
+            .find(|(t, _)| t == &tab1_title)
+            .map(|(_, r)| *r)
+            .expect("Result 1 should be visible initially");
+
+        // Hover over the result strip and turn the vertical mouse wheel downward.
+        let hover_pos = tab1_rect.center();
+        let _ = render_query_frame(
+            &ctx,
+            &mut query,
+            900.0,
+            vec![
+                Event::PointerMoved(hover_pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, -320.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let after_wheel = render_query_frame(&ctx, &mut query, 900.0, vec![]);
+        let wheel_state = ctx
+            .data(|d| d.get_temp::<ResultStripState>(Id::new((1u64, "result_strip_state"))))
+            .expect("strip state should be recorded");
+        assert!(
+            wheel_state.offset_x > 10.0,
+            "vertical wheel over overflowing strip should scroll horizontally, offset_x={}",
+            wheel_state.offset_x
+        );
+
+        // Click the right scroll arrow button (positioned immediately left of the picker button)
+        // to scroll further right so Result 1 and Result 2 move completely out of view.
+        let picker_rect = collect_clipped_texts(&after_wheel)
+            .into_iter()
+            .find(|(t, _)| t == "1/24")
+            .map(|(_, r)| r)
+            .expect("picker button should be visible");
+        let right_arrow_pos = pos2(picker_rect.left() - 20.0, picker_rect.center().y);
+        let after_arrow = click_pos(&ctx, &mut query, 900.0, right_arrow_pos);
+        let arrow_state = ctx
+            .data(|d| d.get_temp::<ResultStripState>(Id::new((1u64, "result_strip_state"))))
+            .expect("strip state should be recorded after arrow click");
+        assert!(
+            arrow_state.offset_x > wheel_state.offset_x + 100.0,
+            "clicking right scroll arrow should advance horizontal offset: before={}, after={}",
+            wheel_state.offset_x,
+            arrow_state.offset_x
+        );
+        assert!(
+            !collect_clipped_texts(&after_arrow)
+                .iter()
+                .any(|(t, _)| t == &tab1_title),
+            "Result 1 should scroll out of view after clicking right arrow (offset_x={})",
+            arrow_state.offset_x
+        );
+
+        // Open the picker menu and click Result 2 (currently scrolled off-screen to the left)
+        // to verify jumping selects it and scrolls it back into view.
+        let menu_out = click_pos(&ctx, &mut query, 900.0, picker_rect.center());
+        let menu_texts = collect_clipped_texts(&menu_out);
+        let target_prefix = format!("{} 2 ·", tr("Result"));
+        let item_rect = menu_texts
+            .iter()
+            .find(|(t, _)| t.starts_with(&target_prefix))
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| {
+                panic!("picker popup should list '{target_prefix}', got {menu_texts:?}")
+            });
+        assert!(
+            item_rect.right() <= 900.0,
+            "picker popup should stay inside viewport: {item_rect:?}"
+        );
+        let jumped = click_pos(&ctx, &mut query, 900.0, item_rect.center());
+        assert_eq!(query.selected_output, 1);
+        let tab2_title = format!("{} 2", tr("Result"));
+        assert!(
+            collect_clipped_texts(&jumped)
+                .iter()
+                .any(|(t, _)| t == &tab2_title),
+            "jumping via picker should scroll Result 2 back into the visible strip"
+        );
+    }
+
+    #[test]
+    fn narrow_primary_header_wraps_instead_of_overlapping_view_tabs() {
+        let ctx = test_ctx();
+        let mut query = test_query(report(10));
+
+        // Wide viewport: single row, zero overlap, no secondary strip for a single result set.
+        let wide = render_query_frame(&ctx, &mut query, 1200.0, vec![]);
+        let wide_texts = collect_clipped_texts(&wide);
+        let wide_history = wide_texts
+            .iter()
+            .find(|(t, _)| t == tr("History"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        let wide_export = wide_texts
+            .iter()
+            .find(|(t, _)| t == tr("Export…"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        assert!(
+            (wide_history.center().y - wide_export.center().y).abs() < 3.0,
+            "single result at wide width should stay on one row: history={wide_history:?}, export={wide_export:?}"
+        );
+        assert!(
+            wide_history.right() < wide_export.left(),
+            "wide row should have no overlap"
+        );
+
+        // Narrow viewport: right controls wrap below view tabs instead of colliding.
+        let narrow = render_query_frame(&ctx, &mut query, 620.0, vec![]);
+        let narrow_texts = collect_clipped_texts(&narrow);
+        let narrow_history = narrow_texts
+            .iter()
+            .find(|(t, _)| t == tr("History"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        let narrow_export = narrow_texts
+            .iter()
+            .find(|(t, _)| t == tr("Export…"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        let narrow_baseline = narrow_texts
+            .iter()
+            .find(|(t, _)| t == tr("Baseline"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        assert!(
+            !narrow_history.intersects(narrow_baseline)
+                && !narrow_history.intersects(narrow_export),
+            "narrow header must not overlap view tabs with actions"
+        );
+        assert!(
+            narrow_baseline.top() >= narrow_history.bottom(),
+            "narrow header actions should wrap below view tabs: history={narrow_history:?}, baseline={narrow_baseline:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_and_multi_result_tabs_never_overlap_pinned_controls() {
+        let ctx = test_ctx();
+        let mut query = test_query(multi_report(16, 0));
+        let sample_grid = match &query.report.as_ref().unwrap().outputs[0] {
+            db::Output::Grid(g) => g.clone(),
+            _ => unreachable!(),
+        };
+        query.pinned_results.push(PinnedResult {
+            id: 1,
+            title: "Pinned Audit 1".into(),
+            sql_preview: "SELECT 1".into(),
+            elapsed: Duration::from_millis(5),
+            grid: sample_grid,
+            selection: grid::Selection::default(),
+            view_mode: ResultViewMode::Grid,
+            chart: Default::default(),
+            form_filter: String::new(),
+        });
+        query.active_pinned = Some(1);
+
+        let _ = render_query_frame(&ctx, &mut query, 1000.0, vec![]);
+        let out = render_query_frame(&ctx, &mut query, 1000.0, vec![]);
+        let texts = collect_clipped_texts(&out);
+        let pinned_tab = texts
+            .iter()
+            .find(|(t, _)| t == "Pinned Audit 1")
+            .map(|(_, r)| *r)
+            .expect("pinned tab should be visible");
+        let export_rect = texts
+            .iter()
+            .find(|(t, _)| t == tr("Export…"))
+            .map(|(_, r)| *r)
+            .expect("Export button should be visible");
+        let grid_rect = texts
+            .iter()
+            .find(|(t, _)| t == tr("Grid"))
+            .map(|(_, r)| *r)
+            .expect("pinned Grid view switcher should be visible");
+
+        assert!(
+            !pinned_tab.intersects(export_rect) && !pinned_tab.intersects(grid_rect),
+            "pinned tab {pinned_tab:?} must not overlap header controls"
+        );
+        assert!(
+            pinned_tab.top() >= export_rect.bottom() - 1.0,
+            "pinned tab should sit in the dedicated result strip below primary controls"
         );
     }
 }

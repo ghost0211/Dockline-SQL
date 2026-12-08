@@ -2110,6 +2110,10 @@ pub(super) fn tr(text: &str) -> &str {
         "Apply or discard staged table edits before refreshing." => {
             "刷新前请先应用或放弃暂存的表修改。"
         }
+        "Scroll result tabs left" => "向左滚动结果标签",
+        "Scroll result tabs right" => "向右滚动结果标签",
+        "All result tabs" => "全部结果标签",
+        "Pinned results" => "固定结果",
         _ => text,
     }
 }
