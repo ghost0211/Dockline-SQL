@@ -997,7 +997,11 @@ fn accept(ctx: &Context, tab: u64, query: &mut Query, index: usize) {
     let Some(choice) = menu.choices.get(index) else {
         return;
     };
-    query.assist.request_menu = choice.insert.ends_with('.');
+    let followed_by_ident = query.sql[menu.range.end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '`'));
+    query.assist.request_menu = choice.insert.ends_with('.') && !followed_by_ident;
     let pos = query.sql[..menu.range.start].chars().count()
         + choice.insert.chars().count().saturating_sub(choice.back);
     replace(
@@ -3023,6 +3027,61 @@ mod tests {
             false,
         );
         assert_eq!(q.sql, before);
+    }
+
+    #[test]
+    fn accepting_schema_or_alias_prefix_preserves_following_table_and_closes_menu() {
+        let ctx = Context::default();
+        let mut q = query("SELECT menu_id\nFROM erowscr_menu\nWHERE delete_flag = 0");
+        frame(&ctx, &mut q, vec![], true);
+        let start = q.sql.find("erow").unwrap();
+        let caret_byte = q.sql.find("scr_menu").unwrap();
+        let caret_char = q.sql[..caret_byte].chars().count();
+        q.assist.menu = Some(Menu {
+            choices: vec![Choice {
+                label: "erow_biz".into(),
+                kind: crate::sql::completion::ChoiceKind::Schema,
+                insert: "erow_biz.".into(),
+                back: 0,
+            }],
+            selection: 0,
+            range: start..caret_byte,
+            caret: caret_char,
+            rect: Rect::NOTHING,
+        });
+        accept(&ctx, 1, &mut q, 0);
+        assert_eq!(
+            q.sql,
+            "SELECT menu_id\nFROM erow_biz.scr_menu\nWHERE delete_flag = 0"
+        );
+        assert!(
+            !q.assist.request_menu,
+            "should not auto-reopen completion popup when table name already follows dot"
+        );
+
+        // When nothing follows the typed prefix, accepting `schema.` still requests table menu.
+        let mut q2 = query("SELECT menu_id FROM erow");
+        frame(&ctx, &mut q2, vec![], true);
+        let start2 = q2.sql.find("erow").unwrap();
+        let end2 = q2.sql.len();
+        q2.assist.menu = Some(Menu {
+            choices: vec![Choice {
+                label: "erow_biz".into(),
+                kind: crate::sql::completion::ChoiceKind::Schema,
+                insert: "erow_biz.".into(),
+                back: 0,
+            }],
+            selection: 0,
+            range: start2..end2,
+            caret: q2.sql.chars().count(),
+            rect: Rect::NOTHING,
+        });
+        accept(&ctx, 1, &mut q2, 0);
+        assert_eq!(q2.sql, "SELECT menu_id FROM erow_biz.");
+        assert!(
+            q2.assist.request_menu,
+            "accepting schema prefix at end of token should still open table completion"
+        );
     }
 
     #[test]

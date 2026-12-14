@@ -356,7 +356,7 @@ impl Context {
                     } else {
                         raw.into()
                     };
-                    range = t.start..if t.closed { t.end() } else { caret };
+                    range = t.start..if quoted && t.closed { t.end() } else { caret };
                 }
                 Kind::Number => return None,
                 _ => {}
@@ -858,5 +858,83 @@ mod tests {
         let never_items = never.finish();
         assert!(never_items.iter().any(|c| c.insert == "status"));
         assert!(never_items.iter().any(|c| c.insert == "select"));
+    }
+
+    #[test]
+    fn prepending_schema_or_alias_preserves_following_identifier() {
+        use crate::preferences::IdentifierQuote;
+
+        let opts = CompletionOptions {
+            uppercase_keywords: true,
+            quote_identifiers: IdentifierQuote::Needed,
+            auto_parens: true,
+        };
+
+        // Prepending schema prefix directly before an existing table name.
+        let sql = "SELECT menu_id FROM erowscr_menu WHERE delete_flag = 0";
+        let caret = sql.find("scr_menu").unwrap();
+        let ctx = Context::at(sql, caret).unwrap();
+        assert_eq!(&sql[ctx.range.clone()], "erow");
+        assert!(!ctx.next_dot);
+        let mut choices = Choices::new_with_options(&ctx, opts);
+        choices.identifier("erow_biz", ChoiceKind::Schema, None);
+        let items = choices.finish();
+        let schema = items
+            .iter()
+            .find(|c| c.kind == ChoiceKind::Schema && c.label == "erow_biz")
+            .expect("schema suggestion should match typed prefix");
+        assert_eq!(schema.insert, "erow_biz.");
+        let mut applied = sql.to_owned();
+        applied.replace_range(ctx.range.clone(), &schema.insert);
+        assert_eq!(
+            applied,
+            "SELECT menu_id FROM erow_biz.scr_menu WHERE delete_flag = 0"
+        );
+
+        // Prepending a table alias before an existing column name.
+        let alias_sql = "SELECT usrname FROM users usr";
+        let alias_caret = alias_sql.find("name").unwrap();
+        let alias_ctx = Context::at(alias_sql, alias_caret).unwrap();
+        assert_eq!(&alias_sql[alias_ctx.range.clone()], "usr");
+        let alias_items = Choices::new_with_options(&alias_ctx, opts).finish();
+        let alias = alias_items
+            .iter()
+            .find(|c| c.kind == ChoiceKind::Alias && c.label == "usr")
+            .expect("alias suggestion should match typed prefix");
+        let mut alias_applied = alias_sql.to_owned();
+        alias_applied.replace_range(alias_ctx.range.clone(), &alias.insert);
+        assert_eq!(alias_applied, "SELECT usr.name FROM users usr");
+
+        // Existing dot after prefix does not get duplicated.
+        let dotted_sql = "SELECT menu_id FROM erow.scr_menu";
+        let dotted_caret = dotted_sql.find(".scr_menu").unwrap();
+        let dotted_ctx = Context::at(dotted_sql, dotted_caret).unwrap();
+        assert!(dotted_ctx.next_dot);
+        let mut dotted_choices = Choices::new_with_options(&dotted_ctx, opts);
+        dotted_choices.identifier("erow_biz", ChoiceKind::Schema, None);
+        let dotted_item = dotted_choices
+            .finish()
+            .into_iter()
+            .find(|c| c.kind == ChoiceKind::Schema)
+            .unwrap();
+        let mut dotted_applied = dotted_sql.to_owned();
+        dotted_applied.replace_range(dotted_ctx.range.clone(), &dotted_item.insert);
+        assert_eq!(dotted_applied, "SELECT menu_id FROM erow_biz.scr_menu");
+
+        // Closed backtick-quoted identifier still replaces the full quoted token to stay balanced.
+        let quoted_sql = "SELECT `menuold` FROM scr_menu";
+        let quoted_caret = quoted_sql.find("old`").unwrap();
+        let quoted_ctx = Context::at(quoted_sql, quoted_caret).unwrap();
+        assert_eq!(&quoted_sql[quoted_ctx.range.clone()], "`menuold`");
+        let mut quoted_choices = Choices::new_with_options(&quoted_ctx, opts);
+        quoted_choices.identifier("menu_id", ChoiceKind::Column, None);
+        let quoted_item = quoted_choices
+            .finish()
+            .into_iter()
+            .find(|c| c.kind == ChoiceKind::Column)
+            .unwrap();
+        let mut quoted_applied = quoted_sql.to_owned();
+        quoted_applied.replace_range(quoted_ctx.range.clone(), &quoted_item.insert);
+        assert_eq!(quoted_applied, "SELECT `menu_id` FROM scr_menu");
     }
 }
