@@ -1,6 +1,7 @@
 use super::locale::{msg, tr};
 use super::{
-    App, Content, Dialog, Load, SQL_FILE_LIMIT, encode_sql_file, grid, import_dialog, style,
+    App, Content, Dialog, Load, SQL_VIEW_FILE_LIMIT, backup_dialog, encode_sql_file, grid,
+    import_dialog, style,
 };
 use crate::{db, profiles};
 use eframe::egui::*;
@@ -34,22 +35,45 @@ impl App {
             self.focus_editor = Some(existing_id);
             return;
         }
-        let result = fs::metadata(&path).and_then(|meta| {
-            if meta.len() > SQL_FILE_LIMIT {
-                return Err(std::io::Error::other(tr("SQL files are limited to 4 MiB.")));
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > SQL_VIEW_FILE_LIMIT => {
+                self.open_stream_runner_with_path(path);
+                self.notice(
+                    tr("SQL file exceeds 32 MiB; opened in the streaming Large Script Runner instead."),
+                    false,
+                );
+                return;
             }
-            fs::read(&path)
-        });
-        match result {
+            Ok(_) => {}
+            Err(error) => {
+                self.notice(
+                    msg!(
+                        "Could not open SQL file: {error}",
+                        "无法打开 SQL 文件：{error}"
+                    ),
+                    true,
+                );
+                return;
+            }
+        }
+        match fs::read(&path) {
             Ok(bytes) => {
                 let has_bom = bytes.starts_with(b"\xEF\xBB\xBF");
                 let body = if has_bom { &bytes[3..] } else { &bytes[..] };
                 match std::str::from_utf8(body) {
                     Ok(sql) => {
                         let crlf = sql.contains("\r\n");
+                        let normalized = if crlf {
+                            sql.replace("\r\n", "\n")
+                        } else if has_bom {
+                            sql.to_owned()
+                        } else {
+                            // Reuse the validated Vec<u8> allocation without a second copy.
+                            String::from_utf8(bytes).expect("already validated as UTF-8")
+                        };
                         self.new_query_with_format(
                             None,
-                            sql.replace("\r\n", "\n"),
+                            normalized,
                             self.preferred.clone(),
                             None,
                             Some(path),
@@ -69,6 +93,76 @@ impl App {
                 ),
                 true,
             ),
+        }
+    }
+
+    pub(super) fn open_stream_runner_with_path(&mut self, path: PathBuf) {
+        let pid = self
+            .active_tab()
+            .and_then(|t| t.profile.clone())
+            .or_else(|| self.preferred.clone())
+            .unwrap_or_default();
+        let schema = self
+            .active_tab()
+            .and_then(|t| match &t.content {
+                Content::Query(q) => q.schema.clone(),
+                Content::Object(i) => Some(i.object.schema.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.sessions
+                    .get(&pid)
+                    .and_then(|s| s.default_schema.clone())
+            })
+            .unwrap_or_default();
+        let mut dlg = backup_dialog::BackupRestoreDialog::new(
+            pid,
+            schema,
+            backup_dialog::BackupMode::RestoreScript,
+        );
+        dlg.restore_path = Some(path);
+        self.dialog = Some(Dialog::BackupRestore(Box::new(dlg)));
+    }
+
+    pub(super) fn open_stream_runner_for_tab(&mut self, tab_id: u64) {
+        let info = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+            let Content::Query(q) = &t.content else {
+                return None;
+            };
+            Some((t.profile.clone(), q.schema.clone(), q.path.clone(), q.dirty))
+        });
+        let Some((tab_profile, tab_schema, path, dirty)) = info else {
+            return;
+        };
+        let Some(path) = path else {
+            self.notice(
+                tr("Save this script to a .sql file first (Ctrl+S) to run it in streaming mode."),
+                true,
+            );
+            return;
+        };
+        let pid = tab_profile
+            .or_else(|| self.preferred.clone())
+            .unwrap_or_default();
+        let schema = tab_schema
+            .or_else(|| {
+                self.sessions
+                    .get(&pid)
+                    .and_then(|s| s.default_schema.clone())
+            })
+            .unwrap_or_default();
+        let mut dlg = backup_dialog::BackupRestoreDialog::new(
+            pid,
+            schema,
+            backup_dialog::BackupMode::RestoreScript,
+        );
+        dlg.restore_path = Some(path);
+        self.dialog = Some(Dialog::BackupRestore(Box::new(dlg)));
+        if dirty {
+            self.notice(
+                tr("Unsaved changes exist; streaming runner will execute the saved file on disk."),
+                false,
+            );
         }
     }
 
@@ -284,7 +378,10 @@ impl App {
         let Some(path) = path else {
             return;
         };
-        if trim_trailing {
+        if trim_trailing
+            && !query.assist.is_large_readonly()
+            && query.sql.lines().any(|line| line.ends_with([' ', '\t']))
+        {
             let ended_newline = query.sql.ends_with('\n');
             let mut trimmed: String = query
                 .sql

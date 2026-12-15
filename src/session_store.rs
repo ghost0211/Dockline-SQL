@@ -7,9 +7,22 @@ use std::{
     thread,
 };
 
-const MAX_SAVED_SQL: usize = 256 * 1024;
+pub(crate) const MAX_SAVED_SQL: usize = 256 * 1024;
 const MAX_SAVED_TABS: usize = 32;
 const MAX_HISTORY_SQL: usize = 32 * 1024;
+
+/// Truncates SQL to `MAX_SAVED_SQL` on a UTF-8 character boundary before cloning
+/// on the UI thread so large scripts never stall periodic autosave snapshots.
+pub(crate) fn truncate_for_save(sql: &str) -> String {
+    if sql.len() <= MAX_SAVED_SQL {
+        return sql.to_owned();
+    }
+    let mut end = MAX_SAVED_SQL;
+    while end > 0 && !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    sql[..end].to_owned()
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -231,5 +244,14 @@ mod tests {
         assert!(warning.is_some());
         assert!(normalized.tabs[0].sql.len() <= MAX_SAVED_SQL);
         assert!(normalized.history[0].sql.len() <= MAX_HISTORY_SQL);
+    }
+
+    #[test]
+    fn truncate_for_save_respects_utf8_boundaries() {
+        let huge = "汉".repeat(MAX_SAVED_SQL);
+        let out = truncate_for_save(&huge);
+        assert!(out.len() <= MAX_SAVED_SQL);
+        assert!(out.len() > MAX_SAVED_SQL - 4);
+        assert!(out.is_char_boundary(out.len()));
     }
 }

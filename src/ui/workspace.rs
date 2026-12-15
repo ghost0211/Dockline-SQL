@@ -122,17 +122,10 @@ pub fn footer(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                     if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == active_id) {
                         match &mut tab.content {
                             Content::Query(query) => {
-                                let (ed_tab, sql_ref) = if query.split_mode != EditorSplit::None
-                                    && query.active_pane == EditorPane::Secondary
-                                {
-                                    (
-                                        editor::pane_editor_id(active_id, EditorPane::Secondary),
-                                        query.secondary_sql.as_str(),
-                                    )
-                                } else {
-                                    (active_id, query.sql.as_str())
-                                };
-                                let (line, column) = editor::cursor(ctx, ed_tab, sql_ref);
+                                let (line, column) =
+                                    editor::with_active_pane(active_id, query, |ed_tab, q| {
+                                        editor::cursor_cached(ctx, ed_tab, q)
+                                    });
                                 ui.label(text(
                                     msg!("Ln {line}, Col {column}", "行 {line}, 列 {column}"),
                                     11.5,
@@ -915,11 +908,20 @@ fn query_view(
             sec_assist.poll(&ctx, &query.secondary_sql);
         }
     }
-    let active_sql_non_empty =
+    let (active_sql_non_empty, active_is_large_readonly) =
         if query.split_mode != EditorSplit::None && query.active_pane == EditorPane::Secondary {
-            !query.secondary_sql.trim().is_empty()
+            (
+                query.secondary_sql.chars().any(|c| !c.is_whitespace()),
+                query
+                    .secondary_assist
+                    .as_deref()
+                    .is_some_and(editor::Assist::is_large_readonly),
+            )
         } else {
-            !query.sql.trim().is_empty()
+            (
+                query.sql.chars().any(|c| !c.is_whitespace()),
+                query.assist.is_large_readonly(),
+            )
         };
     let connecting = !dedicated_active && session.is_some() && shared_info.is_none();
     let has_saved_profile = connections
@@ -1042,24 +1044,49 @@ fn query_view(
                 }
             }
             ui.separator();
-            if button(ui, Some(Icon::Format), tr("Format"), ButtonKind::Ghost)
-                .on_hover_text(tr("Ctrl+Shift+F · Format selection or entire tab"))
+            let edit_enabled = !active_is_large_readonly;
+            if ui
+                .add_enabled_ui(edit_enabled, |ui| {
+                    button(ui, Some(Icon::Format), tr("Format"), ButtonKind::Ghost)
+                })
+                .inner
+                .on_hover_text(if edit_enabled {
+                    tr("Ctrl+Shift+F · Format selection or entire tab")
+                } else {
+                    tr("Read-only large script viewer: switch to edit mode first.")
+                })
                 .clicked()
             {
                 editor::with_active_pane(tab, query, |ed_tab, q| {
                     editor::format(&ctx, ed_tab, q, &connections.settings.editor);
                 });
             }
-            if button(ui, Some(Icon::Uppercase), "", ButtonKind::Ghost)
-                .on_hover_text(tr("Ctrl+Shift+U · Convert selection or word to UPPERCASE"))
+            if ui
+                .add_enabled_ui(edit_enabled, |ui| {
+                    button(ui, Some(Icon::Uppercase), "", ButtonKind::Ghost)
+                })
+                .inner
+                .on_hover_text(if edit_enabled {
+                    tr("Ctrl+Shift+U · Convert selection or word to UPPERCASE")
+                } else {
+                    tr("Read-only large script viewer: switch to edit mode first.")
+                })
                 .clicked()
             {
                 editor::with_active_pane(tab, query, |ed_tab, q| {
                     editor::transform_case(&ctx, ed_tab, q, true);
                 });
             }
-            if button(ui, Some(Icon::Lowercase), "", ButtonKind::Ghost)
-                .on_hover_text(tr("Ctrl+Shift+L · Convert selection or word to lowercase"))
+            if ui
+                .add_enabled_ui(edit_enabled, |ui| {
+                    button(ui, Some(Icon::Lowercase), "", ButtonKind::Ghost)
+                })
+                .inner
+                .on_hover_text(if edit_enabled {
+                    tr("Ctrl+Shift+L · Convert selection or word to lowercase")
+                } else {
+                    tr("Read-only large script viewer: switch to edit mode first.")
+                })
                 .clicked()
             {
                 editor::with_active_pane(tab, query, |ed_tab, q| {
@@ -1120,18 +1147,26 @@ fn query_view(
             {
                 actions.push(Action::Find);
             }
-            if button(
-                ui,
-                Some(Icon::Sparkles),
-                "AI",
-                if query.assist.ai.open {
-                    ButtonKind::Outline
+            if ui
+                .add_enabled_ui(edit_enabled, |ui| {
+                    button(
+                        ui,
+                        Some(Icon::Sparkles),
+                        "AI",
+                        if query.assist.ai.open {
+                            ButtonKind::Outline
+                        } else {
+                            ButtonKind::Ghost
+                        },
+                    )
+                })
+                .inner
+                .on_hover_text(if edit_enabled {
+                    tr("Ctrl+K · Generate SQL with AI in editor")
                 } else {
-                    ButtonKind::Ghost
-                },
-            )
-            .on_hover_text(tr("Ctrl+K · Generate SQL with AI in editor"))
-            .clicked()
+                    tr("Read-only large script viewer: switch to edit mode first.")
+                })
+                .clicked()
             {
                 editor::open_inline_ai(query);
             }

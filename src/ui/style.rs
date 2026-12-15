@@ -167,6 +167,11 @@ pub fn sync(ctx: &Context, accent: Accent) {
 }
 
 const CUSTOM_FONTS_KEY: &str = "dockline_custom_fonts";
+const FONT_GEN_KEY: &str = "dockline_font_generation";
+
+pub fn font_generation(ctx: &Context) -> u64 {
+    ctx.data(|d| d.get_temp::<u64>(Id::new(FONT_GEN_KEY)).unwrap_or(0))
+}
 
 fn named_code_font(ctx: &Context, slot: &'static str, size: f32) -> FontId {
     let custom = ctx.data(|d| {
@@ -506,7 +511,11 @@ pub fn setup(ctx: &Context) {
 pub fn apply_fonts(ctx: &Context, cfg: &Fonts) {
     let defs = build_fonts_for(cfg);
     ctx.set_fonts(defs);
-    ctx.data_mut(|d| d.insert_temp(Id::new(CUSTOM_FONTS_KEY), true));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(CUSTOM_FONTS_KEY), true);
+        let version = d.get_temp::<u64>(Id::new(FONT_GEN_KEY)).unwrap_or(0);
+        d.insert_temp(Id::new(FONT_GEN_KEY), version.wrapping_add(1));
+    });
 }
 
 fn build_fonts_for(cfg: &Fonts) -> FontDefinitions {

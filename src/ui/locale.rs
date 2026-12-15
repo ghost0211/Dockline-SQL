@@ -2114,6 +2114,48 @@ pub(super) fn tr(text: &str) -> &str {
         "Scroll result tabs right" => "向右滚动结果标签",
         "All result tabs" => "全部结果标签",
         "Pinned results" => "固定结果",
+        "Read-only large script viewer: switch to edit mode first." => {
+            "当前处于大脚本只读预览模式，请先切换到编辑模式。"
+        }
+        "Large script viewer" => "大脚本只读预览",
+        "Virtualized read-only mode enabled for scripts >= 512 KiB to keep scrolling smooth." => {
+            "脚本达到 512 KiB 时自动启用虚拟化只读预览，保证打开与滚动流畅。"
+        }
+        "Large file mode" => "大文件编辑模式",
+        "Large-file edit protections active: syntax highlighting, soft wrap, and syntax checking are paused, and undo history is capped." => {
+            "已启用大文件编辑保护：暂停语法高亮、自动换行和语法检查，并限制撤销历史步数。"
+        }
+        "Read-only viewer" => "切回只读预览",
+        "Switch back to the virtualized read-only viewer for smoother scrolling" => {
+            "切回虚拟化只读预览模式以获得更流畅的滚动体验"
+        }
+        "Stream this SQL script directly to MySQL using the Large Script Runner" => {
+            "通过大脚本执行器将此 SQL 脚本流式发送到 MySQL"
+        }
+        "Switch to edit mode" => "切换到编辑模式",
+        "Open in editable mode (syntax highlighting and soft wrap will stay paused)" => {
+            "切换为可编辑模式（将保持关闭语法高亮与自动换行以减少卡顿）"
+        }
+        "Scripts larger than 4 MiB are read-only here; use the Large Script Runner to execute them." => {
+            "超过 4 MiB 的脚本仅支持只读预览，请使用流式大脚本执行器运行。"
+        }
+        "Stream this SQL script directly to MySQL without loading full editor state" => {
+            "无需加载完整编辑器状态，直接流式发送到 MySQL 执行"
+        }
+        "Copy line  ·  Ctrl+C" => "复制当前行  ·  Ctrl+C",
+        "Find  ·  Ctrl+F" => "查找  ·  Ctrl+F",
+        "SQL file exceeds 32 MiB; opened in the streaming Large Script Runner instead." => {
+            "SQL 文件超过 32 MiB，已直接打开流式大脚本执行器。"
+        }
+        "Save this script to a .sql file first (Ctrl+S) to run it in streaming mode." => {
+            "请先按 Ctrl+S 将此脚本保存为 .sql 文件，再使用流式执行。"
+        }
+        "Unsaved changes exist; streaming runner will execute the saved file on disk." => {
+            "当前标签有未保存修改，流式执行器将运行磁盘上已保存的文件。"
+        }
+        "Select a line or switch to edit mode to run EXPLAIN on a large script." => {
+            "请先点击选中单行或切换到编辑模式，再对大脚本执行 EXPLAIN。"
+        }
         _ => text,
     }
 }

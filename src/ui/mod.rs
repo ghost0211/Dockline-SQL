@@ -51,6 +51,7 @@ use std::{
 };
 
 const SQL_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const SQL_VIEW_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 
 fn encode_sql_file(sql: &str, crlf: bool, has_bom: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(sql.len() + if has_bom { 3 } else { 0 } + 32);
@@ -570,6 +571,7 @@ enum Action {
     OpenBackupRestore,
     OpenBackupForSchema(String, String),
     OpenRestoreForSchema(String, String),
+    StreamRunTabScript(u64),
     OpenErDiagram(String, String),
     VisualExplain {
         tab: u64,
@@ -816,13 +818,14 @@ impl App {
                     tab.name
                 };
                 let split_mode = EditorSplit::from_saved(tab.split_mode.as_deref());
+                let assist = Box::new(editor::Assist::for_sql(&tab.sql));
                 app.tabs.push(Tab {
                     id,
                     name,
                     profile,
                     content: Content::Query(Query {
                         selections: HashMap::new(),
-                        assist: Box::default(),
+                        assist,
                         schema: tab.schema,
                         sql: tab.sql,
                         last_executed_sql: None,
@@ -908,12 +911,12 @@ impl App {
                     name: tab.name.clone(),
                     profile: tab.profile.clone(),
                     schema: q.schema.clone(),
-                    sql: q.sql.clone(),
+                    sql: session_store::truncate_for_save(&q.sql),
                     path: q.path.clone(),
                     dirty: q.dirty,
                     result_fraction: q.result_fraction,
                     split_mode: q.split_mode.as_saved(),
-                    secondary_sql: q.secondary_sql.clone(),
+                    secondary_sql: session_store::truncate_for_save(&q.secondary_sql),
                     timeout_override_secs: q.timeout_override_secs,
                 });
             }
@@ -1022,13 +1025,14 @@ impl App {
                 |name| name.to_string_lossy().into_owned(),
             )
         });
+        let assist = Box::new(editor::Assist::for_sql(&sql));
         self.tabs.push(Tab {
             id,
             name,
             profile,
             content: Content::Query(Query {
                 selections: HashMap::new(),
-                assist: Box::default(),
+                assist,
                 schema,
                 sql,
                 last_executed_sql: None,
@@ -2428,17 +2432,53 @@ impl App {
         let page_size = query
             .server_page_size
             .unwrap_or(self.settings.results.page_size);
-        let (editor_tab, sql_src) = if query.split_mode != EditorSplit::None
+        let (editor_tab, sql_src, is_large_readonly, selected_line_sql) = if query.split_mode
+            != EditorSplit::None
             && query.active_pane == EditorPane::Secondary
         {
+            let sec_readonly = query
+                .secondary_assist
+                .as_deref()
+                .is_some_and(editor::Assist::is_large_readonly);
+            let sel_line = query
+                .secondary_assist
+                .as_deref()
+                .and_then(|a| a.viewer_selected_line_slice(&query.secondary_sql))
+                .map(str::to_owned);
             (
                 editor::pane_editor_id(tab_id, EditorPane::Secondary),
                 query.secondary_sql.as_str(),
+                sec_readonly,
+                sel_line,
             )
         } else {
-            (tab_id, query.sql.as_str())
+            let sel_line = query
+                .assist
+                .viewer_selected_line_slice(&query.sql)
+                .map(str::to_owned);
+            (
+                tab_id,
+                query.sql.as_str(),
+                query.assist.is_large_readonly(),
+                sel_line,
+            )
         };
-        let mut sql = editor::active_sql(ctx, editor_tab, sql_src, run_all);
+        let mut sql = if is_large_readonly {
+            if !run_all && let Some(line_sql) = selected_line_sql {
+                line_sql
+            } else if !explain {
+                self.open_stream_runner_for_tab(tab_id);
+                return;
+            } else {
+                self.notice(
+                    tr("Select a line or switch to edit mode to run EXPLAIN on a large script."),
+                    true,
+                );
+                return;
+            }
+        } else {
+            editor::active_sql(ctx, editor_tab, sql_src, run_all)
+        };
         if sql.trim().is_empty() {
             return;
         }
@@ -3455,6 +3495,7 @@ impl App {
                     query.dirty = true;
                     query.history = false;
                     query.assist.changed();
+                    query.assist.sync_large_mode(query.sql.len());
                     self.focus_editor = Some(self.active);
                     self.workspace_dirty = true;
                 } else {
@@ -3821,6 +3862,9 @@ impl App {
                         backup_dialog::BackupMode::RestoreScript,
                     ),
                 )));
+            }
+            Action::StreamRunTabScript(tab_id) => {
+                self.open_stream_runner_for_tab(tab_id);
             }
             Action::OpenErDiagram(profile_id, schema) => {
                 if let Some(existing) = self.tabs.iter().find_map(|t| match &t.content {
