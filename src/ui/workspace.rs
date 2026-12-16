@@ -474,6 +474,60 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
         });
 }
 
+#[derive(Clone, Copy, Default)]
+struct WorkTabStripState {
+    offset_x: f32,
+    viewport_w: f32,
+    last_active: Option<u64>,
+    pending_center_tab: Option<u64>,
+    initialized: bool,
+}
+
+fn paint_horizontal_fade(
+    painter: &Painter,
+    x_start: f32,
+    width: f32,
+    y_range: Rangef,
+    left_edge: bool,
+) {
+    let base = palette().canvas;
+    let opaque = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 220);
+    let clear = Color32::TRANSPARENT;
+    let (left_col, right_col) = if left_edge {
+        (opaque, clear)
+    } else {
+        (clear, opaque)
+    };
+    let mut mesh = epaint::Mesh::default();
+    let x0 = x_start;
+    let x1 = x_start + width;
+    let y0 = y_range.min;
+    let y1 = y_range.max;
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(x0, y0),
+        uv: epaint::WHITE_UV,
+        color: left_col,
+    });
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(x1, y0),
+        uv: epaint::WHITE_UV,
+        color: right_col,
+    });
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(x1, y1),
+        uv: epaint::WHITE_UV,
+        color: right_col,
+    });
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(x0, y1),
+        uv: epaint::WHITE_UV,
+        color: left_col,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
 fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
     let tab_bar_height = 31.0;
     let (bar_rect, _) =
@@ -495,296 +549,624 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
     bar_ui.set_clip_rect(bar_ui.clip_rect().intersect(bar_rect));
     bar_ui.spacing_mut().item_spacing.x = 0.0;
 
+    struct PreparedTab {
+        selected: bool,
+        dirty: bool,
+        symbol: Icon,
+        accent_bar: Color32,
+        status_dot_color: Option<Color32>,
+        icon_x_off: f32,
+        text_x_off: f32,
+        galley: std::sync::Arc<Galley>,
+        tab_w: f32,
+        tooltip: String,
+    }
+
+    let prepared: Vec<PreparedTab> = app
+        .tabs
+        .iter()
+        .map(|tab| {
+            let selected = tab.id == app.active;
+            let (dirty, saved_path) = match &tab.content {
+                Content::Query(query) => (query.dirty, query.path.as_deref()),
+                _ => (false, None),
+            };
+            let symbol = match &tab.content {
+                Content::Query(_) if saved_path.is_some() => Icon::Save,
+                Content::Query(_) => Icon::Query,
+                Content::Object(inspector) => object_icon(inspector.object.kind),
+                Content::Console(_) => Icon::Terminal,
+                Content::Monitor(m) => match m.kind {
+                    db::MonitorKind::Processes => Icon::Server,
+                    db::MonitorKind::Variables => Icon::Sliders,
+                    db::MonitorKind::Status => Icon::Event,
+                    db::MonitorKind::Locks => Icon::Shield,
+                    db::MonitorKind::SlowSql => Icon::Query,
+                    db::MonitorKind::TableHealth => Icon::Table,
+                    db::MonitorKind::Replication => Icon::Link,
+                },
+                Content::Users(_) => Icon::Users,
+                Content::SchemaDiff(_) => Icon::Sliders,
+                Content::ErDiagram(_) => Icon::Database,
+                Content::GlobalSearch(_) => Icon::Search,
+                Content::DataTransfer(_) => Icon::Export,
+                Content::DataCompare(_) => Icon::Table,
+                Content::DataDictionary(_) => Icon::Export,
+                Content::Codegen(_) => Icon::Query,
+                Content::MockData(_) => Icon::Sparkles,
+                Content::QueryBuilder(_) => Icon::Database,
+                Content::Scheduler(_) => Icon::Event,
+            };
+            let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
+            let online = tab
+                .profile
+                .as_deref()
+                .and_then(|id| app.sessions.get(id))
+                .is_some_and(|s| s.info.is_some());
+            let env_badge = profile.and_then(|p| env_color(p.environment));
+            let accent_bar = env_badge.unwrap_or(palette().accent);
+            // Show a left status dot only when meaningful (Prod/Staging/Dev env, offline, or active tx)
+            // so default online tabs stay clean without repetitive green dots.
+            let has_tx = match &tab.content {
+                Content::Query(q) if q.dedicated.is_some() => {
+                    q.dedicated.as_ref().is_some_and(|d| d.in_transaction)
+                }
+                _ => tab
+                    .profile
+                    .as_deref()
+                    .and_then(|id| app.sessions.get(id))
+                    .is_some_and(|s| s.in_transaction),
+            };
+            let status_dot_color: Option<Color32> = if tab.profile.is_some() && !online {
+                Some(palette().border)
+            } else if has_tx {
+                Some(palette().warn)
+            } else {
+                env_badge
+            };
+            let has_dot = status_dot_color.is_some();
+
+            let title = &tab.name;
+            let display: String = title.chars().take(28).collect();
+            let display = if display.len() < title.len() {
+                format!("{display}…")
+            } else {
+                display
+            };
+            let galley = bar_ui.painter().layout_no_wrap(
+                display,
+                FontId::proportional(12.5),
+                if selected {
+                    palette().ink
+                } else {
+                    palette().muted
+                },
+            );
+            let icon_x_off = if has_dot { 22.0 } else { 15.0 };
+            let text_x_off = if has_dot { 33.0 } else { 26.0 };
+            let extra_w = text_x_off + 28.0;
+            let tab_w = (galley.size().x + extra_w).clamp(92.0, 240.0);
+
+            let save_hint = match (&tab.content, dirty, saved_path) {
+                (Content::Query(_), true, Some(p)) => {
+                    Some(msg!("Unsaved · {}", "未保存 · {}", p.display()))
+                }
+                (Content::Query(_), true, None) => Some(tr("Unsaved").to_owned()),
+                (Content::Query(_), false, Some(p)) => {
+                    Some(msg!("Saved · {}", "已保存 · {}", p.display()))
+                }
+                (Content::Query(_), false, None) => Some(tr("Unsaved draft").to_owned()),
+                _ => None,
+            };
+            let mut tooltip = match profile {
+                Some(p) => {
+                    let conn_state = if !online {
+                        tr("Offline")
+                    } else if has_tx {
+                        tr("In transaction")
+                    } else {
+                        tr("Online")
+                    };
+                    let env_tag = p.environment.label();
+                    if env_tag.is_empty() {
+                        format!("{} · {} ({})", tab.name, p.name, conn_state)
+                    } else {
+                        format!(
+                            "{} · {} ({} · {})",
+                            tab.name,
+                            p.name,
+                            tr(env_tag),
+                            conn_state
+                        )
+                    }
+                }
+                None => tab.name.clone(),
+            };
+            if let Some(hint) = save_hint {
+                tooltip.push('\n');
+                tooltip.push_str(&hint);
+            }
+
+            PreparedTab {
+                selected,
+                dirty,
+                symbol,
+                accent_bar,
+                status_dot_color,
+                icon_x_off,
+                text_x_off,
+                galley,
+                tab_w,
+                tooltip,
+            }
+        })
+        .collect();
+
+    let total_tabs_w: f32 = prepared.iter().map(|t| t.tab_w).sum();
     let plus_w = 30.0;
     let ai_w = 52.0;
-    let scroll_w = (bar_rect.width() - plus_w - ai_w).max(80.0);
-    bar_ui.allocate_ui(vec2(scroll_w, tab_bar_height), |ui| {
-        ScrollArea::horizontal()
-            .id_salt("work tabs")
-            .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for (idx, tab) in app.tabs.iter().enumerate() {
-                        ui.push_id(tab.id, |ui| {
-                            let selected = tab.id == app.active;
-                            let (dirty, saved_path) = match &tab.content {
-                                Content::Query(query) => (query.dirty, query.path.as_deref()),
-                                _ => (false, None),
-                            };
-                            let symbol = match &tab.content {
-                                Content::Query(_) if saved_path.is_some() => Icon::Save,
-                                Content::Query(_) => Icon::Query,
-                                Content::Object(inspector) => object_icon(inspector.object.kind),
-                                Content::Console(_) => Icon::Terminal,
-                                Content::Monitor(m) => match m.kind {
-                                    db::MonitorKind::Processes => Icon::Server,
-                                    db::MonitorKind::Variables => Icon::Sliders,
-                                    db::MonitorKind::Status => Icon::Event,
-                                    db::MonitorKind::Locks => Icon::Shield,
-                                    db::MonitorKind::SlowSql => Icon::Query,
-                                    db::MonitorKind::TableHealth => Icon::Table,
-                                    db::MonitorKind::Replication => Icon::Link,
-                                },
-                                Content::Users(_) => Icon::Users,
-                                Content::SchemaDiff(_) => Icon::Sliders,
-                                Content::ErDiagram(_) => Icon::Database,
-                                Content::GlobalSearch(_) => Icon::Search,
-                                Content::DataTransfer(_) => Icon::Export,
-                                Content::DataCompare(_) => Icon::Table,
-                                Content::DataDictionary(_) => Icon::Export,
-                                Content::Codegen(_) => Icon::Query,
-                                Content::MockData(_) => Icon::Sparkles,
-                                Content::QueryBuilder(_) => Icon::Database,
-                                Content::Scheduler(_) => Icon::Event,
-                            };
-                            let profile = tab.profile.as_deref().and_then(|id| app.get_profile(id));
-                            let online = tab
-                                .profile
-                                .as_deref()
-                                .and_then(|id| app.sessions.get(id))
-                                .is_some_and(|s| s.info.is_some());
-                            let env_badge = profile.and_then(|p| env_color(p.environment));
-                            let accent_bar = env_badge.unwrap_or(palette().accent);
-                            // Show a left status dot only when meaningful (Prod/Staging/Dev env, offline, or active tx)
-                            // so default online tabs stay clean without repetitive green dots.
-                            let has_tx = match &tab.content {
-                                Content::Query(q) if q.dedicated.is_some() => {
-                                    q.dedicated.as_ref().is_some_and(|d| d.in_transaction)
-                                }
-                                _ => tab
-                                    .profile
-                                    .as_deref()
-                                    .and_then(|id| app.sessions.get(id))
-                                    .is_some_and(|s| s.in_transaction),
-                            };
-                            let status_dot_color: Option<Color32> =
-                                if tab.profile.is_some() && !online {
-                                    Some(palette().border)
-                                } else if has_tx {
-                                    Some(palette().warn)
-                                } else {
-                                    env_badge
-                                };
-                            let has_dot = status_dot_color.is_some();
+    let fixed_right_w = plus_w + ai_w;
+    let base_scroll_w = (bar_rect.width() - fixed_right_w).max(80.0);
+    let overflows = total_tabs_w > base_scroll_w + 1.0;
 
-                            let title = tab.name.clone();
-                            let display: String = title.chars().take(28).collect();
-                            let display = if display.len() < title.len() {
-                                format!("{display}…")
+    let active_pos = app.tabs.iter().position(|t| t.id == app.active);
+    let picker_label = match active_pos {
+        Some(i) => format!("{}/{}", i + 1, app.tabs.len()),
+        None => format!("{}", app.tabs.len()),
+    };
+    let picker_w = (measure_text_width(&bar_ui, &picker_label, 11.5) + 22.0).max(40.0);
+    let raw_overflow_w = 57.0 + picker_w;
+    let show_overflow_controls =
+        overflows && (bar_rect.width() - fixed_right_w - raw_overflow_w) >= 80.0;
+    let overflow_controls_w = if show_overflow_controls {
+        raw_overflow_w
+    } else {
+        0.0
+    };
+    let scroll_w = (bar_rect.width() - fixed_right_w - overflow_controls_w).max(80.0);
+
+    let scroll_rect = Rect::from_min_size(bar_rect.min, vec2(scroll_w, tab_bar_height));
+    let controls_rect = Rect::from_min_size(
+        pos2(scroll_rect.right(), bar_rect.top()),
+        vec2(overflow_controls_w, tab_bar_height),
+    );
+    let right_rect = Rect::from_min_max(pos2(controls_rect.right(), bar_rect.top()), bar_rect.max);
+
+    let state_id = Id::new("work_tab_strip_state");
+    let strip_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<WorkTabStripState>(state_id))
+        .unwrap_or_default();
+
+    let viewport_w = if strip_state.viewport_w > 0.0 {
+        strip_state.viewport_w
+    } else {
+        scroll_w
+    };
+    let max_offset = (total_tabs_w - viewport_w).max(0.0);
+    let can_left = overflows && strip_state.offset_x > 1.0;
+    let can_right = overflows && strip_state.offset_x < max_offset - 1.0;
+
+    let mut nudge_x = 0.0_f32;
+    let mut next_pending_center = strip_state
+        .pending_center_tab
+        .filter(|id| app.tabs.iter().any(|t| t.id == *id));
+
+    if show_overflow_controls {
+        let ctrl_painter = ui.painter_at(controls_rect);
+        let div_y = bar_rect.top()..=(bar_rect.bottom() - 1.0);
+        ctrl_painter.vline(
+            controls_rect.left() + 0.5,
+            div_y.clone(),
+            Stroke::new(1.0_f32, palette().border),
+        );
+        ctrl_painter.vline(
+            controls_rect.right() - 0.5,
+            div_y,
+            Stroke::new(1.0_f32, palette().border),
+        );
+
+        let mut controls_ui = bar_ui.new_child(
+            UiBuilder::new()
+                .id_salt("work tab controls")
+                .max_rect(controls_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        controls_ui.set_clip_rect(controls_ui.clip_rect().intersect(controls_rect));
+        controls_ui.spacing_mut().item_spacing.x = 0.0;
+        controls_ui.add_space(4.0);
+        if result_strip_nav_button(&mut controls_ui, true, can_left, tr("Scroll tabs left"))
+            .clicked()
+        {
+            nudge_x += (scroll_w * 0.6).clamp(140.0, 320.0);
+        }
+        controls_ui.add_space(2.0);
+        if result_strip_nav_button(&mut controls_ui, false, can_right, tr("Scroll tabs right"))
+            .clicked()
+        {
+            nudge_x -= (scroll_w * 0.6).clamp(140.0, 320.0);
+        }
+        controls_ui.add_space(3.0);
+        let picker_resp = strip_picker_button(
+            &mut controls_ui,
+            &picker_label,
+            palette().surface,
+            tr("All open tabs"),
+        );
+        popup_menu(&picker_resp, |ui| {
+            ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (tab, prep) in app.tabs.iter().zip(prepared.iter()) {
+                    let row_w = ui.available_width().max(180.0);
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
+                    let close_rect = Rect::from_center_size(
+                        pos2(row_rect.right() - 12.0, row_rect.center().y),
+                        vec2(18.0, 18.0),
+                    );
+                    let pointer = ui.input(|i| i.pointer.hover_pos());
+                    let close_hovered =
+                        pointer.is_some_and(|p| close_rect.contains(p)) && row_resp.hovered();
+                    if ui.is_rect_visible(row_rect) {
+                        let p = ui.painter_at(row_rect);
+                        if prep.selected {
+                            p.rect_filled(row_rect, 4, palette().soft);
+                        } else if row_resp.hovered() {
+                            p.rect_filled(row_rect, 4, palette().nav_panel);
+                        }
+                        prep.symbol.paint(
+                            &p,
+                            pos2(row_rect.left() + 12.0, row_rect.center().y),
+                            12.0,
+                            if prep.dirty {
+                                palette().warn
+                            } else if prep.selected {
+                                palette().accent
                             } else {
-                                display
-                            };
-                            let galley = ui.painter().layout_no_wrap(
-                                display,
-                                FontId::proportional(12.5),
-                                if selected {
+                                palette().muted
+                            },
+                        );
+                        let row_galley = p.layout_no_wrap(
+                            tab.name.clone(),
+                            FontId::proportional(12.0),
+                            if prep.selected || row_resp.hovered() {
+                                palette().ink
+                            } else {
+                                palette().muted
+                            },
+                        );
+                        let text_clip = Rect::from_min_max(
+                            pos2(row_rect.left() + 24.0, row_rect.top()),
+                            pos2(close_rect.left() - 4.0, row_rect.bottom()),
+                        );
+                        p.with_clip_rect(text_clip.intersect(ui.clip_rect()))
+                            .galley(
+                                pos2(
+                                    row_rect.left() + 24.0,
+                                    row_rect.center().y - row_galley.size().y * 0.5,
+                                ),
+                                row_galley,
+                                if prep.selected || row_resp.hovered() {
                                     palette().ink
                                 } else {
                                     palette().muted
                                 },
                             );
-                            let icon_x_off = if has_dot { 22.0 } else { 15.0 };
-                            let text_x_off = if has_dot { 33.0 } else { 26.0 };
-                            let extra_w = text_x_off + 28.0;
-                            let tab_w = (galley.size().x + extra_w).clamp(92.0, 240.0);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(vec2(tab_w, tab_bar_height), Sense::click());
-                            let close_rect = Rect::from_center_size(
-                                pos2(rect.right() - 14.0, rect.center().y),
-                                vec2(18.0, 18.0),
+                        if prep.dirty && !close_hovered {
+                            p.circle_filled(close_rect.center(), 3.8, palette().warn);
+                        } else if prep.selected || row_resp.hovered() {
+                            if close_hovered {
+                                p.rect_filled(close_rect, 4, palette().canvas);
+                            }
+                            Icon::Close.paint(
+                                &p,
+                                close_rect.center(),
+                                9.0,
+                                if close_hovered {
+                                    palette().ink
+                                } else {
+                                    palette().muted
+                                },
                             );
-                            let pointer = ui.input(|i| i.pointer.hover_pos());
-                            let close_hovered =
-                                pointer.is_some_and(|p| close_rect.contains(p)) && resp.hovered();
+                        }
+                    }
+                    let row_resp = row_resp
+                        .on_hover_text(prep.tooltip.as_str())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if row_resp.middle_clicked()
+                        || (row_resp.clicked()
+                            && row_resp
+                                .interact_pointer_pos()
+                                .is_some_and(|p| close_rect.contains(p)))
+                    {
+                        actions.push(Action::Close(tab.id));
+                    } else if row_resp.clicked() {
+                        actions.push(Action::Activate(tab.id));
+                        next_pending_center = Some(tab.id);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
 
-                            if ui.is_rect_visible(rect) {
-                                let p = ui.painter_at(rect);
-                                if selected {
-                                    p.rect_filled(rect, 0, palette().surface);
-                                    p.rect_filled(
-                                        Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
-                                        0,
-                                        accent_bar,
-                                    );
-                                } else if resp.hovered() {
-                                    p.rect_filled(
-                                        rect.shrink2(vec2(0.0, 1.0)),
-                                        0,
-                                        palette().nav_panel,
-                                    );
-                                }
-                                p.vline(
-                                    rect.right() - 0.5,
-                                    rect.y_range(),
+    let current_active = active_pos.map(|_| app.active);
+    let active_changed = current_active.is_some()
+        && (!strip_state.initialized || strip_state.last_active != current_active);
+
+    let wheel_rect = if show_overflow_controls {
+        Rect::from_min_max(
+            scroll_rect.min,
+            pos2(controls_rect.right(), scroll_rect.max.y),
+        )
+    } else {
+        scroll_rect
+    };
+    let pointer_in_scroll = bar_ui.rect_contains_pointer(scroll_rect);
+    let pointer_in_strip =
+        overflows && ui.ctx().dragged_id().is_none() && bar_ui.rect_contains_pointer(wheel_rect);
+
+    let mut scroll_ui = bar_ui.new_child(
+        UiBuilder::new()
+            .id_salt("work tab scroll box")
+            .max_rect(scroll_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    scroll_ui.set_clip_rect(scroll_ui.clip_rect().intersect(scroll_rect));
+
+    let mut centered_now = false;
+    let scroll_out = ScrollArea::horizontal()
+        .id_salt("work tabs")
+        .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false])
+        .animated(false)
+        .show(&mut scroll_ui, |ui| {
+            if pointer_in_strip {
+                let wheel = ui.input(|i| i.smooth_scroll_delta);
+                let delta_x = if wheel.y != 0.0 && wheel.y.abs() > wheel.x.abs() {
+                    wheel.y
+                } else if wheel.x != 0.0 && !pointer_in_scroll {
+                    wheel.x
+                } else {
+                    0.0
+                };
+                if delta_x != 0.0 {
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta.x = 0.0;
+                        i.smooth_scroll_delta.y = 0.0;
+                    });
+                    ui.scroll_with_delta_animation(
+                        vec2(delta_x, 0.0),
+                        eframe::egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
+            if nudge_x != 0.0 {
+                ui.scroll_with_delta_animation(
+                    vec2(nudge_x, 0.0),
+                    eframe::egui::style::ScrollAnimation::none(),
+                );
+            }
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (idx, (tab, prep)) in app.tabs.iter().zip(prepared).enumerate() {
+                    ui.push_id(tab.id, |ui| {
+                        let (rect, resp) = ui
+                            .allocate_exact_size(vec2(prep.tab_w, tab_bar_height), Sense::click());
+                        let close_rect = Rect::from_center_size(
+                            pos2(rect.right() - 14.0, rect.center().y),
+                            vec2(18.0, 18.0),
+                        );
+                        let pointer = ui.input(|i| i.pointer.hover_pos());
+                        let close_hovered =
+                            pointer.is_some_and(|p| close_rect.contains(p)) && resp.hovered();
+
+                        if ui.is_rect_visible(rect) {
+                            let p = ui.painter_at(rect);
+                            if prep.selected {
+                                p.rect_filled(rect, 0, palette().surface);
+                                p.rect_filled(
+                                    Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
+                                    0,
+                                    prep.accent_bar,
+                                );
+                            } else if resp.hovered() {
+                                p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0, palette().nav_panel);
+                            }
+                            p.vline(
+                                rect.right() - 0.5,
+                                rect.y_range(),
+                                Stroke::new(1.0_f32, palette().border),
+                            );
+                            if !prep.selected {
+                                p.hline(
+                                    rect.x_range(),
+                                    rect.bottom() - 0.5,
                                     Stroke::new(1.0_f32, palette().border),
                                 );
-                                if !selected {
-                                    p.hline(
-                                        rect.x_range(),
-                                        rect.bottom() - 0.5,
-                                        Stroke::new(1.0_f32, palette().border),
-                                    );
-                                }
-                                if let Some(dot_col) = status_dot_color {
-                                    p.circle_filled(
-                                        pos2(rect.left() + 10.0, rect.center().y),
-                                        2.8,
-                                        dot_col,
-                                    );
-                                }
-                                symbol.paint(
-                                    &p,
-                                    pos2(rect.left() + icon_x_off, rect.center().y),
-                                    12.5,
-                                    if dirty {
-                                        palette().warn
-                                    } else if selected {
-                                        palette().accent
+                            }
+                            if let Some(dot_col) = prep.status_dot_color {
+                                p.circle_filled(
+                                    pos2(rect.left() + 10.0, rect.center().y),
+                                    2.8,
+                                    dot_col,
+                                );
+                            }
+                            prep.symbol.paint(
+                                &p,
+                                pos2(rect.left() + prep.icon_x_off, rect.center().y),
+                                12.5,
+                                if prep.dirty {
+                                    palette().warn
+                                } else if prep.selected {
+                                    palette().accent
+                                } else {
+                                    palette().muted
+                                },
+                            );
+                            let text_clip = Rect::from_min_max(
+                                pos2(rect.left() + prep.text_x_off, rect.top()),
+                                pos2(close_rect.left() - 2.0, rect.bottom()),
+                            );
+                            p.with_clip_rect(text_clip.intersect(ui.clip_rect()))
+                                .galley(
+                                    pos2(
+                                        rect.left() + prep.text_x_off,
+                                        rect.center().y - prep.galley.size().y * 0.5,
+                                    ),
+                                    prep.galley,
+                                    if prep.selected {
+                                        palette().ink
                                     } else {
                                         palette().muted
                                     },
                                 );
-                                let text_clip = Rect::from_min_max(
-                                    pos2(rect.left() + text_x_off, rect.top()),
-                                    pos2(close_rect.left() - 2.0, rect.bottom()),
-                                );
-                                p.with_clip_rect(text_clip.intersect(ui.clip_rect()))
-                                    .galley(
-                                        pos2(
-                                            rect.left() + text_x_off,
-                                            rect.center().y - galley.size().y * 0.5,
-                                        ),
-                                        galley,
-                                        if selected {
-                                            palette().ink
-                                        } else {
-                                            palette().muted
-                                        },
-                                    );
-                                if dirty && !close_hovered {
-                                    p.circle_filled(close_rect.center(), 4.0, palette().warn);
-                                } else if selected || resp.hovered() {
+                            if prep.dirty && !close_hovered {
+                                p.circle_filled(close_rect.center(), 4.0, palette().warn);
+                            } else if prep.selected || resp.hovered() {
+                                if close_hovered {
+                                    p.rect_filled(close_rect, 4, palette().soft);
+                                }
+                                Icon::Close.paint(
+                                    &p,
+                                    close_rect.center(),
+                                    9.5,
                                     if close_hovered {
-                                        p.rect_filled(close_rect, 4, palette().soft);
-                                    }
-                                    Icon::Close.paint(
-                                        &p,
-                                        close_rect.center(),
-                                        9.5,
-                                        if close_hovered {
-                                            palette().ink
-                                        } else {
-                                            palette().muted
-                                        },
-                                    );
-                                }
+                                        palette().ink
+                                    } else {
+                                        palette().muted
+                                    },
+                                );
                             }
+                        }
 
-                            let save_hint = match (&tab.content, dirty, saved_path) {
-                                (Content::Query(_), true, Some(p)) => {
-                                    Some(msg!("Unsaved · {}", "未保存 · {}", p.display()))
-                                }
-                                (Content::Query(_), true, None) => Some(tr("Unsaved").to_owned()),
-                                (Content::Query(_), false, Some(p)) => {
-                                    Some(msg!("Saved · {}", "已保存 · {}", p.display()))
-                                }
-                                (Content::Query(_), false, None) => {
-                                    Some(tr("Unsaved draft").to_owned())
-                                }
-                                _ => None,
-                            };
-                            let mut tooltip = match profile {
-                                Some(p) => {
-                                    let conn_state = if !online {
-                                        tr("Offline")
-                                    } else if has_tx {
-                                        tr("In transaction")
-                                    } else {
-                                        tr("Online")
-                                    };
-                                    let env_tag = p.environment.label();
-                                    if env_tag.is_empty() {
-                                        format!("{} · {} ({})", tab.name, p.name, conn_state)
-                                    } else {
-                                        format!(
-                                            "{} · {} ({} · {})",
-                                            tab.name,
-                                            p.name,
-                                            tr(env_tag),
-                                            conn_state
-                                        )
-                                    }
-                                }
-                                None => tab.name.clone(),
-                            };
-                            if let Some(hint) = save_hint {
-                                tooltip.push('\n');
-                                tooltip.push_str(&hint);
+                        let resp = resp
+                            .on_hover_text(prep.tooltip)
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let close_clicked = resp.middle_clicked()
+                            || (resp.clicked()
+                                && resp
+                                    .interact_pointer_pos()
+                                    .is_some_and(|p| close_rect.contains(p)));
+                        if close_clicked {
+                            actions.push(Action::Close(tab.id));
+                        } else if resp.clicked() {
+                            actions.push(Action::Activate(tab.id));
+                            ui.scroll_to_rect_animation(
+                                rect,
+                                None,
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                        } else if next_pending_center == Some(tab.id) {
+                            ui.scroll_to_rect_animation(
+                                rect,
+                                Some(Align::Center),
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                            centered_now = true;
+                        } else if prep.selected && active_changed {
+                            ui.scroll_to_rect_animation(
+                                rect,
+                                None,
+                                eframe::egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        let is_query = matches!(tab.content, Content::Query(_));
+                        let has_others = app.tabs.len() > 1;
+                        let has_right = idx + 1 < app.tabs.len();
+                        context_menu(&resp, |ui| {
+                            if ui.button(tr("New query")).clicked() {
+                                actions.push(Action::NewQuery);
+                                ui.close();
                             }
-                            let resp = resp
-                                .on_hover_text(tooltip)
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if resp.middle_clicked()
-                                || (resp.clicked()
-                                    && resp
-                                        .interact_pointer_pos()
-                                        .is_some_and(|p| close_rect.contains(p)))
-                            {
+                            if is_query && ui.button(tr("Duplicate tab")).clicked() {
+                                actions.push(Action::DuplicateTab(tab.id));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(tr("Close tab")).clicked() {
                                 actions.push(Action::Close(tab.id));
-                            } else if resp.clicked() {
-                                actions.push(Action::Activate(tab.id));
+                                ui.close();
                             }
-                            let is_query = matches!(tab.content, Content::Query(_));
-                            let has_others = app.tabs.len() > 1;
-                            let has_right = idx + 1 < app.tabs.len();
-                            context_menu(&resp, |ui| {
-                                if ui.button(tr("New query")).clicked() {
-                                    actions.push(Action::NewQuery);
-                                    ui.close();
-                                }
-                                if is_query && ui.button(tr("Duplicate tab")).clicked() {
-                                    actions.push(Action::DuplicateTab(tab.id));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(tr("Close tab")).clicked() {
-                                    actions.push(Action::Close(tab.id));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(has_others, Button::new(tr("Close other tabs")))
-                                    .clicked()
-                                {
-                                    actions.push(Action::CloseOtherTabs(tab.id));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        has_right,
-                                        Button::new(tr("Close tabs to the right")),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(Action::CloseTabsRight(tab.id));
-                                    ui.close();
-                                }
-                                if ui.button(tr("Close all tabs")).clicked() {
-                                    actions.push(Action::CloseAllTabs);
-                                    ui.close();
-                                }
-                            });
+                            if ui
+                                .add_enabled(has_others, Button::new(tr("Close other tabs")))
+                                .clicked()
+                            {
+                                actions.push(Action::CloseOtherTabs(tab.id));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(has_right, Button::new(tr("Close tabs to the right")))
+                                .clicked()
+                            {
+                                actions.push(Action::CloseTabsRight(tab.id));
+                                ui.close();
+                            }
+                            if ui.button(tr("Close all tabs")).clicked() {
+                                actions.push(Action::CloseAllTabs);
+                                ui.close();
+                            }
                         });
-                    }
-                });
+                    });
+                }
             });
+        });
+
+    let actual_offset_x = scroll_out.state.offset.x;
+    let actual_viewport_w = scroll_out.inner_rect.width();
+    let actual_max_offset = (total_tabs_w - actual_viewport_w).max(0.0);
+    let actual_can_left = overflows && actual_offset_x > 1.0;
+    let actual_can_right = overflows && actual_offset_x < actual_max_offset - 1.0;
+    if actual_can_left || actual_can_right {
+        let fade_painter = ui.painter_at(scroll_rect);
+        let fade_y = Rangef::new(scroll_rect.top(), scroll_rect.bottom() - 1.0);
+        let fade_w = 14.0_f32;
+        if actual_can_left {
+            paint_horizontal_fade(&fade_painter, scroll_rect.left(), fade_w, fade_y, true);
+        }
+        if actual_can_right {
+            paint_horizontal_fade(
+                &fade_painter,
+                scroll_rect.right() - fade_w,
+                fade_w,
+                fade_y,
+                false,
+            );
+        }
+    }
+    if actual_can_left != can_left || actual_can_right != can_right {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            state_id,
+            WorkTabStripState {
+                offset_x: actual_offset_x,
+                viewport_w: actual_viewport_w,
+                last_active: current_active,
+                pending_center_tab: if centered_now {
+                    None
+                } else {
+                    next_pending_center
+                },
+                initialized: true,
+            },
+        );
     });
 
+    let mut right_ui = bar_ui.new_child(
+        UiBuilder::new()
+            .id_salt("tab strip right")
+            .max_rect(right_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    right_ui.set_clip_rect(right_ui.clip_rect().intersect(right_rect));
+    right_ui.spacing_mut().item_spacing.x = 0.0;
+
     let (plus_rect, plus_resp) =
-        bar_ui.allocate_exact_size(vec2(plus_w, tab_bar_height), Sense::click());
-    if bar_ui.is_rect_visible(plus_rect) {
-        let p = bar_ui.painter_at(plus_rect);
+        right_ui.allocate_exact_size(vec2(plus_w, tab_bar_height), Sense::click());
+    if right_ui.is_rect_visible(plus_rect) {
+        let p = right_ui.painter_at(plus_rect);
         if plus_resp.hovered() {
             p.rect_filled(plus_rect.shrink(3.0), 4, palette().soft);
         }
@@ -807,9 +1189,10 @@ fn tabs(ui: &mut Ui, app: &App, actions: &mut Vec<Action>) {
         actions.push(Action::NewQuery);
     }
 
-    let (ai_rect, ai_resp) = bar_ui.allocate_exact_size(vec2(ai_w, tab_bar_height), Sense::click());
-    if bar_ui.is_rect_visible(ai_rect) {
-        let p = bar_ui.painter_at(ai_rect);
+    let (ai_rect, ai_resp) =
+        right_ui.allocate_exact_size(vec2(ai_w, tab_bar_height), Sense::click());
+    if right_ui.is_rect_visible(ai_rect) {
+        let p = right_ui.painter_at(ai_rect);
         let active = app.settings.ai_panel;
         if active {
             p.rect_filled(ai_rect.shrink(3.0), 4, palette().soft);
@@ -2670,7 +3053,12 @@ fn result_strip_nav_button(ui: &mut Ui, left: bool, enabled: bool, tooltip: &str
     resp.on_hover_text(tooltip)
 }
 
-fn result_strip_picker_button(ui: &mut Ui, label: &str) -> Response {
+fn strip_picker_button(
+    ui: &mut Ui,
+    label: &str,
+    inactive_fill: Color32,
+    tooltip: &str,
+) -> Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(11.5),
@@ -2681,11 +3069,7 @@ fn result_strip_picker_button(ui: &mut Ui, label: &str) -> Response {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let hot = resp.hovered() || resp.has_focus();
-        let fill = if hot {
-            palette().soft
-        } else {
-            palette().canvas
-        };
+        let fill = if hot { palette().soft } else { inactive_fill };
         let stroke = if hot {
             palette().accent
         } else {
@@ -2711,7 +3095,11 @@ fn result_strip_picker_button(ui: &mut Ui, label: &str) -> Response {
         Icon::Down.paint(p, pos2(rect.right() - 8.5, rect.center().y + 0.5), 9.0, fg);
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tr("All result tabs"))
+        .on_hover_text(tooltip)
+}
+
+fn result_strip_picker_button(ui: &mut Ui, label: &str) -> Response {
+    strip_picker_button(ui, label, palette().canvas, tr("All result tabs"))
 }
 
 fn result_tabs_strip(ui: &mut Ui, tab: u64, query: &mut Query, close_pin_id: &mut Option<u64>) {
@@ -4958,6 +5346,316 @@ mod tests {
         assert!(
             pinned_tab.top() >= export_rect.bottom() - 1.0,
             "pinned tab should sit in the dedicated result strip below primary controls"
+        );
+    }
+
+    fn make_tabs_app(ctx: &Context, count: usize) -> App {
+        let mut app = App::new(ctx);
+        app.tabs.clear();
+        for i in 1..=count {
+            app.tabs.push(super::super::Tab {
+                id: i as u64,
+                name: format!("Tab {i}"),
+                profile: None,
+                content: Content::Query(test_query(report(0))),
+            });
+        }
+        app.active = 1;
+        app.next = (count as u64) + 1;
+        app
+    }
+
+    fn render_tabs_frame(
+        ctx: &Context,
+        app: &App,
+        width: f32,
+        events: Vec<Event>,
+    ) -> (FullOutput, Vec<Action>) {
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default()
+                    .frame(frame(palette().surface, 0, 0))
+                    .show(ctx, |ui| {
+                        tabs(ui, app, &mut actions);
+                    });
+            },
+        );
+        (out, actions)
+    }
+
+    fn click_tabs_pos(
+        ctx: &Context,
+        app: &App,
+        width: f32,
+        pos: Pos2,
+    ) -> (FullOutput, Vec<Action>) {
+        let btn = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut all_actions = Vec::new();
+        let (_, a1) = render_tabs_frame(ctx, app, width, vec![Event::PointerMoved(pos), btn(true)]);
+        all_actions.extend(a1);
+        let (_, a2) = render_tabs_frame(ctx, app, width, vec![btn(false)]);
+        all_actions.extend(a2);
+        let (out, a3) = render_tabs_frame(ctx, app, width, vec![]);
+        all_actions.extend(a3);
+        (out, all_actions)
+    }
+
+    #[test]
+    fn workspace_tabs_scroll_horizontally_on_mouse_wheel_and_reveal_hidden_tabs() {
+        let ctx = test_ctx();
+        let app = make_tabs_app(&ctx, 18);
+
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let (initial, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let texts = collect_clipped_texts(&initial);
+
+        let tab1_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Tab 1")
+            .map(|(_, r)| *r)
+            .expect("Tab 1 should be visible initially");
+        let picker_rect = texts
+            .iter()
+            .find(|(t, _)| t == "1/18")
+            .map(|(_, r)| *r)
+            .expect("overflow tab picker '1/18' should be visible");
+        let ai_rect = texts
+            .iter()
+            .find(|(t, _)| t == "AI")
+            .map(|(_, r)| *r)
+            .expect("AI button should be visible");
+        assert!(
+            picker_rect.right() < ai_rect.left(),
+            "overflow picker should stay to the left of + and AI: picker={picker_rect:?}, ai={ai_rect:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Tab 18"),
+            "Tab 18 should initially be scrolled off-screen to the right"
+        );
+
+        // Hover over the tab bar and roll the vertical mouse wheel downward to scroll right.
+        let hover_pos = tab1_rect.center();
+        let _ = render_tabs_frame(
+            &ctx,
+            &app,
+            900.0,
+            vec![
+                Event::PointerMoved(hover_pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, -360.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let state_after_down = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .expect("tab strip state should be stored");
+        assert!(
+            state_after_down.offset_x > 10.0,
+            "vertical wheel downward should scroll tabs right, offset_x={}",
+            state_after_down.offset_x
+        );
+
+        // Keep scrolling right with the vertical mouse wheel until Tab 18 becomes visible and clickable.
+        let mut last_out = initial;
+        for _ in 0..8 {
+            let _ = render_tabs_frame(
+                &ctx,
+                &app,
+                900.0,
+                vec![
+                    Event::PointerMoved(hover_pos),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0.0, -360.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let (out, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+            last_out = out;
+        }
+        let tab18_rect = collect_clipped_texts(&last_out)
+            .into_iter()
+            .find(|(t, _)| t == "Tab 18")
+            .map(|(_, r)| r)
+            .expect("Tab 18 should become visible after wheel scrolling right");
+        assert!(
+            tab18_rect.right() <= picker_rect.left(),
+            "Tab 18 should be cleanly inside the scroll viewport"
+        );
+
+        // Click the newly revealed Tab 18 and confirm it emits Action::Activate(18).
+        let (_, click_actions) = click_tabs_pos(&ctx, &app, 900.0, tab18_rect.center());
+        assert!(
+            click_actions
+                .iter()
+                .any(|a| matches!(a, Action::Activate(18))),
+            "clicking revealed Tab 18 should activate it (actions len={})",
+            click_actions.len()
+        );
+
+        // Roll wheel upward to scroll back left.
+        let offset_before_up = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .unwrap()
+            .offset_x;
+        let _ = render_tabs_frame(
+            &ctx,
+            &app,
+            900.0,
+            vec![
+                Event::PointerMoved(hover_pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, 420.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let offset_after_up = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .unwrap()
+            .offset_x;
+        assert!(
+            offset_after_up < offset_before_up - 10.0,
+            "vertical wheel upward should scroll tabs left: before={offset_before_up}, after={offset_after_up}"
+        );
+    }
+
+    #[test]
+    fn workspace_tabs_auto_scroll_on_active_change_and_picker_jump() {
+        let ctx = test_ctx();
+        let mut app = make_tabs_app(&ctx, 18);
+
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+
+        // Activating an off-screen tab (e.g. new tab / Ctrl+Shift+Tab / sidebar open) scrolls it into view.
+        app.active = 18;
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let (after_activate, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let texts = collect_clipped_texts(&after_activate);
+        assert!(
+            texts.iter().any(|(t, _)| t == "Tab 18"),
+            "activating off-screen Tab 18 should auto-scroll it into view"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Tab 1"),
+            "Tab 1 should be scrolled out of view when Tab 18 is revealed"
+        );
+
+        // Clicking the left arrow scrolls back toward earlier tabs.
+        let picker_rect = texts
+            .iter()
+            .find(|(t, _)| t == "18/18")
+            .map(|(_, r)| *r)
+            .expect("picker button '18/18' should be visible");
+        let offset_before_arrow = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .unwrap()
+            .offset_x;
+        // Left arrow sits immediately left of right arrow (22px) + gap (2px) + gap (3px) before picker.
+        let left_arrow_pos = pos2(picker_rect.left() - 40.0, picker_rect.center().y);
+        let _ = click_tabs_pos(&ctx, &app, 900.0, left_arrow_pos);
+        let offset_after_arrow = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .unwrap()
+            .offset_x;
+        assert!(
+            offset_after_arrow < offset_before_arrow - 100.0,
+            "clicking left arrow should decrease offset: before={offset_before_arrow}, after={offset_after_arrow}"
+        );
+
+        // Open the all-tabs picker popup and jump directly to Tab 2 (currently off-screen).
+        let (menu_out, _) = click_tabs_pos(&ctx, &app, 900.0, picker_rect.center());
+        let tab2_item = collect_clipped_texts(&menu_out)
+            .into_iter()
+            .find(|(t, _)| t == "Tab 2")
+            .map(|(_, r)| r)
+            .expect("picker popup should list Tab 2");
+        let (_, jump_actions) = click_tabs_pos(&ctx, &app, 900.0, tab2_item.center());
+        assert!(
+            jump_actions
+                .iter()
+                .any(|a| matches!(a, Action::Activate(2))),
+            "clicking Tab 2 in picker should activate Tab 2 (actions len={})",
+            jump_actions.len()
+        );
+        app.active = 2;
+        let (after_jump, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        assert!(
+            collect_clipped_texts(&after_jump)
+                .iter()
+                .any(|(t, _)| t == "Tab 2"),
+            "jumping via picker should scroll Tab 2 back into the visible strip"
+        );
+    }
+
+    #[test]
+    fn workspace_tabs_touchpad_vertical_scroll_with_small_horizontal_jitter() {
+        let ctx = test_ctx();
+        let app = make_tabs_app(&ctx, 18);
+
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let (initial, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let tab1_rect = collect_clipped_texts(&initial)
+            .into_iter()
+            .find(|(t, _)| t == "Tab 1")
+            .map(|(_, r)| r)
+            .unwrap();
+
+        let _ = render_tabs_frame(
+            &ctx,
+            &app,
+            900.0,
+            vec![
+                Event::PointerMoved(tab1_rect.center()),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(-0.5, -240.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let state = ctx
+            .data(|d| d.get_temp::<WorkTabStripState>(Id::new("work_tab_strip_state")))
+            .unwrap();
+        assert!(
+            state.offset_x > 20.0,
+            "dominant vertical touchpad scroll with slight x jitter should still scroll tabs horizontally, offset_x={}",
+            state.offset_x
+        );
+    }
+
+    #[test]
+    fn workspace_tabs_without_overflow_hide_overflow_controls() {
+        let ctx = test_ctx();
+        let app = make_tabs_app(&ctx, 3);
+
+        let _ = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let (out, _) = render_tabs_frame(&ctx, &app, 900.0, vec![]);
+        let texts = collect_clipped_texts(&out);
+        assert!(texts.iter().any(|(t, _)| t == "Tab 1"));
+        assert!(texts.iter().any(|(t, _)| t == "Tab 3"));
+        assert!(
+            !texts.iter().any(|(t, _)| t == "1/3"),
+            "non-overflowing tab bar should not show overflow picker"
         );
     }
 }

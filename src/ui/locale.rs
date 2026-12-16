@@ -2114,6 +2114,9 @@ pub(super) fn tr(text: &str) -> &str {
         "Scroll result tabs right" => "向右滚动结果标签",
         "All result tabs" => "全部结果标签",
         "Pinned results" => "固定结果",
+        "Scroll tabs left" => "向左滚动标签页",
+        "Scroll tabs right" => "向右滚动标签页",
+        "All open tabs" => "全部打开的标签页",
         "Read-only large script viewer: switch to edit mode first." => {
             "当前处于大脚本只读预览模式，请先切换到编辑模式。"
         }
