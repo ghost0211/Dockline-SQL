@@ -3266,6 +3266,9 @@ fn code_view(
                     latest_row_lines = Some(row_lines);
                     galley
                 };
+                // Reserve a paint slot behind TextEdit so background highlights (active line,
+                // find matches, and unfocused preserved selection) always render underneath glyphs.
+                let bg_slot = ui.painter().add(Shape::Noop);
                 let mut out = TextEdit::multiline(buffer)
                     .id(editor_id)
                     .font(font)
@@ -3280,35 +3283,8 @@ fn code_view(
                 // Subtle active-line indicator, matching parentheses, matching symbol occurrences,
                 // preserved selection, and find match highlights.
                 let text_painter = ui.painter_at(out.text_clip_rect);
-                if !out.response.has_focus()
-                    && let Some(sel) = preserved_selection.filter(|r| !r.is_empty())
-                {
-                    let sorted = sel.as_sorted_char_range();
-                    let min_c = out.galley.layout_from_cursor(CCursor::new(sorted.start));
-                    let max_c = out.galley.layout_from_cursor(CCursor::new(sorted.end));
-                    let sel_color = palette().selection;
-                    for ri in min_c.row..=max_c.row.min(out.galley.rows.len().saturating_sub(1)) {
-                        let row = &out.galley.rows[ri];
-                        let left = if ri == min_c.row {
-                            row.x_offset(min_c.column)
-                        } else {
-                            0.0
-                        };
-                        let right = if ri == max_c.row {
-                            row.x_offset(max_c.column)
-                        } else {
-                            row.size.x.max(left + 6.0)
-                        };
-                        let r = Rect::from_min_max(
-                            pos2(out.galley_pos.x + left, out.galley_pos.y + row.rect().top()),
-                            pos2(
-                                out.galley_pos.x + right,
-                                out.galley_pos.y + row.rect().bottom(),
-                            ),
-                        );
-                        text_painter.rect_filled(r, 2.0, sel_color);
-                    }
-                }
+                let visible_clip = text_painter.clip_rect();
+                let mut bg_shapes: Vec<Shape> = Vec::new();
                 let recomputed_matches;
                 let active_matches: &[Range<usize>] = if out.response.changed() {
                     if let Some((term, match_case)) = find_query {
@@ -3340,7 +3316,7 @@ fn code_view(
                         } else {
                             Color32::from_black_alpha(7)
                         };
-                        text_painter.rect_filled(line_band, 0, tint);
+                        bg_shapes.push(Shape::rect_filled(line_band, 0.0, tint));
                     }
                     if settings.highlight_matching_brackets
                         && sql_str.len() <= sql::INTERACTIVE_LIMIT
@@ -3440,15 +3416,14 @@ fn code_view(
                         palette().warn.b(),
                         55,
                     );
-                    paint_byte_ranges(
-                        &text_painter,
+                    for_each_byte_range_rect(
                         &out,
+                        visible_clip,
                         sql_str,
                         active_matches,
                         None,
                         &[],
-                        hl_color,
-                        None,
+                        |r| bg_shapes.push(Shape::rect_filled(r, 2.0, hl_color)),
                     );
                     let tick_color = Color32::from_rgba_unmultiplied(
                         palette().warn.r(),
@@ -3462,6 +3437,47 @@ fn code_view(
                         tick_color,
                         &mut overview_ticks,
                     );
+                }
+                if !out.response.has_focus()
+                    && !out.galley.rows.is_empty()
+                    && let Some(sel) = preserved_selection.filter(|r| !r.is_empty())
+                {
+                    let sorted = sel.as_sorted_char_range();
+                    let min_c = out.galley.layout_from_cursor(CCursor::new(sorted.start));
+                    let max_c = out.galley.layout_from_cursor(CCursor::new(sorted.end));
+                    let sel_color = palette().selection;
+                    let last_row = max_c.row.min(out.galley.rows.len() - 1);
+                    for ri in min_c.row..=last_row {
+                        let row = &out.galley.rows[ri];
+                        let top = out.galley_pos.y + row.rect().top();
+                        let bottom = out.galley_pos.y + row.rect().bottom();
+                        if bottom < visible_clip.top() {
+                            continue;
+                        }
+                        if top > visible_clip.bottom() {
+                            break;
+                        }
+                        let left = if ri == min_c.row {
+                            row.x_offset(min_c.column)
+                        } else {
+                            0.0
+                        };
+                        let right = if ri == max_c.row {
+                            row.x_offset(max_c.column)
+                        } else {
+                            row.size.x.max(left + 6.0)
+                        };
+                        if right > left {
+                            let r = Rect::from_min_max(
+                                pos2(out.galley_pos.x + left, top),
+                                pos2(out.galley_pos.x + right, bottom),
+                            );
+                            bg_shapes.push(Shape::rect_filled(r, 2.0, sel_color));
+                        }
+                    }
+                }
+                if !bg_shapes.is_empty() {
+                    text_painter.set(bg_slot, Shape::Vec(bg_shapes));
                 }
 
                 if settings.line_numbers {
@@ -3627,16 +3643,14 @@ fn code_view(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_byte_ranges(
-    text_painter: &Painter,
+fn for_each_byte_range_rect(
     out: &egui::text_edit::TextEditOutput,
+    visible_clip: Rect,
     sql_str: &str,
     ranges: &[Range<usize>],
     skip_range: Option<Range<usize>>,
     skip_overlaps: &[Range<usize>],
-    fill: Color32,
-    stroke: Option<Stroke>,
+    mut emit: impl FnMut(Rect),
 ) {
     let mut byte_cursor = 0usize;
     let mut char_cursor = 0usize;
@@ -3675,10 +3689,10 @@ fn paint_byte_ranges(
             .galley
             .pos_from_cursor(CCursor::new(start_c))
             .translate(out.galley_pos.to_vec2());
-        if a.bottom() < out.text_clip_rect.top() {
+        if a.bottom() < visible_clip.top() {
             continue;
         }
-        if a.top() > out.text_clip_rect.bottom() {
+        if a.top() > visible_clip.bottom() {
             break;
         }
         let b = out
@@ -3687,16 +3701,40 @@ fn paint_byte_ranges(
             .translate(out.galley_pos.to_vec2());
         if (a.top() - b.top()).abs() < 1.0 {
             let r = Rect::from_min_max(pos2(a.left(), a.top()), pos2(b.left(), b.bottom()));
-            text_painter.rect_filled(r, 2, fill);
-            if let Some(st) = stroke {
-                text_painter.rect_stroke(r, 2, st, StrokeKind::Inside);
-            }
+            emit(r);
             painted += 1;
             if painted >= 256 {
                 break;
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_byte_ranges(
+    text_painter: &Painter,
+    out: &egui::text_edit::TextEditOutput,
+    sql_str: &str,
+    ranges: &[Range<usize>],
+    skip_range: Option<Range<usize>>,
+    skip_overlaps: &[Range<usize>],
+    fill: Color32,
+    stroke: Option<Stroke>,
+) {
+    for_each_byte_range_rect(
+        out,
+        text_painter.clip_rect(),
+        sql_str,
+        ranges,
+        skip_range,
+        skip_overlaps,
+        |r| {
+            text_painter.rect_filled(r, 2, fill);
+            if let Some(st) = stroke {
+                text_painter.rect_stroke(r, 2, st, StrokeKind::Inside);
+            }
+        },
+    );
 }
 
 fn collect_overview_ticks(
@@ -4643,6 +4681,100 @@ END";
             &ddl[sql::byte_at_char(ddl, stepped.start)..sql::byte_at_char(ddl, stepped.end)];
         assert_eq!(stepped_text, "v_sync_cnt");
         assert_ne!(stepped.start, sel_start_c);
+    }
+
+    #[test]
+    fn find_preserved_selection_paints_behind_text_glyphs() {
+        fn has_fill_rect(shape: &epaint::Shape, fill: Color32) -> bool {
+            match shape {
+                epaint::Shape::Rect(r) => r.fill == fill,
+                epaint::Shape::Vec(v) => v.iter().any(|s| has_fill_rect(s, fill)),
+                _ => false,
+            }
+        }
+        fn has_text_containing(shape: &epaint::Shape, needle: &str) -> bool {
+            match shape {
+                epaint::Shape::Text(t) => t.galley.text().contains(needle),
+                epaint::Shape::Vec(v) => v.iter().any(|s| has_text_containing(s, needle)),
+                _ => false,
+            }
+        }
+
+        let ctx = Context::default();
+        let ddl =
+            "CREATE PROCEDURE ct.SendCpByRule()\nBEGIN\n    call ct.SendCtDailyCp(v_ct_id);\nEND";
+        let editor_id = definition_editor_id(43);
+        let mut find = FindBar::default();
+        let mut scroll = false;
+        let mut actions = Vec::new();
+        let settings = EditorSettings::default();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0)));
+
+        // Open find bar, search for `SendCtDailyCp`, and step to select it while find input holds focus.
+        open_definition_find(&ctx, 43, ddl, &mut find);
+        find.term = "SendCtDailyCp".into();
+        assert!(find_step_readonly(
+            &ctx,
+            editor_id,
+            ddl,
+            &mut find,
+            &mut scroll,
+            true
+        ));
+
+        let out = ctx.run(
+            RawInput {
+                screen_rect,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    show_definition(
+                        ui,
+                        43,
+                        ddl,
+                        Some("ct"),
+                        &mut find,
+                        &mut scroll,
+                        &mut actions,
+                        &settings,
+                    );
+                });
+            },
+        );
+
+        assert!(!ctx.memory(|m| m.has_focus(editor_id)));
+        let sel_fill = palette().selection;
+        let match_fill = Color32::from_rgba_unmultiplied(
+            palette().warn.r(),
+            palette().warn.g(),
+            palette().warn.b(),
+            55,
+        );
+        let text_idx = out
+            .shapes
+            .iter()
+            .position(|cs| has_text_containing(&cs.shape, "call ct.SendCtDailyCp"))
+            .expect("expected definition text galley shape");
+        let sel_idx = out
+            .shapes
+            .iter()
+            .position(|cs| has_fill_rect(&cs.shape, sel_fill))
+            .expect("expected preserved selection background shape");
+        let match_idx = out
+            .shapes
+            .iter()
+            .position(|cs| has_fill_rect(&cs.shape, match_fill))
+            .expect("expected find match highlight background shape");
+
+        assert!(
+            sel_idx < text_idx,
+            "preserved selection (shape #{sel_idx}) must render underneath text (shape #{text_idx})"
+        );
+        assert!(
+            match_idx < text_idx,
+            "find match highlight (shape #{match_idx}) must render underneath text (shape #{text_idx})"
+        );
     }
 
     #[test]
