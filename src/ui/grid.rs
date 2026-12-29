@@ -452,13 +452,17 @@ impl Selection {
                 }
             }
         }
-        (count >= 2).then(|| NumericStats {
-            count,
-            sum,
-            avg: sum / count as f64,
-            min,
-            max,
-        })
+        if count >= 2 {
+            Some(NumericStats {
+                count,
+                sum,
+                avg: sum / count as f64,
+                min,
+                max,
+            })
+        } else {
+            None
+        }
     }
 
     fn cell_ref<'a>(&self, grid: &'a db::Grid, vrow: usize, col: usize) -> Option<&'a db::Cell> {
